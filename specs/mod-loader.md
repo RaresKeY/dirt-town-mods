@@ -259,8 +259,8 @@ refusing a loadout with no surviving mod or chainload.
   preview already reports file replacements and per-key winners for simple
   TOML patches. Dynamic patches and site edits retain conditional status.
 - [x] Roll back a failed Apply with game and profile before-images.
-- [ ] Preview the last applied loadout after a game update and provide a way
-  to start with recently added mods disabled.
+- [x] Preview the last applied loadout after a game update and stage it with
+  recently added mods disabled. [Review after a game update](#review-after-a-game-update)
 - [x] Add an author package checker for missing files, dependencies, and build
   compatibility gaps. [Package check](#package-check)
 
@@ -317,15 +317,16 @@ profiles. Live gameplay and provider checks happen separately.
   the loader offers the matching backup. Verify that restoring with the game
   closed and a compatible loadout preserves any current save before restoring
   progress.
-  The published v0.6.5 and v0.6.7 Windows All-in-One CLIs passed Apply,
-  Uninstall, and backup recovery on isolated Public copies in Wine. The
-  v0.6.7 check preserved a copied Flower Hill save through Apply and
-  Uninstall. A replayed refusal selected the original game backup and
-  restored it byte-for-byte after backing up newer progress. Two save-set
-  round trips restored the latest vanilla slots, a synthetic mod save and
-  sidecar, and added, edited and deleted managed map files. Live game
-  loading and repeated switches on native Windows, a game-generated refusal,
-  and Steam Cloud sync still need verification.
+  The published v0.6.5, v0.6.7, and v0.6.8 Windows All-in-One CLIs passed
+  Apply, Uninstall, and backup recovery on isolated Public copies in Wine.
+  The v0.6.8 archive passed 19 checks. Apply and Uninstall preserved a copied
+  Flower Hill save. A replayed refusal restored the original game backup
+  byte-for-byte after backing up newer progress. Two save-set round trips
+  restored the latest vanilla slots, a synthetic mod save and sidecar, player
+  progress, and edits in the managed map. The named profile switch passed and
+  the Apply journal was clear at all seven checkpoints. Native Windows v0.6.8
+  CI passed the automated save-set tests. Live game loading, repeated in-game
+  switches, a game-generated refusal, and Steam Cloud sync still need verification.
 
 Use **Advanced → Save sets** in either desktop loader or pass
 `--switch-saves` to `apply`, `profile load --game GAME`, or `uninstall`.
@@ -352,6 +353,29 @@ outside a pending switch. Isolated tests cover two round trips, changed
 package bytes, edited map additions and deletions, exact sidecars, and recovery
 after interrupted Apply and Uninstall. In-game behavior and live Steam Cloud
 sync still need verification.
+
+### Review after a game update
+
+When the current executable differs from the last completed Apply, open
+**Review Loadout…** in Install Health. The preview shows the recorded package
+IDs and their compatibility with the current build using the packages now in
+the library. `preview-loadout --game <folder>` gives the same report and
+`--json` exposes the selection and omissions.
+
+**Stage Without Recent Mods** prepares a working selection. Use **Apply to
+Steam** to deploy it, then launch through Steam. `apply --game <folder>
+--without-recent` uses the same reduced selection and runs the usual Apply
+checks. Add `--preview` to inspect it before applying.
+
+The reduced selection drops package IDs added in the last successful Apply
+that changed the selection for that profile. Reapplying the same IDs keeps
+that group. It also omits missing or incompatible packages and dependents
+that require an omitted package. It retains the recorded order of remaining
+overlays and available explicit chainloads with their isolation settings.
+Managed DLL aliases follow their package selections. Review works with older
+receipts. Staging a reduced loadout requires recorded additions, the correct
+profile, and a resolved Apply journal. If no mods or explicit chainloads can
+run on an unrecognized build, use **Uninstall (Vanilla)** for that installation.
 
 ### Update from a bundle or local downloads
 

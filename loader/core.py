@@ -450,6 +450,30 @@ class ModBuildCompatibility:
 
 
 @dataclass(frozen=True)
+class LoadoutRecoveryPreview:
+    available: bool = False
+    build_changed: bool = False
+    applied_build: str = "unknown"
+    current_build: str = "unknown"
+    current_exe_sha256: str = ""
+    applied_ids: tuple[str, ...] = ()
+    recent_ids: tuple[str, ...] | None = None
+    safe_ids: tuple[str, ...] = ()
+    omitted_ids: tuple[str, ...] = ()
+    compatibility: tuple[ModBuildCompatibility, ...] = ()
+    overlay_order: tuple[str, ...] = ()
+    chainload_dlls: tuple[str, ...] = ()
+    chainload_mods_dirs: tuple[tuple[str, str], ...] = ()
+    profile_dir: Path | None = None
+    blockers: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+    @property
+    def can_stage(self) -> bool:
+        return self.available and self.build_changed and bool(self.recent_ids) and not self.blockers
+
+
+@dataclass(frozen=True)
 class UntrustedDllEntry:
     filename: str
     classification: str
@@ -3832,6 +3856,50 @@ def saved_ingame_choices(game_dir: Path) -> dict[str, bool]:
     return enabled
 
 
+def _receipt_mod_ids(raw: Any) -> tuple[str, ...] | None:
+    if not isinstance(raw, list) or any(not isinstance(item, str) or not ID_PATTERN.fullmatch(item) for item in raw):
+        return None
+    return tuple(dict.fromkeys(raw))
+
+
+def _loadout_build(state: dict[str, Any]) -> str:
+    build = state.get("build_id")
+    return build if isinstance(build, str) and re.fullmatch(r"[0-9]{1,16}", build) else "unknown"
+
+
+def _loadout_build_changed(state: dict[str, Any], exe_sha: str, detected_build: str | None) -> bool:
+    if state.get("installer") != "dirt-town-native-mod-loader" or _receipt_mod_ids(state.get("enabled_mods")) is None:
+        return False
+    applied_sha = state.get("exe_sha256")
+    if applied_sha is None:
+        fingerprints = state.get("stock_fingerprints")
+        fingerprint = fingerprints.get("dirttown.exe") if isinstance(fingerprints, dict) else None
+        if isinstance(fingerprint, list) and len(fingerprint) == 4:
+            applied_sha = fingerprint[3]
+    if isinstance(applied_sha, str) and re.fullmatch(r"[0-9a-f]{64}", applied_sha):
+        return applied_sha != exe_sha
+    # An older receipt may have skipped recording the fingerprint of a freshly written executable.
+    applied_build = _loadout_build(state)
+    return (not state.get("survival_mode") and applied_build in {build for build, _ in KNOWN_STOCK_BUILDS.values()}
+            and applied_build != detected_build)
+
+
+def _latest_added_mods(old: dict[str, Any], enabled_ids: list[str], profile_dir: Path | None) -> list[str] | None:
+    previous = _receipt_mod_ids(old.get("enabled_mods"))
+    recorded_profile = old.get("profile_dir")
+    recorded_identity = os.path.normcase(recorded_profile) if isinstance(recorded_profile, str) else None
+    current_identity = os.path.normcase(str(profile_dir)) if profile_dir is not None else None
+    if previous is None or recorded_identity != current_identity or old.get("installer") != "dirt-town-native-mod-loader":
+        return None
+    previous_ids = set(previous)
+    if previous_ids != set(enabled_ids):
+        return [mod_id for mod_id in enabled_ids if mod_id not in previous_ids]
+    recent = _receipt_mod_ids(old.get("recently_added_mods"))
+    if recent is not None:
+        return [mod_id for mod_id in recent if mod_id in previous_ids]
+    return None
+
+
 def inspect_game(
     game_dir: Path,
     kit_dir: Path,
@@ -3877,9 +3945,11 @@ def inspect_game(
     preserved_foreign: str | None = None
     native_mods_dir_name = "mods"
     state_path = game_dir / STATE_FILENAME
+    meta = {}
     if state_path.is_file() and not state_path.is_symlink():
         try:
-            meta = json.loads(state_path.read_text(encoding="utf-8"))
+            parsed = json.loads(state_path.read_text(encoding="utf-8"))
+            meta = parsed if isinstance(parsed, dict) else {}
             active = list(meta.get("enabled_mods", []))
             active_non_native = [m for m in meta.get("enabled_non_native", []) if isinstance(m, str)]
             managed_mods = list(meta.get("managed_mods", active))
@@ -4032,6 +4102,14 @@ def inspect_game(
             title="Apply recovery data is present",
             detail="If Apply was interrupted, recover its recorded changes before applying or uninstalling mods.",
             action="Use recover-apply with this game and the affected profile paths.",
+        ))
+    elif _loadout_build_changed(meta, exe_hash, detected_build):
+        health_issues.append(GameHealthIssue(
+            severity="info",
+            code="game_build_changed",
+            title="Game executable changed since Apply",
+            detail="Review the last applied loadout and its compatibility with the current game.",
+            action="Open Review Loadout to prepare a selection with recent additions disabled.",
         ))
     known_build_ids = {b for b, _ in KNOWN_STOCK_BUILDS.values()}
     if not is_stock:
@@ -4991,6 +5069,153 @@ def compatible_mod_subset(
     if excluded and not selected and not has_chainloads:
         raise ValueError("No selected mods can be used on this build.")
     return selected, excluded
+
+
+def _recovery_profile(state: dict[str, Any], selected: Path | None) -> tuple[Path | None, str | None]:
+    recorded = state.get("profile_dir")
+    if recorded is not None:
+        if not isinstance(recorded, str) or not Path(recorded).is_absolute():
+            return None, "The last Apply has an invalid profile folder record."
+        recorded_path = Path(recorded)
+        if not recorded_path.is_dir() or recorded_path.is_symlink():
+            return None, "The profile used by the last Apply is unavailable."
+        recorded_path = recorded_path.resolve()
+        if selected is not None and selected.expanduser().resolve() != recorded_path:
+            return recorded_path, "Select the profile used by the last Apply before staging this loadout."
+        return recorded_path, None
+    if selected is None:
+        return None, None
+    expanded = selected.expanduser()
+    if not expanded.is_dir() or expanded.is_symlink():
+        return None, "The selected Dirt Town profile folder is unavailable."
+    return expanded.resolve(), None
+
+
+def _recovery_chainloads(
+    game: Path, state: dict[str, Any],
+) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...], list[str]]:
+    # The deployment receipt includes aliases that Apply generates from selected packages.
+    managed = state.get("managed_proxy_version_dlls")
+    auto = {name.casefold() for name in managed if isinstance(name, str)} if isinstance(managed, list) else set()
+    preserved = state.get("preserved_foreign_host")
+    if isinstance(preserved, str):
+        auto.add(preserved.casefold())
+    raw = state.get("chainload_dlls")
+    names: dict[str, str] = {}
+    notes: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, str) or item.casefold() in auto:
+                continue
+            try:
+                name = normalize_chainload_name(item)
+            except ValueError:
+                notes.append("An invalid explicit chainload filename was skipped.")
+                continue
+            path = game / name
+            if path.is_file() and not path.is_symlink():
+                names.setdefault(name.casefold(), name)
+            else:
+                notes.append(f"Explicit chainload {name} is unavailable.")
+    raw_isolated = state.get("chainload_mods_dirs")
+    isolated = {}
+    if isinstance(raw_isolated, dict):
+        try:
+            isolated = parse_chainload_mods_dir_specs({
+                names[name.casefold()]: location for name, location in raw_isolated.items()
+                if name.casefold() in names
+            })
+        except ValueError:
+            notes.append("Invalid isolated chainload folder mappings were skipped.")
+    return tuple(names.values()), tuple(isolated.items()), notes
+
+
+def inspect_loadout_recovery(
+    game_dir: Path, mods: Sequence[ModPackage], loader_dir: Path, *, data_dir: Path, profile_dir: Path | None = None,
+) -> LoadoutRecoveryPreview:
+    """Preview the last completed Apply against the current executable and mod library."""
+    game = game_dir.expanduser().resolve()
+    exe = game / "dirttown.exe"
+    if not exe.is_file() or exe.is_symlink():
+        raise ValueError(f"dirttown.exe not found in {game}")
+    if pending_deployment(data_dir, game):
+        return LoadoutRecoveryPreview(blockers=("Recover the interrupted Apply before reviewing its loadout.",))
+
+    receipt = game / STATE_FILENAME
+    if not receipt.is_file() or receipt.is_symlink():
+        return LoadoutRecoveryPreview(blockers=("This installation has no completed Apply receipt.",))
+    try:
+        state = json.loads(receipt.read_text(encoding="utf-8"))
+    except (ValueError, RecursionError):
+        state = None
+    applied = _receipt_mod_ids(state.get("enabled_mods")) if isinstance(state, dict) else None
+    if applied is None or state.get("installer") != "dirt-town-native-mod-loader":
+        return LoadoutRecoveryPreview(blockers=("The last Apply receipt could not be verified.",))
+
+    exe_sha = cached_sha256_file(exe)
+    detected_build, _ = detect_stock_build(exe_sha, loader_dir)
+    branch, _ = steam.detect_steam_branch(game)
+    build_changed = _loadout_build_changed(state, exe_sha, detected_build)
+    recorded_recent = _receipt_mod_ids(state.get("recently_added_mods"))
+    recent = tuple(mod_id for mod_id in recorded_recent if mod_id in applied) if recorded_recent is not None else None
+    recent_lookup = set(recent or ())
+    target_profile, profile_error = _recovery_profile(state, profile_dir)
+    chainloads, isolation, notes = _recovery_chainloads(game, state)
+
+    packages = {mod.id: mod for mod in mods}
+    applied_packages = [packages[mod_id] for mod_id in applied if mod_id in packages]
+    report = mod_build_compatibility(applied_packages, exe_sha, detected_build, branch)
+    report.extend(ModBuildCompatibility(
+        mod_id, mod_id, "Missing from library", "Import this package again to use it.",
+    ) for mod_id in applied if mod_id not in packages)
+
+    available = {entry.mod_id for entry in report if not entry.excluded and entry.mod_id in packages}
+    reduced, selection_notes = reconcile_mod_selection(list(mods), available - recent_lookup)
+    notes.extend(selection_notes)
+    safe_ids = tuple(mod_id for mod_id in applied if mod_id in reduced)
+    omitted_ids = tuple(mod_id for mod_id in applied if mod_id not in reduced)
+    order = _receipt_mod_ids(state.get("overlay_order")) or ()
+    blockers = []
+    if not build_changed:
+        blockers.append("The last Apply does not show a change to the executable.")
+    if recent is None:
+        blockers.append("The receipt has no previous selection for comparison in this profile.")
+    elif not recent:
+        blockers.append("The last change in selection added no mods.")
+    if profile_error:
+        blockers.append(profile_error)
+    if detected_build is None and not (safe_ids or chainloads):
+        blockers.append("No eligible mods or explicit chainloads remain for this unrecognized executable. Use Uninstall (Vanilla).")
+    return LoadoutRecoveryPreview(
+        available=True, build_changed=build_changed, applied_build=_loadout_build(state),
+        current_build=detected_build or "unknown", current_exe_sha256=exe_sha, applied_ids=applied, recent_ids=recent,
+        safe_ids=safe_ids, omitted_ids=omitted_ids, compatibility=tuple(report),
+        overlay_order=tuple(mod_id for mod_id in order if mod_id in reduced),
+        chainload_dlls=chainloads, chainload_mods_dirs=isolation, profile_dir=target_profile,
+        blockers=tuple(blockers), notes=tuple(notes),
+    )
+
+
+def format_loadout_recovery(preview: LoadoutRecoveryPreview) -> str:
+    if not preview.available:
+        return "\n".join(preview.blockers)
+    lines = [f"Last applied build {preview.applied_build} → current build {preview.current_build}", "", "Last applied mods"]
+    recent = set(preview.recent_ids or ())
+    report = {item.mod_id: item for item in preview.compatibility}
+    for mod_id in preview.applied_ids:
+        item = report[mod_id]
+        added = " · recent addition" if mod_id in recent else ""
+        lines.append(f"• {item.name} ({mod_id}) · {item.status}{added}. {item.detail}")
+    if not preview.applied_ids:
+        lines.append("No mod packages in the last Apply.")
+    if preview.can_stage:
+        selection = ", ".join(preview.safe_ids) or "none"
+        lines.extend(("", f"Reduced selection · {selection}"))
+    if preview.chainload_dlls:
+        lines.extend(("", "Explicit chainloads · " + ", ".join(preview.chainload_dlls)))
+    for message in (*preview.blockers, *preview.notes):
+        lines.append(f"\n{message}")
+    return "\n".join(lines)
 
 
 def _proxy_version_target_name(mod_id: str) -> str:
@@ -6521,6 +6746,7 @@ def deploy_to_steam(
             "host_dll": HOST_DLL_NAME if need_host else None,
             "host_sha256": host_sha,
             "build_id": active_build,
+            "exe_sha256": exe_hash,
             "survival_mode": survival_mode,
             "native_mods_dir": native_dir_name,
             "enabled_mods": all_enabled_ordered,
@@ -6548,6 +6774,9 @@ def deploy_to_steam(
         }
         if effective_profile_dir is not None:
             state["profile_dir"] = str(effective_profile_dir)
+        recent_additions = _latest_added_mods(old if isinstance(old, dict) else {}, all_enabled_ordered, effective_profile_dir)
+        if recent_additions is not None:
+            state["recently_added_mods"] = recent_additions
         if save_backup_id is not None:
             state["save_backup_id"] = save_backup_id
         if vanilla_baseline_id is not None:
