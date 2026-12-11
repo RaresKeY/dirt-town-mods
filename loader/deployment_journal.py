@@ -97,7 +97,7 @@ def validate_offline_profile(game_dir: Path, profile_dir: Path) -> Path:
     game = _absolute(game_dir)
     profile = _absolute(profile_dir)
     if profile != game / _OFFLINE_PROFILE_PATH:
-        raise ValueError("Choose the exact offline profile at out/home/local under this game.")
+        raise ValueError("Choose the game's exact offline profile folder.")
     _check_directories(profile, root=game)
     return profile
 
@@ -467,17 +467,18 @@ class DeploymentJournal:
             validate_offline_profile(self.game, offline_profile) if offline_profile is not None else None
         )
         self.roots = _roots(self.journal, self.game, profile_dirs, self.offline_profile)
-        self._offline_identity: list[int] | None = None
+        self._offline_root_identities: dict[Path, list[int]] = {}
         self._guard = None
         self._remembered: dict[Path, Path] = {}
         self._active = False
 
-    def _check_offline_root(self) -> None:
+    def _check_offline_roots(self) -> None:
         if self.offline_profile is None:
             return
         validate_offline_profile(self.game, self.offline_profile)
-        if self._offline_identity is not None and _root_identity(self.offline_profile) != self._offline_identity:
-            raise ValueError(f"Deployment recovery root has changed: {self.offline_profile}")
+        for root, identity in self._offline_root_identities.items():
+            if _root_identity(root) != identity:
+                raise ValueError(f"Deployment recovery root has changed: {root}")
 
     def __enter__(self) -> DeploymentJournal:
         data_dir = self.journal.parent.parent
@@ -493,22 +494,26 @@ class DeploymentJournal:
         try:
             if _check_directories(self.journal, root=data_dir, allow_missing=True):
                 raise DeploymentRecoveryError("Recover the interrupted Apply before deploying again.")
-            self._offline_identity = None
+            self._offline_root_identities.clear()
             initial = Path(tempfile.mkdtemp(prefix=".starting-", dir=self.journal.parent))
             try:
                 (initial / "records").mkdir()
                 (initial / "images").mkdir()
-                self._check_offline_root()
+                self._check_offline_roots()
                 identities = {key: _root_identity(root) for key, root in self.roots.items()}
+                game_key = _identity(self.game)
                 descriptor = {
                     "schema": 1,
-                    "game": _identity(self.game),
+                    "game": game_key,
                     "roots": identities,
                 }
                 if self.offline_profile is not None:
                     key = _identity(self.offline_profile)
                     descriptor["offline_profile"] = key
-                    self._offline_identity = identities[key]
+                    self._offline_root_identities = {
+                        self.game: identities[game_key],
+                        self.offline_profile: identities[key],
+                    }
                 _write_record(initial / "game.json", descriptor)
                 os.replace(initial, self.journal)
                 _sync_directory(self.journal.parent)
@@ -540,7 +545,7 @@ class DeploymentJournal:
         """Keep this deployment and retire its undo records."""
         if not self._active:
             raise ValueError("No deployment journal is active.")
-        self._check_offline_root()
+        self._check_offline_roots()
         if os.name != "nt":
             parents = {(path.parent, root) for path, root in self._remembered.items()}
             for parent, root in sorted(parents, key=lambda item: len(item[0].parts), reverse=True):
@@ -555,6 +560,7 @@ class DeploymentJournal:
         """Save the original path and missing parents, using explicit scope for offline profile writes."""
         if not self._active:
             raise ValueError("No deployment journal is active.")
+        self._check_offline_roots()
         path = _absolute(path)
         if profile_root is None:
             # Game writes retain the game scope even when a profile is enrolled beneath it.
@@ -563,8 +569,6 @@ class DeploymentJournal:
             root = _absolute(profile_root)
             if root == self.game or root not in self.roots.values() or not path.is_relative_to(root):
                 raise ValueError(f"Deployment recovery path is outside the explicitly selected profile: {path}")
-            if root == self.offline_profile:
-                self._check_offline_root()
         if root is None:
             raise ValueError(f"Deployment recovery path is outside the selected installation and profiles: {path}")
         relative = _relative_path(path.relative_to(root).as_posix())

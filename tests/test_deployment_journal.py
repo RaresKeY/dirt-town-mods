@@ -29,7 +29,7 @@ class DeploymentJournalTests(unittest.TestCase):
         sandbox = Path(temp.name).resolve()
         self.game = sandbox / "game"
         self.profile = sandbox / "profile"
-        self.offline = self.game / "out/home/local"
+        self.offline = self.game / Path("out", "home", "local")
         self.data = sandbox / "data"
         for path in (self.game, self.profile, self.data):
             path.mkdir()
@@ -282,6 +282,35 @@ data, game, profile = map(Path, sys.argv[2:])
             recover_deployment(self.data, self.game, offline_profile=self.offline)
         self.assertEqual(path.read_bytes(), b"partial")
         self.assertTrue(pending_deployment(self.data, self.game))
+
+    def test_offline_enrollment_detects_replaced_game_even_with_the_same_profile(self):
+        self.offline.mkdir(parents=True)
+        game_file = self.game / "dt_mods.toml"
+        game_file.write_bytes(b"original")
+        previous = self.game.with_name("previous-game")
+        replacement = self.game.with_name("replacement-game")
+        with DeploymentJournal(self.data, self.game, offline_profile=self.offline) as journal:
+            journal.remember(game_file)
+            game_file.write_bytes(b"partial")
+            self.game.rename(previous)
+            self.game.mkdir()
+            (previous / "out").rename(self.game / "out")
+            game_file.write_bytes(b"independent installation")
+            try:
+                with self.assertRaisesRegex(ValueError, "root has changed"):
+                    journal.remember(game_file)
+                with self.assertRaisesRegex(ValueError, "root has changed"):
+                    journal.remember(self.offline / "sites/map/site.toml", profile_root=self.offline)
+                with self.assertRaisesRegex(ValueError, "root has changed"):
+                    journal.commit()
+            finally:
+                (self.game / "out").rename(previous / "out")
+                self.game.rename(replacement)
+                previous.rename(self.game)
+
+        self.assertEqual(game_file.read_bytes(), b"original")
+        self.assertEqual((replacement / game_file.name).read_bytes(), b"independent installation")
+        self.assertFalse(pending_deployment(self.data, self.game))
 
     def test_forged_offline_target_under_the_game_scope_is_rejected(self):
         target = self.offline / "mods/map/mod.json"
