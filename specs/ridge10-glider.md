@@ -52,3 +52,15 @@ Committed specification for the standalone 16-player co-op non-vehicle player ha
   - Renders all visible gliders in **one opaque dual-MRT pass** (HDR scene + `normal_depth` + reversed-Z depth) + **one ground shadow pass**, with per-glider frustum sphere culling (`650 m` far cull), 16-player density-adaptive LOD + optional `dt.vehicle_opt` v2 distance integration, material-state batching, fast polynomial sRGB-to-linear / 3-mul Schlick Fresnel / `MAT_CONST_PBR` TBN skip shaders, and unique per-slot (`0x52313000 | slot`) LOD-matched `dt.temporal_mv` rigid motion-vector replay.
 - **48 kHz stereo + 3D spatial remote audio**:
   - 5 clean-room 48 kHz mono PCM16 WAVs mixed via SDL3 AudioStream for local wind/dive/luff/deploy/touchdown PLUS up to 4 nearest spatialized 3D remote co-op glider voices (90 m rolloff, equal-power horizontal stereo pan, radial Doppler pitch shift, and spatial deploy/touchdown one-shots), synced to Dirt Town's master volume, pause, and window minimize, plus **MOD SETTINGS → RIDGE 10 GLIDER** (`settings.ridge10_glider.toml`).
+
+## Paint
+
+**MOD SETTINGS → RIDGE 10 GLIDER** provides paint controls for Wing Sail, Wing
+Trim, Frame Tubes, and Harness Pod. Select a stock swatch or apply a custom
+RGB value. Reset the selected zone or reset all zones to their authored
+finish. The plugin persists active tints in `settings.ridge10_glider.toml`
+and routes them by mesh part and material.
+
+The host regression covers material routing, reset, and a settings round
+trip. Live verification remains open for tint coverage on the rendered
+glider, resetting to stock, and reading the tints after relaunch.

@@ -20,45 +20,51 @@
   portable loader.** The footer keeps Cancel and the confirmation button in
   view, and long warning content scrolls. Both prompts passed with a long ZIP
   name at 100%, 150%, and 200% Tk scaling under Wine.
-- [ ] **Fix the TX240 trencher and S70 skid-steer getting stuck on small bumps.**
+- [ ] **Playtest TX240 and S70 bump and rut clearance.**
   Nexus report “Getting stuck on small bumps” for Vehicle Framework
-  `0.2.0-0.6.2` (Public–Staging). Reproduce in-game over low terrain lips and
-  small loose-dirt piles with the implements raised, in forward and reverse.
-  A separate S70 report for `0.2.0-0.6.2` on the Public branch also describes
-  getting stuck when the chassis touches bumps or deeper ruts. Check both
-  wheeled and tracked S70 setups over bumps and through ruts.
-  - A host-side check of `v0.6.2` found that a 16 cm terrain lip can overlap
-    the TX240's solid track box before any suspension probe reaches it. Use
-    that lip to check which shape hits first and whether the leading track
-    can climb. On the S70, check the track frames, chassis and bucket clearance.
-    Compare solid terrain with loose dirt to isolate any separate grain drag.
-  - Verify both vehicles can cross the reproduced obstacles at low speed
-    without getting wedged. Add a regression case and check that hard obstacles
-    still block the vehicles and the implements still dig normally.
-- [ ] **Fix S70 bucket cutting on the Public branch (`0.2.0-0.6.2`).**
+  `0.2.0-0.6.2` (Public–Staging) describes getting stuck over short obstacles.
+  A separate Public report describes the S70 chassis catching on bumps and
+  deeper ruts. Vehicle Framework now reshapes the TX240 track hull and S70
+  underbody, adds suspension approach probes, and bounds loose-dirt drag.
+  The host-side regression exercises the 16 cm terrain lip that could reach
+  the old TX240 track box before any suspension probe.
+  - Test low-speed forward and reverse travel over that lip and loose-dirt
+    piles with implements raised. Check whether the leading track climbs
+    first. Test the S70 chassis, bucket and track-frame clearance on bumps
+    and ruts in wheeled and tracked configurations.
+  - Confirm that hard obstacles still block both vehicles and the implements
+    still dig normally.
+- [ ] **Playtest the S70 bucket cutting fix on Public (`0.2.0-0.6.2` report).**
   The player reports that the bucket digs with its underside when moved down
-  or up and fails to dig when driven forward. Reproduce those movements with
-  the general-purpose bucket. Verify that the cutting edge digs on a forward
-  pass at a digging angle and that underside contact alone leaves the soil intact.
-- [ ] **Fix S70 camera recentering on the Public branch (`0.2.0-0.6.2`).**
-  Check which camera modes pull the view back to center after the player aims
-  elsewhere. Verify that the affected modes hold the chosen view after look
-  input is released, while stopped and while driving.
-- [ ] **Speed up desktop loader startup.** A player reported waiting a few
-  minutes for the loader window to open. Measure cold and repeat launches
-  from the extracted Windows portable loader and All-in-One Bundle first.
-  Use those timings to reduce the work before the window becomes responsive,
-  and check startup on Linux and Steam Deck for shared improvements.
-- [ ] **Add a search bar to the desktop mod loader** so players can filter the
-  mod list by name.
-- [ ] **Handle missing mods when importing a share code.** Show which mods and
-  versions are missing, where to get them when a source is known, and which
-  missing mods are required for co-op. Decide when to allow a partial profile
-  and how to resume the import after the player adds the missing mods. Offer a
-  bundled `.dtpack.zip` as a sharing option for groups starting from a clean install.
-  - [ ] When the loader detects missing first-party Dirt Town mods in a share
-    code, show a pop-up listing them with links to the All-in-One Bundle and
-    the latest GitHub releases for individual mod downloads.
+  or up and fails to dig when driven forward. The fix checks the cutting
+  edge's angle and travel relative to the ground before permitting
+  excavation. In the general-purpose bucket, verify that a forward pass at a
+  digging angle cuts and that underside contact alone leaves the soil intact.
+- [ ] **Playtest S70 boom controls and chase camera hold.** Manual boom
+  movement now disarms Float and Grade Follow, and bucket Auto-Level stays
+  independent. Check that the boom holds on release with keyboard and gamepad,
+  including light stick input, restored assist settings, and the BICS lock.
+  The chase camera now keeps its aim after look input is released. For the
+  Public `0.2.0-0.6.2` report, check while stopped and driving, including
+  when using right mouse to dump the bucket. [Vehicle Framework](specs/vehicle-framework.md)
+- [ ] **Playtest the TX240 cab door and dismount fixes.** The door now swings
+  outward and the shared dismount path searches for a clear landing with
+  bounded on-foot velocity. Check both cab heights.
+  [TX240 playtest](specs/tx240-trencher.md#cab-door-and-dismount-verification)
+- [ ] **Measure desktop loader startup.** A player reported waiting a few
+  minutes for the window to open. The loader now defers game inspection until
+  after opening and retains checksum results between runs. Time cold and
+  repeat launches from the extracted Windows portable loader and All-in-One
+  Bundle, then check the shared improvements on Linux and Steam Deck.
+- [x] **Add desktop mod search.** The Qt and Tk sidebars can filter the mod
+  list by name alongside the existing multiplayer filters. Hidden mods keep
+  their checkbox selections.
+- [x] **Handle missing mods when importing a share code.** The preview lists
+  missing versions, known download sources, and co-op requirements. Partial
+  imports can resume after the missing mods have been added. Missing first-party
+  mods trigger a pop-up linking to the All-in-One Bundle and individual GitHub
+  releases. Groups starting with empty libraries can also share a bundled
+  `.dtpack.zip`.
 - [ ] **Look into an Update button for the loader and mods.** Offer the official
   bundle download, a local ZIP or folder, and detection of downloaded updates.
   [Update workflow](specs/mod-loader.md#update-from-a-bundle-or-local-downloads)
@@ -95,10 +101,16 @@
   Continue consolidating active mod tracks (`vehicle-framework`, `s70-skidsteer`, `tx240-trencher`, `ridge10-glider`, `qh400-helicopter`, `visual-overhaul`, `flowing-water`, `core-optimizations`, `engine-sounds`) now that all 35 `tx240-trencher` assets and 8 media PNGs are shipped and `v0.6.0` docs/manifests are reconciled across all 21 mods: unify vehicle spec / `.qh4m` export pipelines into a single source of truth, evaluate retiring/merging legacy standalone shader packs (`materials`, `heavy-shaders`) and optimization plugins (`core-optimizations` + `tow-optimization`), and re-verify dual-build (`27184849` + `27140130`) live playtesting.
 - **`vehicle-framework` 2.0 Jolt Dynamic physics, `.qh4m` runtime renderer, native GPU `GrainSystem` dirt, `TyreU_0` shader, S70 & TX240 (S70 & TX240 solo live-verified; 16p co-op & Baja playtest pending).**
   Shipped Vehicle Framework 2.0 Jolt Dynamic rigid bodies (`vehicle-framework` v0.2.0), `SplineLoopDef` closed track/chain/conveyor loops, clean exit-crash fix, repaired S70 Compact Skid-Steer (`s70-skidsteer` v0.2.0 with QH4M v2 PBR/bucket/cab repair & 22-link continuous tracks), and the 47-part STRATA TX240 Tracked Rock Trencher (`tx240-trencher` with real 7-sample rock-chain excavation and ballistic spoil arc) alongside the D3D12/SDL3 `.qh4m` renderer (`TyreU_0` tyre deflation + 8-zone `PaintState`), native GPU `GrainSystem` 3D dirt bucket/soil-cutting bridge, lockstep fixed-tick `World::step` + `render_interp_alpha` motion/camera smoothing, and 48 kHz spatial SFX mixer. Remaining follow-up is 16p co-op plus extended Baja Buggy / TX240 live playtesting.
-- **Blueprint / Laser Grade Grid Follow (`s70-skidsteer` & `tx240-trencher`).**
-  Add vanilla dozer-style blueprint/laser grade-grid follow support to the **S70 Compact Skid-Steer** (bucket cutting-edge grade follow) and **STRATA TX240 Tracked Rock Trencher** (angled trencher boom underside grade follow) in the next feature wave.
-- **Make all vehicles paintable (TODO).**
-  Extend full multi-zone repainting parity across every modded and vanilla vehicle so nothing is excluded or partially unpaintable: include external-plugin vehicles such as the **Quartz QH-400 Helicopter** in the Forward Station Paint tab (currently skipped by the `is_external_plugin` filter in `vehicle-framework`), add paint-zone tint support and persistence for the **RIDGE 10 Hang Glider** (`ridge10-glider`), audit and unify every exterior painted zone across **STRATA TX240**, **S70 Skid-Steer**, and **Class-1 Baja Buggy** (including attachments and cab roofs) in both the Forward Station Paint tab and **MOD SETTINGS**, and verify seamless coexistence with Dirt Town's vanilla vehicle painting.
+- [ ] **Playtest Blueprint and Laser Grade Follow on S70 and TX240.**
+  The S70 can follow grade with its bucket edge. The TX240 uses grade in
+  Depth Hold for the trencher boom. Check placed grades, offset adjustments,
+  and manual override and resumption. [Vehicle Framework](specs/vehicle-framework.md)
+- [ ] **Verify fleet paint coverage and persistence.** Vehicle Framework
+  includes the Quartz QH-400 in the Forward Station Paint tab, and the RIDGE 10
+  has four persistent zones in Mod Settings. The TX240, S70, and Baja have
+  updated paint assignments. Check their exterior zones, including attachments
+  and cab roofs, from Forward Station Paint and Mod Settings. Verify reset to
+  stock, save and reload, and coexistence with vanilla vehicle painting.
 - **GitHub Releases all-in-one loader + all-mods bundle ZIP (Implemented).**
   `scripts/build_release.py` now auto-discovers every plugin and shader pack
   under `mods/*/mod.json` (so newly added mods are packaged automatically) and
