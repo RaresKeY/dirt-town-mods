@@ -5,8 +5,12 @@ EXPORTS
     CreateFileW
     CreateThread
     DisableThreadLibraryCalls
+    GetFileAttributesW
     GetFileSize
+    GetLastError
     GetModuleHandleA
+    GetTickCount64
+    MultiByteToWideChar
     ReadFile
     SetEvent
     VirtualAlloc

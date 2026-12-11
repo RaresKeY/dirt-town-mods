@@ -7,6 +7,7 @@
  * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
  */
 
+#include "dt_control_settings_file.h"
 #include "dt_controls_ui_api.h"
 #include "dt_engine_sounds_api.h"
 #include "dt_ground_query.h"
@@ -936,7 +937,7 @@ int16_t g_audio_last_l = 0;
 int16_t g_audio_last_r = 0;
 void* g_sfx_audio_stream = nullptr;
 uint32_t g_audio_open_retry_cd = 0u;
-bool g_sfx_cfg_loaded = false;
+dt_control_settings::FileState g_sfx_config{};
 uint32_t g_sfx_volume_pct = 100u;
 bool g_sfx_muted = false;
 uint32_t g_eng_volume_pct = 90u;
@@ -2584,7 +2585,7 @@ uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, dt_vf::DtSeatPoseOut* 
 
 void poll_local_vehicle_controls(void* world, float dt);
 void sync_seated_avatar_frame(void* world, float dt);
-void save_sfx_config();
+void mark_sfx_config_changed();
 
 void WIN_ABI hook_avatar_pose_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_pose_prep);
@@ -3769,11 +3770,11 @@ void poll_local_vehicle_controls(void* world, float dt) {
         const bool pad_cycle_layout = vf_pad_is_custom(dt_vf::CycleLayout)
             ? vf_eval_pad_custom_pressed(dt_vf::CycleLayout, pad_axes, prev_pad_axes, pad_btn_mask, prev_pad_btn_mask)
             : pad_act.cycle_layout;
-        if (kb_cycle_layout || pad_cycle_layout) {
+        if (g_sfx_config.ready() && (kb_cycle_layout || pad_cycle_layout)) {
             g_skid_layout_pref = static_cast<uint8_t>((g_skid_layout_pref + 1u) % 5u);
             v.op.layout = static_cast<dt_vf::SkidControlLayout>(g_skid_layout_pref);
             g_vf_bindings.apply_layout_preset(v.op.layout);
-            save_sfx_config();
+            mark_sfx_config_changed();
             set_toast(dt_vf::skid_layout_name(v.op.layout));
         }
     }
@@ -4677,21 +4678,26 @@ float read_game_master_volume() {
     return dt_vf::clampf(vol, 0.0f, 1.5f);
 }
 
-void load_sfx_config_once() {
-    if (g_sfx_cfg_loaded) return;
-    g_sfx_cfg_loaded = true;
-    if (!g_settings_dir || !g_sdl_load_file_slot || !*g_sdl_load_file_slot || !g_sdl_free_slot || !*g_sdl_free_slot) return;
+bool build_sfx_config_path(char* path, size_t capacity) {
+    constexpr char kFilename[] = "\\settings.vehicle_framework.toml";
+    if (!g_settings_dir || capacity < sizeof(kFilename)) return false;
     const StockPath* sp = g_settings_dir();
-    if (!sp || !sp->data || sp->length == 0u || sp->length + 40u >= sizeof(g_path_tmp0)) return;
-    for (size_t i = 0; i < sp->length; ++i) g_path_tmp0[i] = sp->data[i];
-    g_path_tmp0[sp->length] = '\0';
-    cstr_append(g_path_tmp0, sizeof(g_path_tmp0), "/settings.vehicle_framework.toml");
-    size_t sz = 0u;
-    auto* raw = static_cast<const char*>((*g_sdl_load_file_slot)(g_path_tmp0, &sz));
-    if (!raw || sz == 0u) {
-        if (raw) (*g_sdl_free_slot)(const_cast<char*>(raw));
-        return;
+    if (!sp || !sp->data || sp->length == 0u || sp->length > capacity - sizeof(kFilename)) return false;
+    for (size_t i = 0; i < sp->length; ++i) {
+        if (sp->data[i] == '\0') return false;
+        path[i] = sp->data[i];
     }
+    path[sp->length] = '\0';
+    return cstr_append(path, capacity, kFilename);
+}
+
+bool read_sfx_config() {
+    if (!g_sdl_load_file_slot || !*g_sdl_load_file_slot || !g_sdl_free_slot || !*g_sdl_free_slot) return false;
+    char path[512];
+    if (!build_sfx_config_path(path, sizeof(path))) return false;
+    size_t sz = 0u;
+    auto* raw = static_cast<const char*>((*g_sdl_load_file_slot)(path, &sz));
+    if (!raw) return dt_control_settings::file_missing(path);
     size_t pos = 0u;
     while (pos < sz) {
         size_t s = pos;
@@ -4728,27 +4734,21 @@ void load_sfx_config_once() {
             g_eng_volume_pct = (val > 150u) ? 150u : val;
         } else if (parse_u32_key("engine_muted", val)) {
             g_eng_muted = (val != 0u);
-        } else if (parse_u32_key("skid_control_layout", val)) {
-            g_skid_layout_pref = static_cast<uint8_t>(val < 5u ? val : 0u);
         }
     }
     dt_vf::parse_bindings_toml(g_vf_bindings, raw, sz);
     g_skid_layout_pref = static_cast<uint8_t>(g_vf_bindings.layout);
     (*g_sdl_free_slot)(const_cast<char*>(raw));
+    return true;
 }
 
-void save_sfx_config() {
-    if (!g_settings_dir || !g_sdl_save_file_slot || !*g_sdl_save_file_slot || !g_sdl_rename_path_slot || !*g_sdl_rename_path_slot) return;
-    const StockPath* sp = g_settings_dir();
-    if (!sp || !sp->data || sp->length == 0u || sp->length + 48u >= sizeof(g_path_tmp0)) return;
-    for (size_t i = 0; i < sp->length; ++i) {
-        g_path_tmp0[i] = sp->data[i];
-        g_path_tmp1[i] = sp->data[i];
-    }
-    g_path_tmp0[sp->length] = '\0';
-    g_path_tmp1[sp->length] = '\0';
-    cstr_append(g_path_tmp0, sizeof(g_path_tmp0), "/settings.vehicle_framework.toml");
-    cstr_append(g_path_tmp1, sizeof(g_path_tmp1), "/settings.vehicle_framework.toml.tmp");
+bool write_sfx_config() {
+    if (!g_sdl_save_file_slot || !*g_sdl_save_file_slot || !g_sdl_rename_path_slot || !*g_sdl_rename_path_slot) return false;
+    char path[512];
+    char temp_path[sizeof(path) + 4u]{};
+    if (!build_sfx_config_path(path, sizeof(path))
+        || !cstr_append(temp_path, sizeof(temp_path), path)
+        || !cstr_append(temp_path, sizeof(temp_path), ".tmp")) return false;
     g_vf_bindings.layout = static_cast<dt_vf::SkidControlLayout>(g_skid_layout_pref < 5u ? g_skid_layout_pref : 0u);
     g_sfx_toml_tmp[0] = '\0';
     cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "# Dirt Town Vehicle Framework audio & control settings\nsfx_volume_pct = ");
@@ -4769,9 +4769,25 @@ void save_sfx_config() {
                                          sizeof(g_sfx_toml_tmp) - hdr_len, /*include_layout_line=*/false)
         : 0u;
     const size_t len = hdr_len + bind_len;
-    if ((*g_sdl_save_file_slot)(g_path_tmp1, g_sfx_toml_tmp, len)) {
-        (*g_sdl_rename_path_slot)(g_path_tmp1, g_path_tmp0);
+    return (*g_sdl_save_file_slot)(temp_path, g_sfx_toml_tmp, len)
+        && (*g_sdl_rename_path_slot)(temp_path, path);
+}
+
+void reset_sfx_control_bindings() {
+    g_vf_bindings.reset_all(dt_vf::SkidControlLayout::ClassicKb);
+    g_skid_layout_pref = 0u;
+}
+
+void service_sfx_config() {
+    if (g_sfx_config.needs_service()) {
+        g_sfx_config.service(dt_control_settings::clock_ms(), read_sfx_config,
+                             reset_sfx_control_bindings, write_sfx_config);
     }
+}
+
+void mark_sfx_config_changed() {
+    g_sfx_config.changed();
+    service_sfx_config();
 }
 
 bool WIN_ABI hook_sdl_poll_event(void* ev) {
@@ -4817,18 +4833,18 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
             else if (btn == 3u) g_mouse_rmb_down = down;
         }
         // Live KB / Mouse rebind capture inside native Settings -> Controls -> EDIT
-        if (g_vf_ctrl_ui.capture.active) {
+        if (g_sfx_config.ready() && g_vf_ctrl_ui.capture.active) {
             if (type == 0x300u /* SDL_EVENT_KEY_DOWN */) {
                 const uint32_t sc = *reinterpret_cast<const uint32_t*>(raw + 0x18u);
                 const auto cres = dt_vf::vf_process_key_capture(g_vf_ctrl_ui, g_vf_bindings, sc, raw[0x25u] != 0u);
-                if (cres == dt_vf::VfCaptureResult::Bound) save_sfx_config();
+                if (cres == dt_vf::VfCaptureResult::Bound) mark_sfx_config_changed();
                 continue;
             }
             if (type == 0x401u /* SDL_EVENT_MOUSE_BUTTON_DOWN */) {
                 const uint8_t btn = raw[0x18u];
                 const auto cres = dt_vf::vf_process_mouse_capture(g_vf_ctrl_ui, g_vf_bindings, btn);
                 if (cres == dt_vf::VfCaptureResult::Bound) {
-                    save_sfx_config();
+                    mark_sfx_config_changed();
                     continue;
                 }
             }
@@ -4935,7 +4951,7 @@ dt_vf::Vec3d compute_cue_world_pos_cached(const dt_vf::VehicleInstance& v, const
 }
 
 void pump_vf_sfx(bool muted) {
-    load_sfx_config_once();
+    service_sfx_config();
     const bool hard_muted = muted || g_window_minimized;
     const float game_vol = read_game_master_volume();
     const uint32_t sfx_pct = (g_sfx_volume_pct > 150u) ? 150u : g_sfx_volume_pct;
@@ -5743,7 +5759,7 @@ const DtControlsUiApi g_vf_controls_ui_vtable = {
 
 uint64_t WIN_ABI hook_controls_panel(void* state, uint64_t a2, uint64_t a3, uint64_t a4,
                                      uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9) {
-    load_sfx_config_once();
+    service_sfx_config();
     g_controls_panel_frame = g_ui_frame_seq;
     g_vf_ctrl_ui.on_panel_begin(state, g_controls_ui_svc);
     auto orig = reinterpret_cast<ControlsPanelFn>(g_orig_controls_panel);
@@ -5778,7 +5794,8 @@ void WIN_ABI hook_controls_before_filter(const UiVec2& pos) {
 
 void WIN_ABI hook_controls_scroll_end(void* text_str) {
     if (g_vf_ctrl_ui.on_scroll_end_should_draw(g_controls_ui_svc)) {
-        if (dt_vf::draw_vf_controls_sections(g_vf_ctrl_imgui, g_vf_ctrl_ui, g_vf_bindings, g_controls_ui_svc)) {
+        if (dt_vf::draw_vf_controls_sections(
+                g_vf_ctrl_imgui, g_vf_ctrl_ui, g_vf_bindings, g_sfx_config.ready(), g_controls_ui_svc)) {
             g_skid_layout_pref = static_cast<uint8_t>(g_vf_bindings.layout);
             for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
                 auto& vv = g_vf.vehicles[i];
@@ -5787,7 +5804,7 @@ void WIN_ABI hook_controls_scroll_end(void* text_str) {
                     vv.op.layout = g_vf_bindings.layout;
                 }
             }
-            save_sfx_config();
+            mark_sfx_config_changed();
         }
     }
     auto orig = reinterpret_cast<ControlsScrollEndFn>(g_orig_controls_scroll_end);
@@ -5803,22 +5820,22 @@ int32_t WIN_ABI hook_controls_auto_showing(void* world) {
 void WIN_ABI hook_controls_reset_confirm(void* bindings_mgr) {
     auto orig = reinterpret_cast<ControlsResetConfirmFn>(g_orig_controls_reset_confirm);
     if (orig) orig(bindings_mgr);
-    g_vf_bindings.reset_all(dt_vf::SkidControlLayout::ClassicKb);
-    g_skid_layout_pref = 0u;
     g_vf_ctrl_ui.capture.cancel();
-    save_sfx_config();
+    g_sfx_config.request_reset();
+    service_sfx_config();
 }
 
 template <size_t Site>
 void WIN_ABI hook_imgui_render() {
     ++g_ui_frame_seq;
+    service_sfx_config();
     if (g_vf_ctrl_ui.capture.active) {
-        if (g_ui_frame_seq > g_controls_panel_frame + 2u) {
+        if (!g_sfx_config.ready() || g_ui_frame_seq > g_controls_panel_frame + 2u) {
             g_vf_ctrl_ui.capture.cancel();
         } else {
             const dt_vf::GamepadRawState cpad = poll_sdl_gamepad();
             if (dt_vf::vf_process_gamepad_capture(g_vf_ctrl_ui, g_vf_bindings, cpad) == dt_vf::VfCaptureResult::Bound) {
-                save_sfx_config();
+                mark_sfx_config_changed();
             }
         }
     }
@@ -7000,7 +7017,14 @@ void on_mod_settings_ui(float row_height, void*) {
         if (save_sidecar_to_disk(g_active_site_hash)) set_toast("Saved vehicle sidecar");
     }
 
-    load_sfx_config_once();
+    service_sfx_config();
+    const bool settings_ready = g_sfx_config.ready();
+    if (!settings_ready) {
+        const UiVec2 origin = g_ui_cursor();
+        g_ui_draw_label(0, {origin.x, origin.y + unit * 0.25f}, "Waiting for Vehicle Framework settings", 0.0f, 0);
+        if (g_ui_set_cursor) g_ui_set_cursor({origin.x, origin.y + line_h});
+        else if (g_ui_dummy) g_ui_dummy({1.0f, line_h});
+    }
     bool cfg_dirty = false;
     static constexpr const char* kLayoutLabels[5] = {
         "Layout: DirtTown Dozer###vf_lay",
@@ -7009,7 +7033,8 @@ void on_mod_settings_ui(float row_height, void*) {
         "Layout: Pad Hold LB###vf_lay",
         "Layout: Dual-Stick ISO###vf_lay",
     };
-    if (g_ui_paper_button(kLayoutLabels[g_skid_layout_pref < 5u ? g_skid_layout_pref : 0u], 0u, 0u, 0.82f, nullptr)) {
+    if (settings_ready && g_ui_paper_button(
+            kLayoutLabels[g_skid_layout_pref < 5u ? g_skid_layout_pref : 0u], 0u, 0u, 0.82f, nullptr)) {
         g_skid_layout_pref = static_cast<uint8_t>((g_skid_layout_pref + 1u) % 5u);
         g_vf_bindings.apply_layout_preset(static_cast<dt_vf::SkidControlLayout>(g_skid_layout_pref));
         cfg_dirty = true;
@@ -7053,10 +7078,12 @@ void on_mod_settings_ui(float row_height, void*) {
         }
         if (g_ui_set_cursor) g_ui_set_cursor({origin.x, origin.y + line_h});
     };
-    volume_row("SFX", "-10%###vf_svdn", "+10%###vf_svup", "Mute###vf_smute", "Unmute###vf_smute",
-        g_sfx_volume_pct, g_sfx_muted, false);
-    volume_row("Engine", "-10%###vf_evdn", "+10%###vf_evup", "Mute###vf_emute", "Unmute###vf_emute",
-        g_eng_volume_pct, g_eng_muted, true);
+    if (settings_ready) {
+        volume_row("SFX", "-10%###vf_svdn", "+10%###vf_svup", "Mute###vf_smute", "Unmute###vf_smute",
+            g_sfx_volume_pct, g_sfx_muted, false);
+        volume_row("Engine", "-10%###vf_evdn", "+10%###vf_evup", "Mute###vf_emute", "Unmute###vf_emute",
+            g_eng_volume_pct, g_eng_muted, true);
+    }
 
     if (g_toast_timer_s > 0.0f && g_toast_msg[0] != '\0') {
         const UiVec2 origin = g_ui_cursor();
@@ -7064,7 +7091,7 @@ void on_mod_settings_ui(float row_height, void*) {
         if (g_ui_set_cursor) g_ui_set_cursor({origin.x, origin.y + line_h});
     }
     if (g_ui_dummy) g_ui_dummy({1.0f, unit * 0.25f});
-    if (cfg_dirty) save_sfx_config();
+    if (cfg_dirty) mark_sfx_config_changed();
 }
 
 void draw_forward_station_window() {

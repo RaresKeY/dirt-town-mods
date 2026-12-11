@@ -473,6 +473,7 @@ inline bool draw_vf_controls_sections(
     const VfControlsImGuiApi& ui,
     VfControlsUiContext& ctx,
     VfBindings& bindings,
+    bool settings_ready,
     const DtControlsUiApi* coord = nullptr
 ) {
     if (!ui.cursor || !ui.set_cursor || !ui.available || !ui.font_size || !ui.draw_label
@@ -484,6 +485,12 @@ inline bool draw_vf_controls_sections(
     const float unit = maxf(12.0f, ui.font_size());
     const float avail_w = ui.available().x;
     if (avail_w < 220.0f) return false;
+    if (!settings_ready) {
+        const VfUiVec2 pos = ui.cursor();
+        ui.draw_label(0, {pos.x, pos.y + unit * 0.25f}, "Waiting for Vehicle Framework settings", 0.0f, 0);
+        ui.dummy({avail_w, unit * 1.55f});
+        return false;
+    }
 
     void* dl = ui.get_window_drawlist ? ui.get_window_drawlist() : nullptr;
 

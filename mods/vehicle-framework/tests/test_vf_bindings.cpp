@@ -553,6 +553,7 @@ struct MockUiState {
     std::string click_selectable;
     std::string click_button_substr;
     bool saw_capture_strip = false;
+    bool saw_settings_pending = false;
     int push_depth = 0;
 
     struct BtnRect {
@@ -574,6 +575,9 @@ dt_vf::VfUiVec2 VF_CTRL_UI_ABI mock_available() { return {g_mock_ui->avail_w, 60
 void  VF_CTRL_UI_ABI mock_draw_label(int, dt_vf::VfUiVec2, const char* txt, float, int) {
     if (txt && (std::strstr(txt, "Listening (") || std::strstr(txt, "Holding LB +"))) {
         g_mock_ui->saw_capture_strip = true;
+    }
+    if (txt && std::strcmp(txt, "Waiting for Vehicle Framework settings") == 0) {
+        g_mock_ui->saw_settings_pending = true;
     }
 }
 float VF_CTRL_UI_ABI mock_font_size() { return g_mock_ui->font_sz; }
@@ -809,7 +813,7 @@ void test_paper_ui_and_capture() {
         mock.click_button_substr.clear();
         mock.push_depth = 0;
 
-        const bool changed = dt_vf::draw_vf_controls_sections(ui_api, ctx, b, &g_test_coord_api);
+        const bool changed = dt_vf::draw_vf_controls_sections(ui_api, ctx, b, true, &g_test_coord_api);
         CHECK(!changed, "Idle draw returns changed == false");
         CHECK(mock.push_depth == 0, "push_id / pop_id balanced");
         CHECK(mock.buttons.size() > 100u, "Rendered preset buttons + section headers + 36*6 bind/clear cells");
@@ -835,38 +839,50 @@ void test_paper_ui_and_capture() {
     // Open All / Fold All sync via state + 0x08
     state.fold_mask = 0u;
     mock.cur = {0.0f, 0.0f};
-    dt_vf::draw_vf_controls_sections(ui_api, ctx, b, &g_test_coord_api);
+    dt_vf::draw_vf_controls_sections(ui_api, ctx, b, true, &g_test_coord_api);
     CHECK(!ctx.sec_open[0] && !ctx.sec_open[1] && !ctx.sec_open[2] && !ctx.sec_open[3],
           "fold_mask -> 0 folds all 4 sections");
 
     state.fold_mask = 1u;
     mock.cur = {0.0f, 0.0f};
-    dt_vf::draw_vf_controls_sections(ui_api, ctx, b, &g_test_coord_api);
+    dt_vf::draw_vf_controls_sections(ui_api, ctx, b, true, &g_test_coord_api);
     CHECK(ctx.sec_open[0] && ctx.sec_open[1] && ctx.sec_open[2] && ctx.sec_open[3],
           "fold_mask -> 1 opens all 4 sections");
+
+    b.set_kb_bind(dt_vf::Horn, 0u, dt_vf::key_bind(29));
+    mock.buttons.clear();
+    mock.click_button_substr = "vf_pre_rst";
+    mock.cur = {0.0f, 0.0f};
+    CHECK(!dt_vf::draw_vf_controls_sections(ui_api, ctx, b, false, &g_test_coord_api),
+          "Pending settings prevent the controls panel from changing bindings");
+    CHECK(mock.saw_settings_pending && mock.buttons.empty(), "Pending settings show a status without edit buttons");
+    CHECK(b.actions[dt_vf::Horn].kb[0] == dt_vf::key_bind(29), "Pending settings preserve a custom binding");
+    mock.click_button_substr = "vkb_4_0_0";
+    dt_vf::draw_vf_controls_sections(ui_api, ctx, b, false, &g_test_coord_api);
+    CHECK(!ctx.capture.active, "Pending settings prevent keyboard capture from starting");
 
     // Click preset button ("Track Levers") & then "Reset All"
     mock.click_button_substr = "vf_pre_track";
     mock.cur = {0.0f, 0.0f};
-    CHECK(dt_vf::draw_vf_controls_sections(ui_api, ctx, b, &g_test_coord_api), "Clicking Track Levers returns changed");
+    CHECK(dt_vf::draw_vf_controls_sections(ui_api, ctx, b, true, &g_test_coord_api), "Clicking Track Levers returns changed");
     CHECK(b.layout == dt_vf::SkidControlLayout::TrackLevers, "Clicking Track Levers switches layout");
 
     mock.click_button_substr = "vf_pre_rst";
     mock.cur = {0.0f, 0.0f};
-    CHECK(dt_vf::draw_vf_controls_sections(ui_api, ctx, b, &g_test_coord_api), "Clicking Reset All returns changed");
+    CHECK(dt_vf::draw_vf_controls_sections(ui_api, ctx, b, true, &g_test_coord_api), "Clicking Reset All returns changed");
     CHECK(b.layout == dt_vf::SkidControlLayout::ClassicKb, "Clicking Reset All restores ClassicKb");
 
     // Capture strip & KB/Mouse/Gamepad (including LB+Button chord!) capture state machine
     mock.click_button_substr = "vkb_4_0_0"; // Horn KB slot 0
     mock.cur = {0.0f, 0.0f};
-    dt_vf::draw_vf_controls_sections(ui_api, ctx, b, &g_test_coord_api);
+    dt_vf::draw_vf_controls_sections(ui_api, ctx, b, true, &g_test_coord_api);
     CHECK(ctx.capture.active && ctx.capture.action == dt_vf::Horn && ctx.capture.column == 0u && ctx.capture.slot == 0u,
           "Clicking KB bind cell starts capture");
 
     mock.click_button_substr.clear();
     mock.saw_capture_strip = false;
     mock.cur = {0.0f, 0.0f};
-    dt_vf::draw_vf_controls_sections(ui_api, ctx, b, &g_test_coord_api);
+    dt_vf::draw_vf_controls_sections(ui_api, ctx, b, true, &g_test_coord_api);
     CHECK(mock.saw_capture_strip, "Active capture renders prompt strip");
 
     // Escape cancels capture without modifying binding
