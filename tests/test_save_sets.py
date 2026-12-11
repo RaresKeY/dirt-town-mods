@@ -127,7 +127,8 @@ class SaveSetTests(unittest.TestCase):
         late = "saves/second.save"
         write(self.profile, save, "vanilla")
         save_sets.finish_save_switch(self.prepare("vanilla", "mods", keep_if_new=True))
-        live = write(self.profile, save, "modded")
+        # Save switching resolves the profile path before replacing its files.
+        live = write(self.profile, save, "modded").resolve()
         extra = write(self.profile, late, "modded extra")
         mtimes = live.stat().st_mtime_ns, extra.stat().st_mtime_ns
         transition = self.prepare("mods", "vanilla")
@@ -163,7 +164,7 @@ class SaveSetTests(unittest.TestCase):
         write(self.profile, save, "vanilla")
         save_sets.finish_save_switch(self.prepare("vanilla", "mods", keep_if_new=True))
         write(self.profile, save, "modded")
-        source_only = write(self.profile, extra, "extra progress")
+        source_only = write(self.profile, extra, "extra progress").resolve()
         transition = self.prepare("mods", "vanilla")
         replace = os.replace
 
