@@ -685,6 +685,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_health.add_argument("--full-verify", action="store_true", help="Verify all stock depot files for the installed build")
     p_health.add_argument("--mod", action="append", default=[], help="Preview a selected mod's build compatibility (repeatable)")
 
+    p_hooks = sub.add_parser(
+        "native-hooks",
+        help="Preview verified native hook overlaps",
+        description="Inspect native hook overlaps for a game build. Without --profile or --mod, inspect the loader's default enabled mods.",
+    )
+    p_hooks.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
+    hook_selection = p_hooks.add_mutually_exclusive_group()
+    hook_selection.add_argument("--profile", metavar="NAME", help="Inspect the selections in a named loader profile")
+    hook_selection.add_argument("--mod", metavar="ID", action="append", default=[], help="Mod ID to inspect (repeatable)")
+    p_hooks.add_argument("--json", action="store_true", help="Print the hook report as JSON")
+
     p_updates = sub.add_parser("updates", help="Preview a local bundle or mod update without installing it")
     p_updates.add_argument("source", type=Path, nargs="?", help="Bundle ZIP, mod ZIP, or folder (defaults to Downloads)")
     p_updates.add_argument("--game", type=Path, help="Optional Dirt Town folder for build compatibility")
@@ -1022,6 +1033,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 detected_build = st.build_id if st.exe_is_stock else None
                 report = mod_build_compatibility(chosen, st.exe_sha256, detected_build, st.steam_branch)
                 print(format_mod_build_compatibility(exe_lbl if st.exe_is_stock else "Unrecognized executable", report))
+        elif args.command == "native-hooks":
+            from native_hooks import format_native_hooks, inspect_native_hooks
+
+            mods = discover_mods(kit_dir, data_dir)
+            explicit_chainloads = False
+            if args.profile is not None:
+                profile = load_profiles(data_dir).get(args.profile)
+                if profile is None:
+                    raise ValueError(f"Profile not found: {args.profile}")
+                enabled_ids, migration = migrate_tow_profile_selection(mods, profile["enabled_ids"])
+                if migration:
+                    print(migration, file=sys.stderr)
+                chosen = select_mods(mods, enabled_ids)
+                explicit_chainloads = bool(profile["chainload_dlls"])
+            else:
+                chosen = select_mods(mods, args.mod) if args.mod else _default_enabled_mods(mods, kit_dir)
+            report = inspect_native_hooks(args.game, chosen, kit_dir, LOADER_DIR, explicit_chainloads=explicit_chainloads)
+            if args.json:
+                print(json.dumps(_serialize_json_item(report), indent=2))
+            else:
+                _print_console_report(format_native_hooks(report))
         elif args.command == "updates":
             from updates import default_downloads_dir, preview_updates
 
