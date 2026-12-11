@@ -112,19 +112,13 @@ def list_inbox_entries(data_dir: Path, *, create: bool = False) -> tuple[Path, .
     return tuple(paths)
 
 
-def _unchanged_inbox_file(expected: os.stat_result, current: os.stat_result) -> bool:
-    return os.path.samestat(expected, current) and (
-        expected.st_mode, expected.st_size, expected.st_mtime_ns, expected.st_ctime_ns,
-    ) == (
-        current.st_mode, current.st_size, current.st_mtime_ns, current.st_ctime_ns,
-    )
-
-
 @contextmanager
 def _inbox_source(path: Path, info: os.stat_result) -> Iterator[Path]:
     if not stat.S_ISREG(info.st_mode) or path.suffix.lower() != ".zip":
         yield path
         return
+    from revisions import unchanged_file_info
+
     # Ordinary ZIPs need a stable private copy for classification and DLL approval.
     if info.st_size > core.MAX_IMPORT_BYTES + (16 << 20):
         raise ValueError(f"Inbox ZIP exceeds the import size limit: {path.name}")
@@ -132,7 +126,9 @@ def _inbox_source(path: Path, info: os.stat_result) -> Iterator[Path]:
     with tempfile.TemporaryDirectory(prefix="dirttown-inbox-") as temp:
         snapshot = Path(temp) / path.name
         with os.fdopen(os.open(path, flags), "rb") as source, snapshot.open("xb") as output:
-            if not _unchanged_inbox_file(info, os.fstat(source.fileno())):
+            opened = os.fstat(source.fileno())
+            if (not unchanged_file_info(info, opened, path_to_descriptor=True)
+                    or not unchanged_file_info(info, core._local_source_info(path))):
                 raise ValueError(f"Inbox file changed while opening: {path.name}")
             remaining = info.st_size
             while remaining:
@@ -141,8 +137,8 @@ def _inbox_source(path: Path, info: os.stat_result) -> Iterator[Path]:
                     break
                 output.write(chunk)
                 remaining -= len(chunk)
-            if (remaining or source.read(1) or not _unchanged_inbox_file(info, os.fstat(source.fileno()))
-                    or not _unchanged_inbox_file(info, core._local_source_info(path))):
+            if (remaining or source.read(1) or not unchanged_file_info(opened, os.fstat(source.fileno()))
+                    or not unchanged_file_info(info, core._local_source_info(path))):
                 raise ValueError(f"Inbox file changed while reading: {path.name}")
         yield snapshot
 

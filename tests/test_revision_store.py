@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -79,6 +80,48 @@ class TestRevisionStore(unittest.TestCase):
         changed_metadata = revisions.retain_revision(self.data, core.load_pkg_metadata(later))
         self.assertNotIn(changed_metadata, {first, changed_path})
         self.assertEqual(revisions.load_revision(self.data, "third-party", changed_metadata).default_priority, 60)
+
+    def test_atomically_written_package_metadata_can_be_retained(self):
+        package = self.root / "overlay"
+        package.mkdir()
+        metadata = json.dumps({
+            "schema": 1, "id": "overlay", "kind": "overlay", "version": "1.0.0",
+            "deploy_meta": {"overlay_files": []},
+        }).encode()
+        core.atomic_write(package / core.PKG_META_FILENAME, metadata)
+        overlay = core.load_pkg_metadata(package)
+        digest = revisions.retain_revision(self.data, overlay)
+        restored = revisions.load_revision(self.data, overlay.id, digest)
+        self.assertEqual((restored.root_dir / core.PKG_META_FILENAME).read_bytes(), metadata)
+        self.assertEqual(revisions.package_tree_sha256(package), digest)
+
+    def test_windows_descriptor_ctime_must_stay_stable_after_open(self):
+        original_digest = revisions.package_tree_sha256(self.mod.root_dir)
+        expected = self.mod.plugin_dll.lstat()
+        fstat = os.fstat
+        calls = 0
+        changing = False
+
+        def descriptor_info(fd):
+            nonlocal calls
+            info = fstat(fd)
+            if not os.path.samestat(expected, info):
+                return info
+            calls += 1
+            return SimpleNamespace(
+                st_dev=info.st_dev, st_ino=info.st_ino, st_mode=info.st_mode,
+                st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                st_ctime_ns=info.st_ctime_ns + (2 if changing and calls == 2 else 1) * 100,
+            )
+
+        with patch.object(revisions.sys, "platform", "win32"), patch.object(revisions.os, "fstat", descriptor_info):
+            self.assertEqual(revisions.package_tree_sha256(self.mod.root_dir), original_digest)
+            self.assertEqual(calls, 2)
+            calls = 0
+            changing = True
+            with self.assertRaisesRegex(ValueError, "Revision file changed while being read"):
+                revisions.package_tree_sha256(self.mod.root_dir)
+            self.assertEqual(calls, 2)
 
     def test_missing_and_corrupt_revisions_fail_verification(self):
         self.assertEqual(revisions.list_revisions(self.data, self.mod.id), [])

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 import unicodedata
 
@@ -44,10 +45,14 @@ def _revision_parent(data_dir: Path, mod_id: str, *, create: bool = False) -> Pa
     return parent
 
 
-def _unchanged(before: os.stat_result, after: os.stat_result) -> bool:
+def unchanged_file_info(
+    before: os.stat_result, after: os.stat_result, *, path_to_descriptor: bool = False,
+) -> bool:
+    # Windows path stats can report creation time where descriptor stats report change time.
+    same_ctime = (path_to_descriptor and sys.platform == "win32") or before.st_ctime_ns == after.st_ctime_ns
     return (os.path.samestat(before, after) and before.st_mode == after.st_mode
             and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns
-            and before.st_ctime_ns == after.st_ctime_ns)
+            and same_ctime)
 
 
 def _tree_digest(root: Path, *, copy_to: Path | None = None) -> str:
@@ -86,7 +91,9 @@ def _tree_digest(root: Path, *, copy_to: Path | None = None) -> str:
             else:
                 output = target.open("xb") if target is not None else nullcontext()
                 with output as dst, os.fdopen(os.open(entry, _READ_FLAGS), "rb") as src:
-                    if not _unchanged(info, os.fstat(src.fileno())):
+                    opened = os.fstat(src.fileno())
+                    if (not unchanged_file_info(info, opened, path_to_descriptor=True)
+                            or not unchanged_file_info(info, core._local_source_info(entry))):
                         raise ValueError(f"Revision file changed while being read: {entry}")
                     remaining = size
                     while remaining:
@@ -97,14 +104,14 @@ def _tree_digest(root: Path, *, copy_to: Path | None = None) -> str:
                         if dst is not None:
                             dst.write(chunk)
                         remaining -= len(chunk)
-                    if remaining or src.read(1) or not _unchanged(info, os.fstat(src.fileno())):
+                    if remaining or src.read(1) or not unchanged_file_info(opened, os.fstat(src.fileno())):
                         raise ValueError(f"Revision file changed while being read: {entry}")
                     if dst is not None:
                         dst.flush()
                         os.fsync(dst.fileno())
-                if not _unchanged(info, core._local_source_info(entry)):
+                if not unchanged_file_info(info, core._local_source_info(entry)):
                     raise ValueError(f"Revision file changed while being read: {entry}")
-        if not _unchanged(before, core._local_source_info(directory)):
+        if not unchanged_file_info(before, core._local_source_info(directory)):
             raise ValueError(f"Revision directory changed while being read: {directory}")
         if destination is not None:
             _sync_directory(destination)

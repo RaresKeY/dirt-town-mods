@@ -1,6 +1,7 @@
 """Filesystem integration tests for the explicit Mod Inbox."""
 
 from pathlib import Path
+import os
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -80,6 +81,17 @@ class ModInboxTests(unittest.TestCase):
         self.assertEqual(library.list_archived(self.kit, self.data), [])
         self.assertFalse((self.data / library.ARCHIVED_MODS_DIR_NAME).exists())
         self.assertFalse((self.data / "mod-revisions").exists())
+
+    def test_atomically_moved_inbox_zip_uses_stable_file_identity(self) -> None:
+        download = self._mod_zip("sample.zip.part")
+        expected = download.read_bytes()
+        ready = self.inbox / "sample.zip"
+        os.replace(download, ready)
+
+        self.assertEqual(self._import(ready.name).status, "imported")
+        self.assertEqual(self._import(ready.name).status, "unchanged")
+        self.assertEqual(ready.read_bytes(), expected)
+        self.assertEqual(library.list_archived(self.kit, self.data), [])
 
     def test_identical_bundled_and_archived_packages_are_not_copied(self) -> None:
         source = self._mod_zip("sample.zip")
