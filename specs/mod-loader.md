@@ -281,3 +281,26 @@ explicit permission, including on a private display.
 - Linux CI covers unit tests, freestanding `version.dll` + `dlss.dll` Win64 PE compilation/link verification, and hygiene audit.
 - Windows CI builds the portable Windows x64 ZIP with `runtime/version.dll`, audits it for zero nested archives/leaks, extracts it into a path containing spaces with host Python stripped from `PATH`, and passes `Start Loader.cmd --smoke-test` (live `tkinter` window creation) + CLI commands.
 - Live NVIDIA D3D12 gameplay testing on native Windows is planned. [Roadmap](../ROADMAP.md)
+
+### Desktop startup
+
+Measure the time to first layout and to completion of deferred game inspection.
+Run each UI with fresh loader preferences and then repeat with those same
+preferences. Record platform, game build, installed mod count, and file hashing
+separately. Use the extracted Windows portable loader and All-in-One Bundle
+for Windows measurements.
+
+The Linux source baseline at `f36aead` used Public build `27184849` and a
+19-mod bundle. Each median is from three offscreen runs at a system load average
+of 34–37 on eight logical CPUs. First-layout timing starts after toolkit imports.
+Settled includes deferred inspection and media loading. Fresh runs used an empty
+loader data directory and retained the OS file cache.
+
+| UI | Fresh first layout / settled | Repeat first layout / settled |
+| --- | ---: | ---: |
+| Tk without Pillow | 1.23 / 3.52 s | 0.92 / 2.05 s |
+| Qt | 0.57 / 2.02 s | 0.55 / 0.57 s |
+
+Each fresh process hashed 321.23 MiB, including 290.04 MiB for `data.pack`.
+Repeat processes reused stored hashes and hashed zero bytes. Native Windows
+portable and Steam Deck startup measurements remain open.

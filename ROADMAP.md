@@ -55,7 +55,7 @@
   minutes for the window to open. The loader now defers game inspection until
   after opening and retains checksum results between runs. Time cold and
   repeat launches from the extracted Windows portable loader and All-in-One
-  Bundle, then check the shared improvements on Linux and Steam Deck.
+  Bundle and check Steam Deck. [Linux baseline and measurement method](specs/mod-loader.md#desktop-startup)
 - [x] **Add desktop mod search.** The Qt and Tk sidebars can filter the mod
   list by name alongside the existing multiplayer filters. Hidden mods keep
   their checkbox selections.
