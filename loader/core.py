@@ -5115,7 +5115,6 @@ def _select_shader_patches(
 @dataclass
 class _ShaderWrites:
     directory: Path
-    names: set[str]
     files: dict[str, tuple[bytes, str, str, os.stat_result, os.stat_result]]
     unchanged: dict[str, list[Any]]
 
@@ -5127,14 +5126,12 @@ def _prepare_shader_writes(
     if shaders_dst.is_symlink():
         raise ValueError(f"Refusing to deploy to symlink: {shaders_dst}")
     stock_shaders_dir = game_dir / "shaders"
-    desired_names: set[str] = set()
     skipped_fps: dict[str, list[Any]] = {}
     to_write: dict[str, tuple[bytes, str, str, os.stat_result, os.stat_result]] = {}
     shaders_rel_prefix = shaders_dst.relative_to(game_dir).as_posix()
 
     for stem, patch_path in selected.items():
         fname = f"{stem}.dxil"
-        desired_names.add(fname)
         stock_shader = stock_shaders_dir / fname
         try:
             patch_st = os.lstat(patch_path)
@@ -5183,16 +5180,12 @@ def _prepare_shader_writes(
         )
         to_write[fname] = (reconstructed_bytes, rel_key, patch_id, patch_st, stock_st)
 
-    return _ShaderWrites(shaders_dst, desired_names, to_write, skipped_fps)
+    return _ShaderWrites(shaders_dst, to_write, skipped_fps)
 
 
 def _commit_shader_writes(plan: _ShaderWrites, out_fps: dict[str, list[Any]]) -> None:
     shaders_dst = plan.directory
     _deployment_mkdir(shaders_dst, parents=True, exist_ok=True)
-    with os.scandir(shaders_dst) as it:
-        for entry in it:
-            if entry.name.endswith(".dxil") and entry.name not in plan.names and not entry.is_symlink():
-                _deployment_unlink(Path(entry.path))
     out_fps.update(plan.unchanged)
     for fname, (dxil_bytes, rel_key, patch_id, patch_st, stock_st) in plan.files.items():
         target = shaders_dst / fname
@@ -5277,8 +5270,6 @@ def _deploy_shader_pack(
             full_verify=full_verify,
             tag="atlas",
         )
-    elif atlas_dst.is_file() and not atlas_dst.is_symlink():
-        _deployment_unlink(atlas_dst)
 
 
 @dataclass(frozen=True)
@@ -5772,6 +5763,50 @@ def _matches_deployed_file(
     return (isinstance(fingerprint, list) and len(fingerprint) == 7
             and isinstance(fingerprint[6], str) and fingerprint[6].startswith(f"{tag}|")
             and fingerprint[3:6] == [info.st_size, info.st_mtime_ns, info.st_ino])
+
+
+def _prune_native_revision_files(
+    game_dir: Path, native_dir_name: str, replaced_ids: set[str],
+    previous: dict[str, Any], current: dict[str, list[Any]],
+) -> list[str]:
+    """Remove unchanged files retired by a replacement in the same managed directory."""
+    if not replaced_ids:
+        return []
+    current_paths = {os.path.normcase(key) for key in current}
+    copy_tags = {"asset", "atlas", "manifest", "mod_toml", "plugin_dll", "preset", "sync"}
+    preserved: list[str] = []
+    for key, fingerprint in previous.items():
+        if not key.startswith(f"{native_dir_name}/") or os.path.normcase(key) in current_paths:
+            continue
+        try:
+            relative = _safe_relpath(key)
+            if len(relative.parts) < 3 or relative.parts[1] not in replaced_ids or relative.as_posix() != key:
+                continue
+            for part in relative.parts:
+                _local_source_name(part)
+            if not _install_directory_exists(game_dir, relative.parent):
+                continue
+            path = game_dir / relative
+            info = _local_source_info(path)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            preserved.append(key)
+            continue
+
+        matches = False
+        if stat.S_ISREG(info.st_mode) and isinstance(fingerprint, list):
+            if len(fingerprint) == 11 and fingerprint[0] == "dxil":
+                matches = fingerprint[8:11] == [info.st_size, info.st_mtime_ns, info.st_ino]
+            elif len(fingerprint) == 7 and isinstance(fingerprint[6], str):
+                tag = fingerprint[6].partition("|")[0]
+                matches = tag in copy_tags and _matches_deployed_file(path, info, fingerprint, None, tag=tag)
+        if matches:
+            _deployment_unlink(path)
+            _remove_empty_parents(path.parent, game_dir / native_dir_name / relative.parts[1])
+        else:
+            preserved.append(key)
+    return preserved
 
 
 def _read_recorded_digest(value: object) -> str | None:
@@ -7280,16 +7315,9 @@ def deploy_to_steam(
                     src_id=str(mod.plugin_dll),
                 )
 
-            # Stream declared runtime assets atomically for both plugins and shader packs,
-            # and prune stale removed files inside retained <mod>/assets/ on re-deploy.
-            desired_asset_strs: set[str] = set()
-            has_assets_sub = False
             for rel_asset in mod.assets:
                 rel_p = _safe_relpath(rel_asset)
                 rel_posix = rel_p.as_posix()
-                desired_asset_strs.add(rel_posix)
-                if rel_p.parts and rel_p.parts[0] == "assets":
-                    has_assets_sub = True
                 asset_src = mod.root_dir / rel_p
                 asset_dst = dst / rel_p
                 _copy_file_incremental(
@@ -7302,29 +7330,11 @@ def deploy_to_steam(
                     tag="asset",
                     src_id=f"{mod_root_str}/{rel_posix}",
                 )
-            assets_dir = dst / "assets"
-            if assets_dir.is_dir() and not assets_dir.is_symlink():
-                dst_str = str(dst)
-                for cur_root, dirs, files in os.walk(assets_dir, topdown=False, followlinks=False):
-                    rel_dir = os.path.relpath(cur_root, dst_str).replace(os.sep, "/")
-                    for fname in files:
-                        fpath = os.path.join(cur_root, fname)
-                        if os.path.islink(fpath):
-                            continue
-                        if f"{rel_dir}/{fname}" not in desired_asset_strs:
-                            _deployment_unlink(Path(fpath))
-                    for dname in dirs:
-                        dpath = os.path.join(cur_root, dname)
-                        if not os.path.islink(dpath):
-                            try:
-                                _deployment_rmdir(Path(dpath))
-                            except OSError:
-                                pass
-                if not has_assets_sub:
-                    try:
-                        _deployment_rmdir(assets_dir)
-                    except OSError:
-                        pass
+        preserved_native_files = _prune_native_revision_files(
+            game_dir, native_dir_name, installed_native_ids & owned_native, prev_deployed_fps, new_deployed_fps,
+        )
+        warnings.extend(f"Preserved obsolete mod file {name} because its previous deployment could not be verified."
+                        for name in preserved_native_files)
 
         # 5. Deploy verified provider DLLs and remove unused previously managed providers.
         for stale_prov in prev_providers - set(providers):
