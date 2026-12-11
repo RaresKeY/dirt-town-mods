@@ -253,8 +253,8 @@ refusing a loadout with no surviving mod or chainload.
   DLLs, configs, and assets together and can remove them as a unit.
 - [x] Let native packages require a minimum version of an existing hard
   dependency. [Versioned dependencies](#versioned-dependencies)
-- [ ] Add a declarative way to require a registered service version. The SDK
-  already lets native plugins query service versions at runtime.
+- [x] Add a declarative way to require a registered service version.
+  [Native service requirements](#native-service-requirements)
 - [ ] Look into keeping multiple versions of a mod installed and choosing the
   right one per profile and game build.
 - [x] Extend conflict reporting to verified native hook overlaps. [Native hook overlap report](#native-hook-overlap-report)
@@ -284,6 +284,26 @@ minimum. A blocked dependency can also block its dependents. The desktop shows
 the minimum and the version found. The updated native host checks floors
 when building the initialization order and validating in-game selections.
 Older hosts continue to enforce the existing plain `requires` list.
+
+### Native service requirements
+
+A schema 2 plugin with a DLL can advertise service versions with
+`"provides_services": {"dt.vehicle_framework": 1}`. A dependent lists that
+plugin in `requires` and can declare
+`"requires_services": {"vehicle-framework": {"dt.vehicle_framework": 1}}`.
+Each required service names one provider. A package can advertise up to 16
+services and require up to 16. Service names start with a lowercase ASCII
+letter and use lowercase letters, digits, periods, underscores, or hyphens,
+up to 63 bytes. Versions are positive 32-bit integers. A required version is
+an inclusive minimum.
+
+Compatibility, selection, `check-package`, and Apply inspect the named
+provider's manifest. The host checks the same declarations when planning and
+validating selections. Before loading a dependent DLL, it also verifies that
+the named provider initialized successfully and registered the required
+service version during its own `dt_mod_init`. A registration by another
+plugin cannot satisfy this edge. A skipped dependent also blocks plugins
+that require it. [Runtime service registration](runtime-host.md#plugin-abi-v1-sdkdt_mod_apih)
 
 ### Native hook overlap report
 

@@ -120,3 +120,63 @@ class TestVersionedDependencies(unittest.TestCase):
         installed.write_text(json.dumps(raw), encoding="utf-8")
         self.assertEqual(core.inspect_game(self.game, self.kit, LOADER_DIR, data_dir=self.data).active_mods,
                          (framework.id,))
+
+    def test_service_floor_requires_the_named_provider_advertisement(self):
+        consumer = self._mod("consumer", requires=["framework"],
+                             requires_versions={"framework": "1.0.0"},
+                             requires_services={"framework": {"dt.fixture": 2}})
+        alternate = self._mod("alternate", version="9.0.0", provides_services={"dt.fixture": 9})
+        provider = self._mod("framework", version="1.0.0", provides_services={"dt.fixture": 1})
+        mods = [provider, alternate, consumer]
+
+        with self.assertRaisesRegex(ValueError, r"framework service dt\.fixture >= 2 \(advertises 1\)"):
+            self._apply(mods)
+        self.assertEqual({path.name for path in self.game.iterdir()}, {"dirttown.exe"})
+        selected, notes = core.reconcile_mod_selection(mods, {"alternate"}, "consumer", True)
+        self.assertEqual(selected, {"alternate"})
+        self.assertIn("framework service dt.fixture >= 2", notes[0])
+        compatibility = core.mod_build_compatibility(mods, self.digest, "27184849", None)
+        self.assertTrue(compatibility[-1].excluded)
+        self.assertIn("advertises 1", compatibility[-1].detail)
+
+        legacy = self._mod("framework", version="9.0.0")
+        self.assertIn("no service version advertised", core.mod_requirement_label(consumer, "framework", legacy))
+        supported = self._mod("framework", version="1.0.0", provides_services={"dt.fixture": 2})
+        ready, _ = core.reconcile_mod_selection([supported, consumer], set(), "consumer", True)
+        self.assertEqual(ready, {"framework", "consumer"})
+        self.assertEqual(set(self._apply([supported, consumer])["enabled_mods"]), ready)
+
+    def test_versioned_service_manifest_rejects_invalid_maps(self):
+        cases = (
+            {"provides_services": None}, {"provides_services": {"Dt.Fixture": 1}},
+            {"provides_services": {"dt.fixture": True}}, {"provides_services": {"dt.fixture": 0}},
+            {"provides_services": {"dt.fixture": 1 << 32}},
+            {"requires_services": {"not-required": {"dt.fixture": 2}}},
+            {"requires_services": {"framework": {}}},
+            {"requires_services": {"framework": {"dt.fixture": 2}, "other": {"dt.fixture": 1}}},
+            {"requires_services": {"framework": {f"dt.s{n}": 2 for n in range(16)}, "other": {"dt.extra": 1}}},
+        )
+        for entries in cases:
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                self._mod("consumer", requires=["framework", "other"], **entries)
+
+        parsed = self._mod("framework", provides_services={"a" * 63: 0xFFFFFFFF})
+        self.assertEqual(parsed.provides_services, (("a" * 63, 0xFFFFFFFF),))
+
+    def test_status_uses_installed_service_advertisements_for_saved_choices(self):
+        provider = self._mod("framework", provides_services={"dt.fixture": 2})
+        consumer = self._mod("consumer", requires=["framework"], requires_services={"framework": {"dt.fixture": 2}})
+        self._apply([provider, consumer])
+        base = self.game / core.CONFIG_FILENAME
+        override = self.game / core.INGAME_CONFIG_FILENAME
+        override.write_text(f'{core.INGAME_HEADER}{core.sha256_file(base)}\n[enabled]\n'
+                            '"consumer" = true\n"framework" = true\n', encoding="utf-8")
+        before = core.inspect_game(self.game, self.kit, LOADER_DIR, data_dir=self.data)
+        self.assertIn(consumer.id, before.active_mods)
+
+        installed = self.game / "mods/framework/mod.json"
+        manifest = json.loads(installed.read_text(encoding="utf-8"))
+        manifest["provides_services"]["dt.fixture"] = 1
+        installed.write_text(json.dumps(manifest), encoding="utf-8")
+        after = core.inspect_game(self.game, self.kit, LOADER_DIR, data_dir=self.data)
+        self.assertEqual(after.active_mods, (provider.id,))

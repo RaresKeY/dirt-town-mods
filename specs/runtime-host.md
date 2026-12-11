@@ -61,6 +61,15 @@ selection validation and initialization. A provider with an absent or
 unparseable version cannot satisfy a minimum. The manifest field does not
 change the `DtHostApi` ABI. [Manifest version rules](mod-loader.md#versioned-dependencies)
 
+A `requires_services` declaration names a hard dependency and a minimum
+service version. Planning uses the dependency's `provides_services` metadata.
+Before loading the dependent DLL, the host requires the matching service from
+that provider's successful initialization transaction. `register_service` runs
+on the thread executing `dt_mod_init`. The host records the provider internally
+and discards its registrations if initialization rolls back. The existing ABI
+still exposes global name and version lookup with `query_service`.
+[Manifest service rules](mod-loader.md#native-service-requirements)
+
 The saved selection lives in `dt_mods.ingame.toml`
 (both `[enabled]` and optional `[chainload]` overrides) and is linked to the SHA-256 of the desktop
 configuration (if `dt_mods.toml` could not be read at startup, in-game choice saving fails safely with

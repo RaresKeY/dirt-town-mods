@@ -122,8 +122,10 @@ PROTON_VERSION_OVERRIDE_VALUE = "native,builtin"
 PROTON_VERSION_OVERRIDE_LINE = f'"version"="{PROTON_VERSION_OVERRIDE_VALUE}"'
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 NATIVE_VERSION_RE = re.compile(r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}")
+SERVICE_NAME_RE = re.compile(r"[a-z][a-z0-9_.-]{0,62}")
 MAX_VERSION_REQUIREMENTS = 16
 MAX_VERSIONED_REQUIRES_BYTES = 1023
+MAX_DECLARED_SERVICES = 16
 HOST_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,62}$")
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
 SAFE_DIRNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
@@ -408,6 +410,8 @@ class ModPackage:
     multiplayer: MultiplayerCompat = field(default_factory=lambda: MultiplayerCompat(scope="all_players", declared=False))
     declared_version: tuple[int, int, int] | None = None
     requires_versions: tuple[tuple[str, str], ...] = ()
+    provides_services: tuple[tuple[str, int], ...] = ()
+    requires_services: tuple[tuple[str, str, int], ...] = ()
 
     @property
     def is_plugin(self) -> bool:
@@ -2085,15 +2089,20 @@ def parse_native_version(value: Any) -> tuple[int, int, int] | None:
     return major, minor, patch
 
 
-def parse_requirement_versions(raw: Any, requires: Collection[str], context: str) -> tuple[tuple[str, str], ...]:
-    if not isinstance(raw, dict) or len(raw) > MAX_VERSION_REQUIREMENTS:
-        raise ValueError(f"Expected up to {MAX_VERSION_REQUIREMENTS} entries in requires_versions in {context}")
+def _bounded_hard_dependency_ids(requires: Collection[str], context: str) -> set[str]:
     if any(not isinstance(dep, str) or not ID_PATTERN.fullmatch(dep) for dep in requires):
         raise ValueError(f"Versioned dependencies require valid mod IDs in requires in {context}")
     required_ids = set(requires)
     encoded_size = sum(len(dep) + 2 for dep in required_ids) + max(0, len(required_ids) - 1)
     if encoded_size > MAX_VERSIONED_REQUIRES_BYTES:
         raise ValueError(f"Versioned requires exceeds the {MAX_VERSIONED_REQUIRES_BYTES}-byte host limit in {context}")
+    return required_ids
+
+
+def parse_requirement_versions(raw: Any, requires: Collection[str], context: str) -> tuple[tuple[str, str], ...]:
+    if not isinstance(raw, dict) or len(raw) > MAX_VERSION_REQUIREMENTS:
+        raise ValueError(f"Expected up to {MAX_VERSION_REQUIREMENTS} entries in requires_versions in {context}")
+    required_ids = _bounded_hard_dependency_ids(requires, context)
     for mod_id, minimum in raw.items():
         if not isinstance(mod_id, str) or not ID_PATTERN.fullmatch(mod_id) or mod_id not in required_ids:
             raise ValueError(f"Version requirement {mod_id!r} must name a mod in requires in {context}")
@@ -2102,26 +2111,76 @@ def parse_requirement_versions(raw: Any, requires: Collection[str], context: str
     return tuple(raw.items())
 
 
+def _parse_service_versions(raw: Any, field: str, context: str) -> tuple[tuple[str, int], ...]:
+    if not isinstance(raw, dict) or len(raw) > MAX_DECLARED_SERVICES:
+        raise ValueError(f"Expected up to {MAX_DECLARED_SERVICES} service entries in {field} in {context}")
+    for name, version in raw.items():
+        if not isinstance(name, str) or SERVICE_NAME_RE.fullmatch(name) is None:
+            raise ValueError(f"Invalid service name {name!r} in {field} in {context}")
+        if type(version) is not int or not 1 <= version <= 0xFFFFFFFF:
+            raise ValueError(f"Expected a positive 32-bit service version for {name!r} in {field} in {context}")
+    return tuple(raw.items())
+
+
+def parse_service_declarations(
+    manifest: dict[str, Any], requires: Collection[str], context: str,
+) -> tuple[tuple[tuple[str, int], ...], tuple[tuple[str, str, int], ...]]:
+    """Validate the native plugin's advertised services and required service versions."""
+    if "provides_services" not in manifest and "requires_services" not in manifest:
+        return (), ()
+    plugin = manifest.get("plugin")
+    if not isinstance(plugin, dict) or not isinstance(plugin.get("dll"), str) or not plugin["dll"]:
+        raise ValueError(f"Service declarations require a native plugin DLL in {context}")
+    required_ids = _bounded_hard_dependency_ids(requires, context)
+    providers = manifest.get("requires_services", {})
+    if not isinstance(providers, dict) or len(providers) > MAX_DECLARED_SERVICES:
+        raise ValueError(f"Expected up to {MAX_DECLARED_SERVICES} providers in requires_services in {context}")
+    required = []
+    for provider, services in providers.items():
+        if provider not in required_ids:
+            raise ValueError(f"Service provider {provider!r} must name a mod in requires in {context}")
+        versions = _parse_service_versions(services, "requires_services", context)
+        if not versions:
+            raise ValueError(f"Service provider {provider!r} must name at least one service in {context}")
+        required.extend((provider, name, version) for name, version in versions)
+    if len(required) > MAX_DECLARED_SERVICES:
+        raise ValueError(f"Expected at most {MAX_DECLARED_SERVICES} total required services in {context}")
+    if len({name for _, name, _ in required}) != len(required):
+        raise ValueError(f"A required service must name only one provider in {context}")
+    provided = _parse_service_versions(manifest.get("provides_services", {}), "provides_services", context)
+    return provided, tuple(required)
+
+
 def _below_minimum_version(version: tuple[int, int, int] | None, minimum: str) -> bool:
     floor = parse_native_version(minimum)
     return version is None or floor is None or version < floor
 
 
 def mod_requirement_label(consumer: ModPackage, dependency_id: str, provider: ModPackage | None) -> str | None:
-    """Describe one unmet hard requirement, including a version floor if declared."""
+    """Describe one unmet hard requirement from the selected package metadata."""
     floor = dict(consumer.requires_versions).get(dependency_id)
-    if floor is None:
-        return dependency_id if provider is None else None
-    label = f"{dependency_id} >= {floor}"
-    if provider is None:
-        return label
-    if consumer.is_plugin and not provider.is_plugin:
-        return f"{label} (a native DLL provider is required)"
-    if provider.declared_version is None:
-        return f"{label} (installed version is unknown)"
-    if _below_minimum_version(provider.declared_version, floor):
-        return f"{label} (found {provider.version})"
-    return None
+    if floor is not None:
+        label = f"{dependency_id} >= {floor}"
+        if provider is None:
+            return label
+        if consumer.is_plugin and not provider.is_plugin:
+            return f"{label} (a native DLL provider is required)"
+        if provider.declared_version is None:
+            return f"{label} (installed version is unknown)"
+        if _below_minimum_version(provider.declared_version, floor):
+            return f"{label} (found {provider.version})"
+    advertisements = dict(provider.provides_services) if provider is not None and provider.is_plugin else {}
+    for service_provider, name, minimum in consumer.requires_services:
+        if service_provider != dependency_id:
+            continue
+        actual = advertisements.get(name, 0)
+        if actual < minimum:
+            label = f"{dependency_id} service {name} >= {minimum}"
+            if provider is None:
+                return label
+            evidence = f"advertises {actual}" if actual else "no service version advertised"
+            return f"{label} ({evidence})"
+    return dependency_id if provider is None else None
 
 
 def _unmet_mod_requirements(
@@ -2147,11 +2206,11 @@ def parse_native_manifest_json(text: str, context: str | Path) -> dict[str, Any]
     if not isinstance(raw, dict):
         raise ValueError(f"Expected a native mod manifest object in {context}")
     schema = raw.get("schema")
-    if "requires_versions" in raw:
+    if any(field in raw for field in ("requires_versions", "requires_services", "provides_services")):
         if type(schema) is not int or schema != 2:
-            raise ValueError(f"requires_versions requires native mod manifest schema 2 in {context}")
+            raise ValueError(f"Dependency and service declarations require native mod manifest schema 2 in {context}")
         if not isinstance(raw.get("requires", []), list):
-            raise ValueError(f"Versioned dependencies require a list in requires in {context}")
+            raise ValueError(f"Dependency and service declarations require a list in requires in {context}")
     return raw
 
 
@@ -2293,6 +2352,7 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
     requires_versions = ()
     if "requires_versions" in raw:
         requires_versions = parse_requirement_versions(raw["requires_versions"], requires, str(manifest_path))
+    provides_services, requires_services = parse_service_declarations(raw, requires, str(manifest_path))
 
     recommended: list[str] = []
     for recid in raw.get("recommended", []):
@@ -2401,6 +2461,8 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         multiplayer=multiplayer,
         declared_version=parse_native_version(raw.get("version")),
         requires_versions=requires_versions,
+        provides_services=provides_services,
+        requires_services=requires_services,
     )
 
 
@@ -2562,7 +2624,8 @@ def format_mod_summary(
     enabled_ids: set[str] | None = None,
 ) -> str:
     """Format a uniform multi-line mod details summary shared by Qt and Tk UIs."""
-    requires_text = [mod_requirement_label(mod, dep, None) or dep for dep in mod.requires]
+    minimums = dict(mod.requires_versions)
+    requires_text = [f"{dep} >= {minimums[dep]}" if dep in minimums else dep for dep in mod.requires]
     req_txt = f" · Requires: {', '.join(requires_text)}" if requires_text else ""
     rec_txt = f" · Recommended: {', '.join(mod.recommended)}" if mod.recommended else ""
     author_txt = f" · by {mod.author}" if mod.author else ""
@@ -2651,8 +2714,10 @@ def format_mod_summary(
     elif mod.conflicts:
         conflict_line = f"\nConflicts with: {', '.join(mod.conflicts)}"
 
+    required_services = [f"{name} >= {minimum} from {provider}" for provider, name, minimum in mod.requires_services]
+    service_line = f"\nRequired services · {', '.join(required_services)}" if required_services else ""
     save_line = f"\nSaves: {mod.save_impact.label} — {mod.save_impact.note}"
-    return f"{mod.summary}\n{meta_line}{save_line}{conflict_line}"
+    return f"{mod.summary}\n{meta_line}{service_line}{save_line}{conflict_line}"
 
 
 def reconcile_mod_selection(
@@ -3874,6 +3939,8 @@ class _InstalledModRelations:
     version_floors: tuple[tuple[str, str], ...] = ()
     has_plugin: bool = False
     valid: bool = True
+    provides_services: tuple[tuple[str, int], ...] = ()
+    requires_services: tuple[tuple[str, str, int], ...] = ()
 
 
 def _read_installed_mod_manifest_relations(
@@ -3891,18 +3958,32 @@ def _read_installed_mod_manifest_relations(
                 raw_m = parse_native_manifest_json(mpath.read_text(encoding="utf-8"), mpath)
                 reqs = tuple(r for r in raw_m.get("requires", []) if isinstance(r, str))
                 confs = tuple(c for c in raw_m.get("conflicts", []) if isinstance(c, str))
+                declared_requires = [dep for dep in raw_m.get("requires", []) if dep != mod_id]
                 floors = ()
                 if "requires_versions" in raw_m:
-                    declared_requires = [dep for dep in raw_m.get("requires", []) if dep != mod_id]
                     floors = parse_requirement_versions(raw_m["requires_versions"], declared_requires, str(mpath))
+                provided, required = parse_service_declarations(raw_m, declared_requires, str(mpath))
                 plugin = raw_m.get("plugin")
                 return _InstalledModRelations(
-                    reqs, confs, parse_native_version(raw_m.get("version")), floors,
-                    isinstance(plugin, dict) and bool(plugin.get("dll")),
+                    requires=reqs, conflicts=confs, version=parse_native_version(raw_m.get("version")),
+                    version_floors=floors, has_plugin=isinstance(plugin, dict) and bool(plugin.get("dll")),
+                    provides_services=provided, requires_services=required,
                 )
             except (OSError, ValueError, TypeError):
                 return _InstalledModRelations(valid=False)
     return _InstalledModRelations()
+
+
+def _installed_requirements_met(
+    mod: _InstalledModRelations, selected: set[str], relations: dict[str, _InstalledModRelations],
+) -> bool:
+    if not mod.valid or not selected.issuperset(mod.requires):
+        return False
+    if any(not relations[dep].has_plugin or _below_minimum_version(relations[dep].version, floor)
+           for dep, floor in mod.version_floors):
+        return False
+    return all(dict(relations[provider].provides_services).get(name, 0) >= minimum
+               for provider, name, minimum in mod.requires_services)
 
 
 def _preserved_ui_preferences(game_dir: Path) -> list[str]:
@@ -4109,10 +4190,7 @@ def inspect_game(
                 while changed:
                     changed = False
                     for mid in list(active_set):
-                        requirements = relations[mid]
-                        if (not requirements.valid or not active_set.issuperset(requirements.requires)
-                                or any(not relations[dep].has_plugin or _below_minimum_version(relations[dep].version, floor)
-                                       for dep, floor in requirements.version_floors)):
+                        if not _installed_requirements_met(relations[mid], active_set, relations):
                             active_set.remove(mid)
                             changed = True
                 active = [mid for mid in active_native if mid in active_set] + [
