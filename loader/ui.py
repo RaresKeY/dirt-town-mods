@@ -74,6 +74,7 @@ from core import (
     LOG_FILENAME,
     MOD_KIND_LABELS,
     MULTIPLAYER_SHORT_LABELS,
+    PRESERVED_FOREIGN_HOST_NAME,
     WINMM_DLL_NAME,
     ComparisonPair,
     GalleryImage,
@@ -102,6 +103,7 @@ from core import (
     filter_unacknowledged_dll_entries,
     format_build_label,
     format_chainload_mods_dir_csv,
+    format_chainload_sources,
     format_game_status,
     format_mod_build_compatibility,
     format_mod_summary,
@@ -2360,6 +2362,7 @@ class Window(QMainWindow):
         self._provider_save_errors: dict[str, str] = {}
         self.overlay_order: list[str] = load_overlay_order(self.data_dir)
         self._last_status: GameStatus | None = None
+        self._preserved_chainload_changes: dict[Path, bool] = {}
         self._selected_mod_configs: list[Path] = []
         self._scroll_filters: list[_QuietScrollFilter] = []
         self.health_action_buttons: dict[str, QPushButton] = {}
@@ -2892,6 +2895,22 @@ class Window(QMainWindow):
         add_chain.clicked.connect(self.browse_chainload)
         cl.addWidget(add_chain)
         adv_form.addRow(self._make_form_label("Manual chainload"), chain_row)
+
+        self.load_preserved_chainload_chk = QCheckBox("Load preserved version.dll")
+        self.load_preserved_chainload_chk.setToolTip(
+            "Apply updates this game's setting. Leave unchecked to keep the original DLL "
+            "for Uninstall without loading the backup."
+        )
+        self.load_preserved_chainload_chk.hide()
+        self.load_preserved_chainload_chk.toggled.connect(self._stage_preserved_chainload_choice)
+        adv_form.addRow(self.load_preserved_chainload_chk)
+
+        self.chainload_sources_lbl = QLabel("", objectName="muted")
+        self.chainload_sources_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.chainload_sources_lbl.setWordWrap(True)
+        self.chainload_sources_lbl.setAccessibleName("Applied chainload sources")
+        self.chainload_sources_lbl.hide()
+        adv_form.addRow(self.chainload_sources_lbl)
 
         saved_iso_mods = str(self.prefs.value("chainload_mods_dirs", ""))
         self.chainload_iso_edit = QLineEdit(saved_iso_mods)
@@ -4313,10 +4332,38 @@ class Window(QMainWindow):
         self.uninstall_btn.setEnabled(enabled)
         self.uninstall_switch_saves_btn.setEnabled(enabled)
 
+    def _stage_preserved_chainload_choice(self, checked: bool) -> None:
+        status = self._last_status
+        game = self._active_game_dir()
+        if status is None or game is None or self.load_preserved_chainload_chk.isHidden():
+            return
+        game = game.resolve()
+        if status.game_dir != game:
+            return
+        if checked == status.load_preserved_chainload:
+            self._preserved_chainload_changes.pop(game, None)
+        else:
+            self._preserved_chainload_changes[game] = checked
+
+    def _refresh_chainload_sources(self, status: GameStatus | None) -> None:
+        available = status is not None and (
+            status.foreign_host_dll or status.preserved_foreign_host == PRESERVED_FOREIGN_HOST_NAME
+        )
+        self.load_preserved_chainload_chk.setVisible(available)
+        if available:
+            with QSignalBlocker(self.load_preserved_chainload_chk):
+                self.load_preserved_chainload_chk.setChecked(
+                    self._preserved_chainload_changes.get(status.game_dir, status.load_preserved_chainload)
+                )
+        sources = format_chainload_sources(status) if status is not None else ""
+        self.chainload_sources_lbl.setText(sources)
+        self.chainload_sources_lbl.setVisible(bool(sources))
+
     def _apply_game_status(self, st: GameStatus | None, err: Exception | None = None) -> None:
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         if err is not None or st is None:
             self._last_status = None
+            self._refresh_chainload_sources(None)
             self.header_meta_lbl.setText(_format_header_meta(None))
             self._set_badge(str(err) if err is not None else "Select folder containing dirttown.exe", "error" if err is not None else "warn")
             self._rebuild_health_banner(None)
@@ -4326,6 +4373,7 @@ class Window(QMainWindow):
             return
 
         self._last_status = st
+        self._refresh_chainload_sources(st)
         self.header_meta_lbl.setText(_format_header_meta(st))
         has_error = any(i.severity == "error" for i in st.health_issues)
         has_warn = any(i.severity == "warn" for i in st.health_issues)
@@ -4373,6 +4421,7 @@ class Window(QMainWindow):
             self._inspect_in_flight = False
             self._initial_refresh_pending = False
             self._last_status = None
+            self._refresh_chainload_sources(None)
             self.header_meta_lbl.setText(_format_header_meta(None))
             self._set_badge("Select folder containing dirttown.exe", "warn")
             self._rebuild_health_banner(None)
@@ -4384,6 +4433,8 @@ class Window(QMainWindow):
 
         if async_inspect:
             self._inspect_in_flight = True
+            if self._last_status is None or self._last_status.game_dir != Path(raw).expanduser().resolve():
+                self._refresh_chainload_sources(None)
             self._set_badge("Checking Dirt Town install…", "neutral")
             self._set_uninstall_enabled(False)
             self.open_log_btn.setEnabled(False)
@@ -5467,6 +5518,8 @@ class Window(QMainWindow):
                 return
             eff_order = self._effective_overlay_order() or None
             provider_paths, provider_paths_saved = self._provider_paths_for_apply(selected)
+            game_key = game.expanduser().resolve()
+            preserved_choice = self._preserved_chainload_changes.get(game_key)
             state = deploy_to_steam(
                 game,
                 selected,
@@ -5480,8 +5533,10 @@ class Window(QMainWindow):
                 profile_dir=self._typed_profile_dir(),
                 omitted_mod_ids=omitted,
                 expected_profile_exe_sha256=self._profile_exe_sha256,
+                **({"load_preserved_chainload": preserved_choice} if preserved_choice is not None else {}),
                 **({"switch_saves": True} if switch_saves else {}),
             )
+            self._preserved_chainload_changes.pop(game_key, None)
             names = ", ".join(state["enabled_mods"]) or "none (host only)"
             if state.get("host_dll"):
                 self.append_log(f"Applied runtime host (version.dll) + mods [{names}] to {game}. Stock dirttown.exe untouched.")
