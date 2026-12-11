@@ -286,6 +286,14 @@ def _open_vehicle_sidecar(path: Path) -> Iterator[BinaryIO]:
         yield handle
 
 
+def _copy_vehicle_sidecar(source: Path, destination: Path) -> int:
+    with _open_vehicle_sidecar(source) as reader, destination.open("xb") as writer:
+        shutil.copyfileobj(reader, writer)
+        writer.flush()
+        os.fsync(writer.fileno())
+        return writer.tell()
+
+
 def _extract_site_id(site_path: str | None) -> str | None:
     if not site_path:
         return None
@@ -938,11 +946,7 @@ def create_save_backup(
             dst = stage_dir / rel
             if rel in sidecars:
                 dst.parent.mkdir(exist_ok=True)
-                with _open_vehicle_sidecar(src) as reader, dst.open("xb") as writer:
-                    shutil.copyfileobj(reader, writer)
-                    writer.flush()
-                    os.fsync(writer.fileno())
-                size = dst.stat().st_size
+                size = _copy_vehicle_sidecar(src, dst)
                 if (size, _sha256_file(dst)) != sidecars[rel]:
                     raise ValueError(f"Vehicle sidecar changed while copying: {src}")
                 total_bytes += size

@@ -60,6 +60,7 @@ class _Snapshot:
     sites: tuple[str, ...]
     files: dict[str, _File]
     deployment: str | None
+    tracks_all_sidecars: bool
 
 
 def _stat(path: Path) -> os.stat_result | None:
@@ -195,7 +196,7 @@ def _relative_path(value: str, sites: tuple[str, ...]) -> PurePosixPath:
     if (
         (len(parts) == 2 and parts[0] == "saves" and saves._SAFE_SAVE_NAME_RE.fullmatch(parts[1].casefold()))
         or (len(parts) == 2 and parts[0] == "player" and parts[1].casefold() in _PROGRESS_FILES)
-        or (len(parts) == 1 and saves._VF_SIDECAR_RE.fullmatch(parts[0].casefold()))
+        or (len(parts) == 1 and saves.VEHICLE_SIDECAR_RE.fullmatch(parts[0]))
         or (len(parts) >= 3 and parts[0] == "sites" and parts[1] in sites)
     ):
         return path
@@ -216,7 +217,11 @@ def _file(path: Path) -> _File | None:
         return None
     if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FILE_BYTES:
         raise ValueError(f"Invalid or oversized save-set file: {path}")
-    digest = saves._sha256_file(path)
+    if saves.VEHICLE_SIDECAR_RE.fullmatch(path.name):
+        with saves._open_vehicle_sidecar(path) as handle:
+            digest = saves._sha256_stream(handle)
+    else:
+        digest = saves._sha256_file(path)
     after = _stat(path)
     if after is None or (
         info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
@@ -243,7 +248,7 @@ def _validate_inventory(files: dict[str, _File], sites: tuple[str, ...]) -> None
             raise ValueError(f"Save-set file conflicts with a directory: {value}")
 
 
-def _collect(profile: Path, sites: tuple[str, ...]) -> dict[str, _File]:
+def _collect(profile: Path, sites: tuple[str, ...], *, tracks_all_sidecars: bool) -> dict[str, _File]:
     files = {}
     total = 0
     site_entries = 0
@@ -270,8 +275,9 @@ def _collect(profile: Path, sites: tuple[str, ...]) -> dict[str, _File]:
         for path in player.iterdir():
             if path.name.casefold() in _PROGRESS_FILES:
                 add(path)
+    sidecars = saves.VEHICLE_SIDECAR_RE if tracks_all_sidecars else saves._VF_SIDECAR_RE
     for path in profile.iterdir():
-        if saves._VF_SIDECAR_RE.fullmatch(path.name.casefold()):
+        if sidecars.fullmatch(path.name.casefold()):
             add(path)
 
     def walk(directory: Path) -> None:
@@ -309,7 +315,9 @@ def _read_snapshot(storage: Path, identifier: str, sites: tuple[str, ...]) -> _S
         raise ValueError(f"Missing save-set snapshot: {identifier}")
     meta = _read(path / "snapshot.json")
     raw = meta.get("files")
-    if _site_names(meta.get("sites")) != sites or not isinstance(raw, dict) or len(raw) > _MAX_FILES:
+    tracks_all_sidecars = meta.get("tracks_all_sidecars", False)
+    if (type(tracks_all_sidecars) is not bool or _site_names(meta.get("sites")) != sites
+            or not isinstance(raw, dict) or len(raw) > _MAX_FILES):
         raise ValueError(f"Invalid save-set snapshot: {identifier}")
     files = {}
     for name, value in raw.items():
@@ -322,15 +330,18 @@ def _read_snapshot(storage: Path, identifier: str, sites: tuple[str, ...]) -> _S
             raise ValueError(f"Invalid save-set file metadata: {name}")
         files[name] = _File(*value)
     _validate_inventory(files, sites)
+    if not tracks_all_sidecars and any(_extended_sidecar(name) for name in files):
+        raise ValueError(f"Save-set snapshot contains sidecars outside its recorded scope: {identifier}")
     for name, record in files.items():
         current = _file(_location(path / "files", PurePosixPath(name)))
         if not record.content_matches(current):
             raise ValueError(f"Save-set snapshot failed verification: {name}")
-    return _Snapshot(identifier, path, sites, files, _deployment(meta.get("deployment")))
+    return _Snapshot(identifier, path, sites, files, _deployment(meta.get("deployment")), tracks_all_sidecars)
 
 
 def _snapshot(
     storage: Path, root: Path, sites: tuple[str, ...], files: dict[str, _File], deployment: str | None,
+    *, tracks_all_sidecars: bool,
 ) -> _Snapshot:
     identifier = uuid4().hex
     staged = Path(tempfile.mkdtemp(prefix=".snapshot-", dir=storage))
@@ -340,13 +351,14 @@ def _snapshot(
         for name, record in files.items():
             relative = PurePosixPath(name)
             target = _location(payload, relative, create=True)
-            saves._atomic_copy_file(_location(root, relative), target)
+            _copy_progress_file(_location(root, relative), target)
             if not record.content_matches(_file(target)):
                 raise ValueError(f"Save-set file changed while copying: {name}")
         _write(staged / "snapshot.json", {
             "schema": _SCHEMA,
             "sites": sites,
             "deployment": deployment,
+            "tracks_all_sidecars": tracks_all_sidecars,
             "files": {name: [record.sha256, record.size, record.mtime_ns] for name, record in files.items()},
         })
         path = storage / identifier
@@ -354,7 +366,7 @@ def _snapshot(
     finally:
         if staged.exists():
             shutil.rmtree(staged)
-    return _Snapshot(identifier, path, sites, files, deployment)
+    return _Snapshot(identifier, path, sites, files, deployment, tracks_all_sidecars)
 
 
 def _read_switch(state: dict, profile: Path, game: Path) -> SaveSwitch:
@@ -424,7 +436,10 @@ def prepare_save_switch(
     target_snapshot = state["sets"].get(target_key)
     if target_snapshot is not None:
         _read_snapshot(storage, target_snapshot, target_sites)
-    source = _snapshot(storage, profile, source_sites, _collect(profile, source_sites), source_deployment)
+    source = _snapshot(
+        storage, profile, source_sites, _collect(profile, source_sites, tracks_all_sidecars=True),
+        source_deployment, tracks_all_sidecars=True,
+    )
     identifier = uuid4().hex
     state["pending"] = {
         "id": identifier,
@@ -442,6 +457,18 @@ def prepare_save_switch(
 
 def _equal(left: _File | None, right: _File | None) -> bool:
     return left is right or (left is not None and left.content_matches(right))
+
+
+def _extended_sidecar(name: str) -> bool:
+    return (saves.VEHICLE_SIDECAR_RE.fullmatch(name) is not None
+            and saves._VF_SIDECAR_RE.fullmatch(name.casefold()) is None)
+
+
+def _copy_progress_file(source: Path, target: Path) -> None:
+    if saves.VEHICLE_SIDECAR_RE.fullmatch(source.name):
+        saves._copy_vehicle_sidecar(source, target)
+    else:
+        saves._atomic_copy_file(source, target)
 
 
 def _check_live(live: dict[str, _File], before: dict[str, _File], desired: dict[str, _File]) -> None:
@@ -476,7 +503,7 @@ def _replace(
             source = _location(destination.path / "files", PurePosixPath(name))
             target = staged / f"in-{index}"
             record = destination.files[name]
-            saves._atomic_copy_file(source, target)
+            _copy_progress_file(source, target)
             if not record.content_matches(_file(target)):
                 raise ValueError(f"Save set changed during staging: {name}")
             mtime = record.mtime_ns if restoring_original or name.startswith("sites/") else time.time_ns()
@@ -484,7 +511,7 @@ def _replace(
             paths[name] = target
         # Everything needed for rollback is already in the immutable recovery snapshot.
         # Move files out individually to avoid touching unrelated entries in the same directory.
-        if _collect(profile, sites) != live:
+        if _collect(profile, sites, tracks_all_sidecars=destination.tracks_all_sidecars) != live:
             raise ValueError("Profile changed while staging the save switch")
         for index, name in enumerate(outgoing):
             path = _location(profile, PurePosixPath(name))
@@ -519,22 +546,32 @@ def finish_save_switch(transition: SaveSwitch, *, target_deployment: str | None 
     target = _read_snapshot(storage, target_id, sites) if target_id is not None else None
     if target is not None and target.deployment != target_deployment:
         raise ValueError("The installed loadout does not match the saved progress")
-    live = _collect(profile, sites)
+    # An older snapshot cannot tell whether its missing recovery files existed.
+    # Keep those live files outside the switch when resuming its recorded scope.
+    tracks_all_sidecars = source.tracks_all_sidecars and (target is None or target.tracks_all_sidecars)
+    if target is not None and target.tracks_all_sidecars != tracks_all_sidecars:
+        raise ValueError("The pending switch did not capture the destination sidecar types")
+    live = _collect(profile, sites, tracks_all_sidecars=tracks_all_sidecars)
 
     # The first finish runs only after deployment. Capture that state so rollback
     # preserves newly deployed site files instead of recreating the old loadout.
     rollback_id = pending.get("rollback_snapshot")
     if rollback_id is None:
-        original_progress = {name: record for name, record in source.files.items() if not name.startswith("sites/")}
+        original_progress = {
+            name: record for name, record in source.files.items()
+            if not name.startswith("sites/") and (tracks_all_sidecars or not _extended_sidecar(name))
+        }
         live_progress = {name: record for name, record in live.items() if not name.startswith("sites/")}
         _check_live(live_progress, original_progress, original_progress)
-        original = _snapshot(storage, profile, sites, live, target_deployment)
+        original = _snapshot(storage, profile, sites, live, target_deployment, tracks_all_sidecars=tracks_all_sidecars)
         pending["rollback_snapshot"] = original.id
         _write(storage / _STATE, state)
     else:
         original = _read_snapshot(storage, rollback_id, sites)
         if original.deployment != target_deployment:
             raise ValueError("The installed loadout changed during the pending save switch")
+        if original.tracks_all_sidecars != tracks_all_sidecars:
+            raise ValueError("The pending save switch has inconsistent sidecar coverage")
 
     if target is not None:
         destination = target
@@ -548,14 +585,14 @@ def finish_save_switch(transition: SaveSwitch, *, target_deployment: str | None 
         retained = {
             name: record for name, record in original.files.items() if name.startswith(("player/", "sites/"))
         }
-        destination = _Snapshot(original.id, original.path, sites, retained, original.deployment)
+        destination = _Snapshot(original.id, original.path, sites, retained, original.deployment, tracks_all_sidecars)
         status = "parked"
 
     _validate_inventory(original.files | destination.files, sites)
     _check_live(live, original.files, destination.files)
     try:
         _replace(profile, storage, live, destination, sites, restoring_original=False)
-        current = _collect(profile, sites)
+        current = _collect(profile, sites, tracks_all_sidecars=tracks_all_sidecars)
         _check_live(current, destination.files, destination.files)
         result = {
             "switched": True,
@@ -577,7 +614,7 @@ def finish_save_switch(transition: SaveSwitch, *, target_deployment: str | None 
             committed = _read_state(storage)
             if committed is not None and committed.get("pending") is None and committed.get("last_switch") == transition.transaction_id:
                 return committed["last_result"]
-            current = _collect(profile, sites)
+            current = _collect(profile, sites, tracks_all_sidecars=tracks_all_sidecars)
             _check_live(current, original.files, destination.files)
             _replace(profile, storage, current, original, sites, restoring_original=True)
         except (OSError, ValueError) as rollback_error:

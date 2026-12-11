@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -40,7 +41,14 @@ class SaveSetTests(unittest.TestCase):
     def test_exact_round_trips_preserve_latest_progress_edits_and_controls(self):
         save = "saves/flower_hill.save"
         extra = "saves/vanilla-only.SAVE"
-        sidecar = "dt_vf_abcd1234.vfsave"
+        sidecars = {
+            "dt_vf_abcd1234.vfsave": "modded machines",
+            "dt_vf_abcd1234.vfsave.bak": "earlier modded machines",
+            "dt_qh400_abcd1234.qhsave": "standalone helicopter",
+            "dt_qh400_abcd1234.qhsave.bak": "earlier helicopter",
+        }
+        shared = write(self.profile.parent, "dt_vf_abcd1234.vfsave", "another profile's vehicles")
+        pending_write = "dt_qh400_abcd1234.qhsave.tmp"
         marker = "saves/steam_autocloud.vdf"
         book = "player/logbook.toml"
         controls = "player/bindings.toml"
@@ -62,7 +70,9 @@ class SaveSetTests(unittest.TestCase):
         self.assertFalse((self.profile / extra).exists())
         self.assertEqual(self.read(site), "deployed")
         write(self.profile, save, "modded-1")
-        write(self.profile, sidecar, "modded machines")
+        for name, content in sidecars.items():
+            write(self.profile, name, content)
+        write(self.profile, pending_write, "unfinished write")
         write(self.profile, book, "modded-progress")
         write(self.profile, controls, "control-2")
         write(self.profile, site, "edited")
@@ -76,7 +86,10 @@ class SaveSetTests(unittest.TestCase):
         self.assertIsNotNone(result["restored_snapshot"])
         self.assertEqual((self.read(save), self.read(extra)), ("vanilla-1", "vanilla-only"))
         self.assertEqual(self.read(book), "vanilla-progress")
-        self.assertFalse((self.profile / sidecar).exists())
+        for name in sidecars:
+            self.assertFalse((self.profile / name).exists())
+        self.assertEqual(self.read(pending_write), "unfinished write")
+        self.assertEqual(shared.read_text(encoding="utf-8"), "another profile's vehicles")
         write(self.profile, save, "vanilla-2")
 
         change = self.prepare("vanilla", "mods", target_sites=("quarry",), source_deployment="stock")
@@ -88,7 +101,8 @@ class SaveSetTests(unittest.TestCase):
         self.assertEqual(save_sets.finish_save_switch(change, target_deployment="modded")["save_set_status"], "resumed")
         self.assertEqual(self.read(save), "modded-1")
         self.assertEqual(self.read(book), "modded-progress")
-        self.assertEqual(self.read(sidecar), "modded machines")
+        self.assertEqual({name: self.read(name) for name in sidecars}, sidecars)
+        self.assertEqual(self.read(pending_write), "unfinished write")
         self.assertEqual(self.read(site), "edited")
         self.assertEqual(self.read("sites/quarry/nested/player_notes.txt"), "new file")
         self.assertFalse((self.profile / generated).exists())
@@ -102,6 +116,49 @@ class SaveSetTests(unittest.TestCase):
         self.assertEqual(self.read(controls), "control-2")
         self.assertEqual(self.read(marker), "never touch")
         self.assertEqual(self.read(unrelated), "separate site")
+
+    def test_upgrade_finishes_legacy_pending_switch_and_preserves_uncaptured_sidecars(self):
+        save = "saves/flower_hill.save"
+        recovery = "dt_qh400_abcd1234.qhsave.bak"
+        write(self.profile, save, "vanilla")
+        transition = self.prepare("vanilla", "mods")
+        storage = self.profile / "dt_save_backups/save-sets"
+        state = json.loads((storage / "state.json").read_text(encoding="utf-8"))
+        snapshot = storage / state["pending"]["source_snapshot"] / "snapshot.json"
+        legacy = json.loads(snapshot.read_text(encoding="utf-8"))
+        del legacy["tracks_all_sidecars"]
+        snapshot.write_text(json.dumps(legacy), encoding="utf-8")
+
+        write(self.profile, recovery, "existing recovery")
+        self.assertEqual(save_sets.finish_save_switch(transition)["save_set_status"], "parked")
+        self.assertFalse((self.profile / save).exists())
+        self.assertEqual(self.read(recovery), "existing recovery")
+
+        write(self.profile, save, "modded")
+        write(self.profile, recovery, "modded recovery")
+        result = save_sets.finish_save_switch(self.prepare("mods", "vanilla"))
+        self.assertEqual(result["save_set_status"], "resumed")
+        self.assertEqual(self.read(save), "vanilla")
+        self.assertEqual(self.read(recovery), "modded recovery")
+
+        write(self.profile, recovery, "new vanilla recovery")
+        save_sets.finish_save_switch(self.prepare("vanilla", "mods"))
+        self.assertEqual(self.read(save), "modded")
+        self.assertEqual(self.read(recovery), "modded recovery")
+        save_sets.finish_save_switch(self.prepare("mods", "vanilla"))
+        self.assertEqual(self.read(recovery), "new vanilla recovery")
+
+    def test_linked_vehicle_recovery_file_blocks_snapshot(self):
+        outside = write(self.profile.parent, "other-profile-sidecar", "another profile")
+        backup = self.profile / "dt_qh400_abcd1234.qhsave.bak"
+        try:
+            os.link(outside, backup)
+        except OSError:
+            self.skipTest("Hard links require filesystem support")
+        with self.assertRaisesRegex(ValueError, "unlinked vehicle sidecar"):
+            self.prepare("vanilla", "mods")
+        self.assertFalse(save_sets.has_pending_save_switch(self.profile))
+        self.assertEqual(backup.read_bytes(), b"another profile")
 
     def test_pending_reuses_archive_and_requires_same_game_and_target(self):
         with self.assertRaisesRegex(ValueError, "Verify the active"):
@@ -130,6 +187,8 @@ class SaveSetTests(unittest.TestCase):
         # Save switching resolves the profile path before replacing its files.
         live = write(self.profile, save, "modded").resolve()
         extra = write(self.profile, late, "modded extra")
+        vehicle_backup = "dt_vf_abcd1234.vfsave.bak"
+        write(self.profile, vehicle_backup, "modded backup")
         mtimes = live.stat().st_mtime_ns, extra.stat().st_mtime_ns
         transition = self.prepare("mods", "vanilla")
         replace = os.replace
@@ -147,16 +206,18 @@ class SaveSetTests(unittest.TestCase):
                 save_sets.finish_save_switch(transition)
         self.assertTrue(failed)
         self.assertEqual((self.read(save), self.read(late)), ("modded", "modded extra"))
+        self.assertEqual(self.read(vehicle_backup), "modded backup")
         self.assertEqual((live.stat().st_mtime_ns, extra.stat().st_mtime_ns), mtimes)
         self.assertTrue(save_sets.has_pending_save_switch(self.profile))
-        write(self.profile, late, "intervening progress")
+        write(self.profile, vehicle_backup, "intervening progress")
         with self.assertRaisesRegex(ValueError, "Profile changed"):
             save_sets.finish_save_switch(self.prepare(None, "vanilla"))
-        self.assertEqual((self.read(save), self.read(late)), ("modded", "intervening progress"))
-        write(self.profile, late, "modded extra")
+        self.assertEqual((self.read(save), self.read(vehicle_backup)), ("modded", "intervening progress"))
+        write(self.profile, vehicle_backup, "modded backup")
         save_sets.finish_save_switch(self.prepare(None, "vanilla"))
         self.assertEqual(self.read(save), "vanilla")
         self.assertFalse(extra.exists())
+        self.assertFalse((self.profile / vehicle_backup).exists())
 
     def test_interruption_after_removing_a_slot_can_resume_from_the_journal(self):
         save = "saves/main.save"

@@ -403,14 +403,17 @@ Workshop item provenance requires a local record in Steam's
 cache. The report treats individual cache files as having unverified origins.
 It skips discovered linked directories. The command is read-only.
 
-Run `installed-mods --storage --game <folder>` to locate where the current
-installation keeps mods and saved data. It shows the kit and loader library
-(`--kit` and `--data`), deployment and recovery paths, and the selected
+Open **Steam Installation → Advanced → Storage Locations…** in either
+desktop loader or run `installed-mods --storage --game <folder>` to locate
+where the installation keeps mods and saved data. The view shows the kit
+and loader library (`--kit` and `--data`), deployment and recovery paths, and the selected
 profile's saves, player settings, backup folders, and save sets. For the runtime
-settings folder it lists settings and Vehicle Framework and standalone
-QH-400 sidecars, including their `.bak` recovery copies. Paths in the
-account profile and in the shared runtime settings folder are reported
-separately. Use `--profile-dir` if several profiles are available.
+storage it lists settings and Vehicle Framework and standalone QH-400
+sidecars, including their `.bak` recovery copies. The current stock builds
+normally use the numeric account profile when Steam is available. The
+game can fall back to its own local profile when Steam is unavailable.
+Files beside the account folders may also remain from older layouts.
+Use `--profile-dir` to select the profile whose saves you intend to inspect.
 
 The storage view reports missing and linked paths without creating
 directories or opening save contents. Its absolute paths can contain a
@@ -496,16 +499,28 @@ Start from a verified vanilla install and keep using the switch actions for that
 profile. Close the game before switching. The loader archives the departing
 mode before installing or removing mods. After verifying the deployment, it
 resumes the latest matching vanilla or modded progress, including exact save
-slots, primary Vehicle Framework sidecars stored in the selected account
+slots, Vehicle Framework and standalone QH-400 sidecars in the selected
 profile, player progression, and files in managed map directories.
 Unrelated sites, player controls, and the Steam Cloud marker stay in place.
 
-Vehicle Framework and standalone QH-400 can write primary and recovery
-sidecars under the shared runtime settings folder. Save sets and the
-loader's account-profile backups currently leave that shared folder alone.
-Consolidating or switching those files needs a verified association between
-the selected profile, save mode, and shared sidecars. The storage view
-exposes their paths for that work.
+New save-set snapshots capture both primary and `.bak` sidecars. The
+game plugins can fall back to `.bak` when a primary fails, so a switch
+between these snapshots parks or restores both versions together. An
+older snapshot covers only Vehicle Framework primaries. Resuming one
+or finishing a switch started before the update preserves the other live
+sidecar files in place. A later snapshot records them in the active mode.
+
+Ordinary loader backups also capture these account-local sidecars and
+verify each copy by SHA-256. A profile with only sidecars can have a
+manual or rolling backup. The existing loader backup restore option
+covers Vehicle Framework primaries. Additional sidecars are stored in the
+backup's `sidecars` directory for manual recovery.
+
+Save sets use the explicitly selected profile and leave files beside it
+alone. Dirt Town can also use `out` → `home` → `local` inside the game
+installation as an offline profile. Deployment recovery currently requires
+separate game and profile directory trees, so that nested offline profile
+still needs a verified switching path.
 
 Presentation-only mods can share the active vanilla saves. A new map-only
 loadout can start with a copy of vanilla progress. A new site-changing

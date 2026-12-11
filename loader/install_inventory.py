@@ -15,7 +15,7 @@ from deployment_journal import JOURNAL_DIR_NAME
 from library import ARCHIVED_MODS_DIR_NAME
 from revisions import REVISION_STORE_NAME
 from save_sets import SAVE_SET_DIR_NAME
-from saves import SAVE_BACKUP_DIR_NAME
+from saves import SAVE_BACKUP_DIR_NAME, VEHICLE_SIDECAR_RE
 import steam
 
 
@@ -25,7 +25,6 @@ _PROFILE_FOLDERS = ("mods", "sites")
 _MAX_RECEIPT_BYTES = 16 << 20
 _STAMP = tuple[int, int, int]
 _SETTINGS_FILE = re.compile(r"settings(?:\.[^/]+)?\.toml|settings\.fullscreen\.dat", re.IGNORECASE)
-_SIDECAR = re.compile(r"(?:dt_vf_[0-9a-f]{8}\.vfsave|dt_qh400_[0-9a-f]{8}\.qhsave)(\.bak)?", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -329,8 +328,8 @@ def _saved_plugin_files(location: str, root: Path) -> Iterator[StoragePath]:
     for child in sorted(root.iterdir()):
         if _SETTINGS_FILE.fullmatch(child.name):
             yield _storage_path(location, "runtime_settings", root, child.name)
-        elif match := _SIDECAR.fullmatch(child.name):
-            role = "vehicle_sidecar_backup" if match[1] else "vehicle_sidecar"
+        elif VEHICLE_SIDECAR_RE.fullmatch(child.name):
+            role = "vehicle_sidecar_backup" if child.name.casefold().endswith(".bak") else "vehicle_sidecar"
             yield _storage_path(location, role, root, child.name)
 
 
