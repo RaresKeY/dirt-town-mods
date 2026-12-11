@@ -68,9 +68,9 @@
   mods trigger a pop-up linking to the All-in-One Bundle and individual GitHub
   releases. Groups starting with empty libraries can also share a bundled
   `.dtpack.zip`.
-- [ ] **Look into an Update button for the loader and mods.** Offer the official
-  bundle download, a local ZIP or folder, and detection of downloaded updates.
-  [Update workflow](specs/mod-loader.md#update-from-a-bundle-or-local-downloads)
+- [x] **Preview local loader and mod updates.** Open the official downloads
+  on request or inspect a ZIP, extracted bundle, or Downloads folder before
+  installing. [Update workflow](specs/mod-loader.md#update-from-a-bundle-or-local-downloads)
 - [ ] **Look into seamless vanilla → modded → vanilla save switching.** Keep
   playing the same save where compatible and resume the latest progress on
   either side when a mod needs separate saves. [Save switching](specs/mod-loader.md#vanilla-and-modded-save-switching)

@@ -279,15 +279,23 @@ refusing a loadout with no surviving mod or chainload.
 
 ### Update from a bundle or local downloads
 
-- [ ] Look into an **Update…** button that opens the official All-in-One Bundle
-  downloads in the browser or accepts a bundle ZIP, an extracted bundle, or a
-  folder of individual mod ZIPs, including a selected `mods/` folder.
-- [ ] Look into automatically finding completed bundle and mod ZIPs in the
-  system Downloads folder or a folder the player chooses. List candidates in
-  the update preview, with the matching installed mod and detected version.
-- [ ] Look into previewing loader, runtime, and mod changes together. Check
-  versions, game build compatibility, and available checksums before the
-  player approves an update. Preserve profiles, configs, and third-party mods.
+**Update…** in either desktop UI opens the official All-in-One Bundle download
+page on request and previews a local ZIP or directory. Use **Scan Downloads**
+or choose a different directory to inspect completed ZIPs and see any unreadable
+ones. A directory can also be an extracted bundle or its `mods/` folder.
+The offline CLI equivalent is `updates [SOURCE] [--game GAME]`.
+
+Update previews show matching library versions, changed content, game build
+support, and available checksum results. Bundles also show loader Python file
+differences and the runtime host comparison. A bundle ZIP requires complete
+payload checksums. An extracted copy can be inspected with missing checksums
+identified. Imported copies take precedence over bundled copies in the library.
+
+Use the existing import and Apply actions to adopt a standalone mod. The
+preview preserves the current library, profiles, and deployment. A future
+install step for the bundle needs explicit replacement confirmation and a
+transaction that preserves installed third-party packages and preferences
+across both mod updates and loader replacement.
 
 ## Verification
 

@@ -292,6 +292,7 @@ def build_portable_zip(
         "saves.py",
         "steam.py",
         "theme.py",
+        "updates.py",
         "verify.py",
         "win_dnd.py",
         "ui_tk.py",

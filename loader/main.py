@@ -73,6 +73,7 @@ except ModuleNotFoundError as _packs_import_err:
         raise
     _PACKS_AVAILABLE = False
 from saves import format_bytes  # noqa: E402
+from updates import default_downloads_dir, preview_updates  # noqa: E402
 import steam  # noqa: E402
 
 
@@ -646,6 +647,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_health.add_argument("--full-verify", action="store_true", help="Verify all stock depot files for the installed build")
     p_health.add_argument("--mod", action="append", default=[], help="Preview a selected mod's build compatibility (repeatable)")
 
+    p_updates = sub.add_parser("updates", help="Preview a local bundle or mod update without installing it")
+    p_updates.add_argument("source", type=Path, nargs="?", help="Bundle ZIP, mod ZIP, or folder (defaults to Downloads)")
+    p_updates.add_argument("--game", type=Path, help="Optional Dirt Town folder for build compatibility")
+
     p_inst = sub.add_parser("apply", aliases=["install"], help="Deploy runtime host and selected mods to Steam")
     p_inst.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_inst.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (<AppData>/Dirt Town/<account_id>)")
@@ -911,6 +916,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 detected_build = st.build_id if st.exe_is_stock else None
                 report = mod_build_compatibility(chosen, st.exe_sha256, detected_build, st.steam_branch)
                 print(format_mod_build_compatibility(exe_lbl if st.exe_is_stock else "Unrecognized executable", report))
+        elif args.command == "updates":
+            print(preview_updates(args.source or default_downloads_dir(), kit_dir, data_dir, LOADER_DIR, args.game))
         elif args.command in ("apply", "install"):
             mods = discover_mods(kit_dir, data_dir)
             if args.mod:
