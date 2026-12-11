@@ -503,6 +503,184 @@ class TestDeployPreflight(unittest.TestCase):
         self.assertEqual(primary.read_bytes(), modified)
         self.assertEqual(backup.read_bytes(), original)
 
+    @patch.object(core, "is_dirt_town_running", return_value=False)
+    def test_retry_foreign_restore_keeps_occupied_and_changed_targets_pending(self, _running) -> None:
+        original_version = make_synthetic_win64_dll(b"original foreign version proxy")
+        original_winmm = make_synthetic_win64_dll(b"original foreign winmm proxy")
+        version = _write(self.game, core.HOST_DLL_NAME, original_version)
+        winmm = _write(self.game, core.WINMM_DLL_NAME, original_winmm)
+        self._apply(self._winmm({}))
+        version_backup = self.game / core.PRESERVED_FOREIGN_HOST_NAME
+        winmm_backup = self.game / core.PRESERVED_FOREIGN_WINMM_NAME
+        restore_receipt = self.game / core.FOREIGN_RESTORE_FILENAME
+        config = _write(self.game, "player-settings.ini", b"keep these game settings")
+        save = _write(self.profile, "saves/world.save", b"keep this profile save")
+
+        version.write_bytes(original_version)
+        other_winmm = make_synthetic_win64_dll(b"new unmanaged winmm proxy")
+        winmm.write_bytes(other_winmm)
+        occupied_version_inode = version.stat().st_ino
+        result = core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertFalse(result["restored_foreign_host"])
+        self.assertFalse(result["restored_foreign_winmm"])
+        self.assertFalse((self.game / core.STATE_FILENAME).exists())
+        self.assertTrue(restore_receipt.is_file())
+        self.assertEqual(version_backup.read_bytes(), original_version)
+        self.assertEqual(winmm_backup.read_bytes(), original_winmm)
+        self.assertEqual(version.read_bytes(), original_version)
+        self.assertEqual(version.stat().st_ino, occupied_version_inode)
+        self.assertEqual(winmm.read_bytes(), other_winmm)
+
+        result = core.restore_foreign_dlls(self.game, self.data)
+        self.assertEqual(result["restored"], [])
+        self.assertCountEqual(result["pending"], [version.name, winmm.name])
+        self.assertTrue(restore_receipt.is_file())
+        self.assertEqual(version.stat().st_ino, occupied_version_inode)
+        self.assertEqual(version.read_bytes(), original_version)
+        self.assertEqual(winmm.read_bytes(), other_winmm)
+        self.assertEqual(version_backup.read_bytes(), original_version)
+        self.assertEqual(winmm_backup.read_bytes(), original_winmm)
+
+        version.unlink()
+        winmm.unlink()
+        modified = make_synthetic_win64_dll(b"changed restore source bytes")
+        winmm_backup.write_bytes(modified)
+        result = core.restore_foreign_dlls(self.game, self.data)
+        self.assertEqual(result["restored"], [version.name])
+        self.assertEqual(result["pending"], [winmm.name])
+        self.assertEqual(version.read_bytes(), original_version)
+        self.assertFalse(version_backup.exists())
+        self.assertFalse(winmm.exists())
+        self.assertEqual(winmm_backup.read_bytes(), modified)
+        self.assertTrue(restore_receipt.is_file())
+
+        winmm_backup.write_bytes(original_winmm)
+        result = core.restore_foreign_dlls(self.game, self.data)
+        self.assertEqual(result["restored"], [winmm.name])
+        self.assertEqual(result["pending"], [])
+        self.assertEqual(version.read_bytes(), original_version)
+        self.assertEqual(winmm.read_bytes(), original_winmm)
+        self.assertFalse(winmm_backup.exists())
+        self.assertFalse(restore_receipt.exists())
+        self.assertEqual(config.read_bytes(), b"keep these game settings")
+        self.assertEqual(save.read_bytes(), b"keep this profile save")
+
+    def test_apply_cannot_reclaim_a_root_with_a_pending_foreign_restore(self) -> None:
+        primary = _write(self.game, core.HOST_DLL_NAME, make_synthetic_win64_dll(b"original foreign proxy"))
+        package = self._version_proxy()
+        self._apply(package)
+        primary.write_bytes(make_synthetic_win64_dll(b"later unmanaged version proxy"))
+        core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertTrue((self.game / core.FOREIGN_RESTORE_FILENAME).is_file())
+        self.assertFalse((self.game / core.STATE_FILENAME).exists())
+
+        self._expect_no_writes(r"A pending version\.dll restore conflicts", package)
+        primary.unlink()
+        self._expect_no_writes(r"A pending version\.dll restore conflicts", package)
+
+    def test_companions_cannot_create_a_directory_in_the_recovery_receipt_slot(self) -> None:
+        nested = f"{core.FOREIGN_RESTORE_FILENAME.upper()}/settings.ini"
+        with self.assertRaisesRegex(ValueError, "protected file"):
+            core._winmm_companion_path(nested)
+        package = self._adapter("recovery-slot", {nested: b"settings"})
+        self._expect_no_writes("protected file", package)
+
+    @patch.object(core, "is_dirt_town_running", return_value=False)
+    def test_interrupted_uninstall_retires_deployment_before_returning_identical_winmm(self, _running) -> None:
+        primary = _write(self.game, core.WINMM_DLL_NAME, make_synthetic_win64_dll(b"test WinMM proxy"))
+        original = primary.read_bytes()
+        state = self.game / core.STATE_FILENAME
+        backup = self.game / core.PRESERVED_FOREIGN_WINMM_NAME
+        receipt = self.game / core.FOREIGN_RESTORE_FILENAME
+        self._apply(self._winmm({}))
+        remove = Path.unlink
+
+        def interrupt(path, *args, **kwargs):
+            if path == state:
+                raise OSError("simulated interruption before receipt retirement")
+            return remove(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", interrupt):
+            with self.assertRaisesRegex(OSError, "simulated interruption"):
+                core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertTrue(state.is_file())
+        self.assertTrue(receipt.is_file())
+        self.assertFalse(primary.exists())
+        self.assertEqual(backup.read_bytes(), original)
+        with self.assertRaisesRegex(ValueError, "Uninstall the current deployment"):
+            core.restore_foreign_dlls(self.game, self.data)
+
+        result = core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertTrue(result["restored_foreign_winmm"])
+        self.assertEqual(primary.read_bytes(), original)
+        self.assertFalse(receipt.exists())
+
+    @patch.object(core, "is_dirt_town_running", return_value=False)
+    def test_retry_recognizes_move_completed_before_receipt_update(self, _running) -> None:
+        original = make_synthetic_win64_dll(b"original third-party proxy")
+        primary = _write(self.game, core.HOST_DLL_NAME, original)
+        backup = self.game / core.PRESERVED_FOREIGN_HOST_NAME
+        receipt = self.game / core.FOREIGN_RESTORE_FILENAME
+        self._apply()
+        primary.write_bytes(make_synthetic_win64_dll(b"competing root proxy"))
+        core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        primary.unlink()
+        write = core._write_foreign_restores
+
+        def interrupt(game, pending):
+            if not pending:
+                raise OSError("simulated interruption before receipt update")
+            return write(game, pending)
+
+        with patch.object(core, "_write_foreign_restores", interrupt):
+            with self.assertRaisesRegex(OSError, "simulated interruption"):
+                core.restore_foreign_dlls(self.game, self.data)
+        self.assertEqual(primary.read_bytes(), original)
+        self.assertFalse(backup.exists())
+        self.assertTrue(receipt.is_file())
+        retry = core.restore_foreign_dlls(self.game, self.data)
+        self.assertEqual(retry["restored"], [primary.name])
+        self.assertEqual(retry["pending"], [])
+        self.assertFalse(receipt.exists())
+
+    @patch.object(core, "is_dirt_town_running", return_value=False)
+    def test_retry_foreign_restore_handles_a_destination_created_during_publication(self, _running) -> None:
+        original = make_synthetic_win64_dll(b"original foreign proxy")
+        occupant = make_synthetic_win64_dll(b"newly installed version proxy")
+        primary = _write(self.game, core.HOST_DLL_NAME, original)
+        backup = self.game / core.PRESERVED_FOREIGN_HOST_NAME
+        receipt = self.game / core.FOREIGN_RESTORE_FILENAME
+        self._apply()
+        primary.write_bytes(occupant)
+        core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertTrue(receipt.is_file())
+        primary.unlink()
+
+        publish_name = "rename" if os.name == "nt" else "link"
+        publish = getattr(os, publish_name)
+
+        def create_occupant(source, target, *args, **kwargs):
+            if Path(target) == primary:
+                primary.write_bytes(occupant)
+            return publish(source, target, *args, **kwargs)
+
+        with patch.object(os, publish_name, side_effect=create_occupant) as publication:
+            result = core.restore_foreign_dlls(self.game, self.data)
+        self.assertTrue(any(Path(call.args[1]) == primary for call in publication.call_args_list))
+        self.assertEqual(result["restored"], [])
+        self.assertEqual(result["pending"], [primary.name])
+        self.assertEqual(primary.read_bytes(), occupant)
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertTrue(receipt.is_file())
+
+        primary.unlink()
+        result = core.restore_foreign_dlls(self.game, self.data)
+        self.assertEqual(result["restored"], [primary.name])
+        self.assertEqual(result["pending"], [])
+        self.assertEqual(primary.read_bytes(), original)
+        self.assertFalse(backup.exists())
+        self.assertFalse(receipt.exists())
+
     def test_legacy_winmm_fingerprint_removes_primary_but_keeps_unverified_backup(self) -> None:
         primary = _write(self.game, core.WINMM_DLL_NAME, make_synthetic_win64_dll(b"preexisting WinMM proxy"))
         state = self._apply(self._winmm({}))
@@ -517,6 +695,12 @@ class TestDeployPreflight(unittest.TestCase):
         self.assertEqual(backup.read_bytes(), backup_bytes)
         self.assertFalse(result["restored_foreign_winmm"])
         self.assertTrue(any(backup.name in warning for warning in result["warnings"]))
+        self.assertFalse((self.game / core.FOREIGN_RESTORE_FILENAME).exists())
+        retry = core.restore_foreign_dlls(self.game, self.data)
+        self.assertEqual(retry["restored"], [])
+        self.assertEqual(retry["pending"], [])
+        self.assertFalse(primary.exists())
+        self.assertEqual(backup.read_bytes(), backup_bytes)
 
     def test_winmm_deselection_restores_verified_backup_and_can_retry_after_rollback(self) -> None:
         original = make_synthetic_win64_dll(b"preexisting WinMM proxy")

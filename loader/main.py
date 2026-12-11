@@ -781,6 +781,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Dirt Town profile required for journaled writes outside the game folder (repeatable)",
     )
 
+    p_foreign = sub.add_parser(
+        "restore-foreign",
+        help="Retry restoration of previously backed-up third-party DLLs",
+        description="Restore recorded third-party DLL backups after Uninstall. Close Dirt Town first.",
+    )
+    p_foreign.add_argument("--game", type=Path, required=True, metavar="PATH", help="Steam Dirt Town folder")
+
     p_un = sub.add_parser("uninstall", aliases=["restore"], help="Remove runtime host and all managed mods (vanilla)")
     p_un.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_un.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (<AppData>/Dirt Town/<account_id>)")
@@ -1298,6 +1305,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             recovered = recover_failed_apply(args.game, data_dir, profile_dirs=args.profile_dir)
             noun = "path" if recovered == 1 else "paths"
             print(f"Recovered {recovered} {noun} from the failed Apply journal.")
+        elif args.command == "restore-foreign":
+            from core import restore_foreign_dlls
+
+            try:
+                result = restore_foreign_dlls(args.game, data_dir)
+            except RuntimeError as error:
+                raise ValueError(str(error)) from error
+            if result["restored"]:
+                print(f"Restored third-party DLLs: {', '.join(result['restored'])}.")
+            for message in result["messages"]:
+                _print_console_report(message)
+            if result["pending"]:
+                print(f"Foreign DLL restore still pending: {', '.join(result['pending'])}.", file=sys.stderr)
+                return 1
+            if not result["restored"] and not result["messages"]:
+                print("No foreign DLL restore is pending.")
         elif args.command in ("uninstall", "restore"):
             res = uninstall_from_steam(
                 args.game,

@@ -25,7 +25,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Collection, Iterable, Iterator, Sequence
+from typing import Any, Callable, Collection, Iterable, Iterator, NamedTuple, Sequence
 import zipfile
 
 try:
@@ -40,6 +40,9 @@ from deployment_journal import (
     DeploymentJournal,
     _PROTECTED_GAME_ROOTS,
     _file_digest,
+    _read_file,
+    _sync_directory,
+    _write_record,
     pending_deployment,
     recover_deployment,
     validate_offline_profile,
@@ -79,6 +82,7 @@ from verify import (
 LOADER_VERSION = "0.6.9"
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
+FOREIGN_RESTORE_FILENAME = ".dt-foreign-proxy-restore.json"
 PKG_META_FILENAME = ".dt-pkg.json"
 CHAINLOAD_MANIFEST_FILENAME = "dt-chainload.json"
 CHAINLOAD_ADAPTER_SOURCE_FORMAT = "chainload_adapter_v1"
@@ -3874,7 +3878,8 @@ def read_chainload_companions(root: Path) -> tuple[str, dict[PurePosixPath, Pure
             raise ValueError(f"Reserved chainload companion source: {source}")
         target_name = target.name.casefold()
         target_suffix = target.suffix.casefold()
-        if (target_name in reserved_names or target.parts[0].casefold() in {NATIVE_ISOLATED_MODS_DIR, OVERLAYS_DIR_NAME}
+        protected_roots = {NATIVE_ISOLATED_MODS_DIR, OVERLAYS_DIR_NAME, FOREIGN_RESTORE_FILENAME}
+        if (target_name in reserved_names or target.parts[0].casefold().removesuffix(".tmp") in protected_roots
                 or (len(target.parts) == 1 and target_name.removesuffix(".tmp") in loader_files)
                 or (target_name.startswith("dt_chainload_") and target_suffix == ".dll")):
             raise ValueError(f"Protected chainload companion destination: {target}")
@@ -5857,8 +5862,11 @@ def _winmm_companion_path(value: str) -> PurePosixPath:
         raise ValueError(f"Noncanonical WinMM companion path: {value!r}")
     for part in relative.parts:
         _local_source_name(part)
+    first = relative.parts[0].casefold()
     name = relative.name.casefold()
-    if relative.parts[0].casefold() in _PROTECTED_GAME_ROOTS or name in _PROTECTED_GAME_FILES or (
+    if first.removesuffix(".tmp") == FOREIGN_RESTORE_FILENAME:
+        raise ValueError(f"Refusing to deploy companion overwriting protected file: {value}")
+    if first in _PROTECTED_GAME_ROOTS or name in _PROTECTED_GAME_FILES or (
         len(relative.parts) == 1 and name.removesuffix(".tmp") in {
         WINMM_DLL_NAME, PRESERVED_FOREIGN_HOST_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME, PRESERVED_FOREIGN_WINMM_NAME,
         STATE_FILENAME, CONFIG_FILENAME, INGAME_CONFIG_FILENAME, MATERIALS_CONFIG_FILENAME,
@@ -5999,6 +6007,149 @@ def _restore_foreign_proxy(backup: Path, target: Path, digest: str | None) -> bo
 
 def _retained_backup_message(name: str) -> str:
     return f"Kept {name} in the game folder. Automatic restoration requires a verified backup and an empty destination."
+
+
+_FOREIGN_RESTORE_SLOTS = {
+    HOST_DLL_NAME: (PRESERVED_FOREIGN_HOST_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME),
+    WINMM_DLL_NAME: (PRESERVED_FOREIGN_WINMM_NAME,),
+}
+
+
+class _ForeignRestore(NamedTuple):
+    backup: str
+    digest: str
+    moving: tuple[int, int] | None = None
+
+
+def _read_foreign_restores(game: Path) -> dict[str, _ForeignRestore]:
+    path = game / FOREIGN_RESTORE_FILENAME
+    try:
+        if _chainload_destination_info(game, PurePosixPath(path.name)) is None:
+            return {}
+        with _read_file(path) as stream:
+            data = stream.read(4097)
+        if len(data) > 4096:
+            raise ValueError("Recovery receipt exceeds its size limit.")
+        record = json.loads(data, object_pairs_hook=_unique_manifest_members)
+        if (not isinstance(record, dict) or set(record) != {"schema", "backups"}
+                or type(record["schema"]) is not int or record["schema"] != 1
+                or not isinstance(record["backups"], dict) or not record["backups"]):
+            raise ValueError("Recovery receipt schema is invalid.")
+        backups: dict[str, _ForeignRestore] = {}
+        for target, entry in record["backups"].items():
+            if (not isinstance(entry, list) or len(entry) != 3
+                    or entry[0] not in _FOREIGN_RESTORE_SLOTS.get(target, ())
+                    or (digest := _read_recorded_digest(entry[1])) is None):
+                raise ValueError("Recovery receipt has an invalid backup entry.")
+            moving = entry[2]
+            if moving is not None and (not isinstance(moving, list) or len(moving) != 2
+                                       or any(type(part) is not int or part < 0 for part in moving)):
+                raise ValueError("Recovery receipt has an invalid file identity.")
+            backups[target] = _ForeignRestore(entry[0], digest, None if moving is None else tuple(moving))
+    except (OSError, ValueError, RecursionError) as error:
+        raise ValueError(f"Cannot read {path.name}: {error}") from error
+    return backups
+
+
+def _write_foreign_restores(game: Path, backups: dict[str, _ForeignRestore]) -> None:
+    path = game / FOREIGN_RESTORE_FILENAME
+    if backups:
+        _write_record(path, {"schema": 1, "backups": backups})
+    else:
+        path.unlink(missing_ok=True)
+        _sync_directory(game)
+
+
+def _restore_root_proxy(
+    backup: Path, target: Path, entry: _ForeignRestore,
+    record_move: Callable[[tuple[int, int]], None],
+) -> None:
+    game = target.parent
+    source = _chainload_destination_info(game, PurePosixPath(backup.name))
+    destination = _chainload_destination_info(game, PurePosixPath(target.name))
+    if source is None:
+        # A retry may follow an interruption between moving the DLL and updating the receipt.
+        if (destination is not None and destination.st_ino
+                and (destination.st_dev, destination.st_ino) == entry.moving
+                and _file_digest(target) == entry.digest):
+            return
+        raise ValueError(f"{backup.name} is missing.")
+    if destination is not None and (
+        os.name == "nt" or (source.st_dev, source.st_ino) != entry.moving
+        or not os.path.samestat(source, destination)
+    ):
+        raise ValueError(f"{target.name} is occupied.")
+    if _file_digest(backup) != entry.digest:
+        raise ValueError(f"{backup.name} no longer matches its recorded SHA-256.")
+    checked = _proxy_file_stat(backup)
+    if (checked is None or not os.path.samestat(source, checked)
+            or (source.st_size, source.st_mtime_ns, source.st_ctime_ns)
+            != (checked.st_size, checked.st_mtime_ns, checked.st_ctime_ns)):
+        raise ValueError(f"{backup.name} changed during verification.")
+    record_move((checked.st_dev, checked.st_ino))
+    if os.name == "nt":
+        os.rename(backup, target)
+    else:
+        # Link publishes without replacing an occupied destination. A retry can finish an interrupted move.
+        if destination is None:
+            os.link(backup, target, follow_symlinks=False)
+            _sync_directory(game)
+        published = target.lstat()
+        remaining = backup.lstat()
+        linked_source = os.path.samestat(published, remaining)
+        try:
+            if (not linked_source or not os.path.samestat(checked, published)
+                    or _file_digest(target) != entry.digest):
+                raise ValueError(f"{backup.name} or {target.name} changed during restoration.")
+        except (OSError, ValueError):
+            if destination is None and linked_source and os.path.samestat(published, target.lstat()):
+                target.unlink()
+                _sync_directory(game)
+            raise
+        backup.unlink()
+    _sync_directory(game)
+
+
+def _finish_foreign_restores(game: Path, backups: dict[str, _ForeignRestore]) -> dict[str, list[str]]:
+    pending = dict(backups)
+    restored: list[str] = []
+    messages: list[str] = []
+    def record_move(name: str, identity: tuple[int, int]) -> None:
+        if pending[name].moving == identity:
+            return
+        updated = dict(pending)
+        updated[name] = pending[name]._replace(moving=identity)
+        _write_foreign_restores(game, updated)
+        pending.update(updated)
+
+    for name, entry in backups.items():
+        try:
+            _restore_root_proxy(game / entry.backup, game / name, entry,
+                                lambda identity: record_move(name, identity))
+        except (OSError, ValueError) as error:
+            messages.append(f"Cannot restore {name} from {entry.backup}: {error}")
+        else:
+            restored.append(name)
+            del pending[name]
+    if restored:
+        _write_foreign_restores(game, pending)
+    return {"restored": restored, "pending": list(pending), "messages": messages}
+
+
+def restore_foreign_dlls(game_dir: Path, data_dir: Path) -> dict[str, list[str]]:
+    """Retry only the game-root DLL restores recorded by Uninstall."""
+    game = game_dir.expanduser().resolve(strict=True)
+    data = data_dir.expanduser().resolve()
+    if not game.is_dir() or game.is_relative_to(data) or data.is_relative_to(game):
+        raise ValueError("Choose a game folder and separate loader storage.")
+    with operation_lock(data):
+        _check_no_pending_apply(data, game)
+        pending = _read_foreign_restores(game)
+        if pending and os.path.lexists(game / STATE_FILENAME):
+            raise ValueError("Uninstall the current deployment before retrying backed-up DLL restoration.")
+        if pending and is_dirt_town_running():
+            raise ValueError("Close Dirt Town before retrying backed-up DLL restoration.")
+        return _finish_foreign_restores(game, pending)
 
 
 def _should_copy_winmm_companion(
@@ -6574,6 +6725,8 @@ def deploy_to_steam(
 
     with operation_lock(data_dir), ExitStack() as locks:
         _check_no_pending_apply(data_dir, game_dir)
+        pending_foreign_restores = _read_foreign_restores(game_dir)
+        pending_foreign_aliases = {entry.backup for entry in pending_foreign_restores.values()}
         now_ns = time.time_ns()
         selected_revisions = {mod.id: mod.revision_sha256 for mod in enabled_mods if mod.revision_sha256 is not None}
         if selected_revisions:
@@ -6648,6 +6801,8 @@ def deploy_to_steam(
                     raise ValueError("The previous deployment receipt cannot verify the outgoing save set.")
         if isinstance(old, dict):
             prev_profile_dir = _receipt_deployment_profile(game_dir, old.get("profile_dir"), selected_profile)
+        if preserved_foreign_host in pending_foreign_aliases or preserved_foreign_winmm in pending_foreign_aliases:
+            raise ValueError("Finish Uninstall before applying over a pending DLL restore.")
 
         exe = game_dir / "dirttown.exe"
         if not exe.is_file() or exe.is_symlink():
@@ -6827,6 +6982,8 @@ def deploy_to_steam(
                 _should_copy_winmm_companion(game_dir, c_rel, c_src, fingerprint, digest)
                 w_companions.append((c_rel, c_src, fingerprint, digest))
             proxy_winmm_payload = (w_src, w_sha, w_companions)
+            if WINMM_DLL_NAME in pending_foreign_restores:
+                raise ValueError(f"A pending {WINMM_DLL_NAME} restore conflicts with this deployment.")
             foreign_winmm_backup_bytes = _winmm_original(winmm, prev_winmm_managed, prev_winmm_fp, prev_winmm_sha)
             if foreign_winmm_backup_bytes is not None:
                 preserved_foreign_winmm = PRESERVED_FOREIGN_WINMM_NAME
@@ -7005,6 +7162,8 @@ def deploy_to_steam(
                 effective_chainloads.append(target_dll_name)
         for raw_dll in chainload_dlls or ():
             norm = normalize_chainload_name(raw_dll)
+            if norm.lower() in pending_foreign_aliases:
+                raise ValueError(f"{norm} is reserved for a pending DLL restore.")
             if (not use_preserved and preserved_foreign_host is not None
                     and norm.lower() == preserved_foreign_host.lower()):
                 warnings.append(f"Kept {preserved_foreign_host} as a restore copy with its chainload inactive.")
@@ -7038,6 +7197,8 @@ def deploy_to_steam(
         host_skip_write = False
         prev_host_fp = prev_deployed_fps.get(HOST_DLL_NAME)
         if need_host:
+            if HOST_DLL_NAME in pending_foreign_restores:
+                raise ValueError(f"A pending {HOST_DLL_NAME} restore conflicts with this deployment.")
             host_dll = find_host_dll(kit_dir, loader_dir)
             if host_dll is None:
                 raise ValueError(
@@ -8047,6 +8208,7 @@ def uninstall_from_steam(
     save_switch_result: dict[str, Any] | None = None
     with operation_lock(data_dir), ExitStack() as locks:
         _check_no_pending_apply(data_dir, game_dir)
+        pending_foreign_restores = _read_foreign_restores(game_dir)
         state_path = game_dir / STATE_FILENAME
         saved_meta: dict[str, Any] = {}
         saved_deployed_fps: dict[str, Any] = {}
@@ -8202,6 +8364,32 @@ def uninstall_from_steam(
             except (OSError, ValueError):
                 pass
 
+        host_backup = game_dir / preserved_foreign_host if preserved_foreign_host else None
+        host_backup_digest = _read_recorded_digest(saved_meta.get("preserved_foreign_host_sha256"))
+        winmm_backup_digest = _read_recorded_digest(saved_meta.get("preserved_foreign_winmm_sha256"))
+        own_host_backup = (
+            HOST_DLL_NAME not in pending_foreign_restores and host_backup is not None
+            and host_backup.is_file() and not host_backup.is_symlink()
+            and is_our_runtime_host_dll(host_backup)
+            and (host_backup_digest is None or _foreign_backup_matches(host_backup, host_backup_digest))
+        )
+        # Keep verified source provenance independently of the mod ownership receipt before teardown.
+        if saved_meta.get("installer") == "dirt-town-native-mod-loader":
+            updated = dict(pending_foreign_restores)
+            for name, backup_name, digest in (
+                (HOST_DLL_NAME, None if own_host_backup else preserved_foreign_host, host_backup_digest),
+                (WINMM_DLL_NAME, preserved_foreign_winmm, winmm_backup_digest),
+            ):
+                if backup_name is not None and digest is not None and os.path.lexists(game_dir / backup_name):
+                    entry = _ForeignRestore(backup_name, digest)
+                    if name in updated and updated[name][:2] != entry[:2]:
+                        raise ValueError(f"Conflicting recovery records for {name}.")
+                    updated.setdefault(name, entry)
+            if updated != pending_foreign_restores:
+                _write_foreign_restores(game_dir, updated)
+                pending_foreign_restores = updated
+        recovery_aliases = {entry.backup for entry in pending_foreign_restores.values()}
+
         # Clean managed official 0.2.0 mods & custom maps in user profile dir.
         if saved_profile_dir is not None:
             if saved_profile_dir == offline_profile:
@@ -8274,7 +8462,7 @@ def uninstall_from_steam(
 
         preserved_proxy_aliases = _remove_proxy_version_aliases(
             game_dir, (name for name in managed_proxy_version_dlls
-                       if not preserved_foreign_host or name.lower() != preserved_foreign_host.lower()),
+                       if name.lower() not in recovery_aliases and name.lower() != preserved_foreign_host),
             saved_deployed_fps, saved_proxy_version_digests,
         )
 
@@ -8287,10 +8475,10 @@ def uninstall_from_steam(
         preserved_winmm_companions = _remove_winmm_companions(
             game_dir, (name for name in managed_winmm_files if name != WINMM_DLL_NAME), saved_deployed_fps, saved_winmm_digests,
         )
-        if preserved_foreign_winmm is not None:
+        if WINMM_DLL_NAME not in pending_foreign_restores and preserved_foreign_winmm is not None:
             backup_w = game_dir / preserved_foreign_winmm
             restored_foreign_winmm = _restore_foreign_proxy(
-                backup_w, winmm, _read_recorded_digest(saved_meta.get("preserved_foreign_winmm_sha256")),
+                backup_w, winmm, winmm_backup_digest,
             )
             if not restored_foreign_winmm and os.path.lexists(backup_w):
                 warnings.append(_retained_backup_message(backup_w.name))
@@ -8298,20 +8486,19 @@ def uninstall_from_steam(
         # If we preserved a previous third-party version.dll, restore it cleanly on uninstall.
         # Never restore a misclassified copy of our own runtime host back onto version.dll.
         removed_self_chainload_host = False
-        if preserved_foreign_host is not None:
-            backup = game_dir / preserved_foreign_host
-            if backup.is_file() and not backup.is_symlink() and is_our_runtime_host_dll(backup):
-                backup.unlink()
+        if HOST_DLL_NAME not in pending_foreign_restores and host_backup is not None:
+            if own_host_backup:
+                host_backup.unlink()
                 removed_self_chainload_host = True
             else:
-                restored_foreign_host = _restore_foreign_proxy(
-                    backup, host, _read_recorded_digest(saved_meta.get("preserved_foreign_host_sha256")),
-                )
-                if not restored_foreign_host and os.path.lexists(backup):
-                    warnings.append(_retained_backup_message(backup.name))
+                restored_foreign_host = _restore_foreign_proxy(host_backup, host, host_backup_digest)
+                if not restored_foreign_host and os.path.lexists(host_backup):
+                    warnings.append(_retained_backup_message(host_backup.name))
         fallback_self_backup = game_dir / PRESERVED_FOREIGN_HOST_NAME
         if (
-            fallback_self_backup.is_file()
+            fallback_self_backup.name not in recovery_aliases
+            and (host_backup != fallback_self_backup or host_backup_digest is None)
+            and fallback_self_backup.is_file()
             and not fallback_self_backup.is_symlink()
             and is_our_runtime_host_dll(fallback_self_backup)
         ):
@@ -8371,11 +8558,6 @@ def uninstall_from_steam(
                 except OSError:
                     pass
 
-        if sys.platform.startswith("linux") and not host.exists():
-            try:
-                remove_proton_dll_override(game_dir)
-            except (OSError, ValueError):
-                pass
         if switch_saves and target_profile is not None:
             _verify_save_set_stock(game_dir, stock_manifest)
             _deployed_save_set_digest(game_dir, target_profile, {}, stock_manifest)
@@ -8389,6 +8571,20 @@ def uninstall_from_steam(
                 save_switch_result = {"switched": False, "restored_snapshot": None}
         if state_path.is_file() and not state_path.is_symlink():
             state_path.unlink()
+            if pending_foreign_restores:
+                _sync_directory(game_dir)
+        if not switch_saves and pending_foreign_restores:
+            recovery = _finish_foreign_restores(game_dir, pending_foreign_restores)
+            restored_foreign_host |= HOST_DLL_NAME in recovery["restored"]
+            restored_foreign_winmm |= WINMM_DLL_NAME in recovery["restored"]
+            warnings.extend(recovery["messages"])
+            if recovery["pending"]:
+                warnings.append("Kept verified backup records. Use restore-foreign to retry after clearing the reported conflicts.")
+        if sys.platform.startswith("linux") and not host.exists():
+            try:
+                remove_proton_dll_override(game_dir)
+            except (OSError, ValueError):
+                pass
     return {
         "restored_foreign_host": restored_foreign_host,
         "restored_foreign_winmm": restored_foreign_winmm,

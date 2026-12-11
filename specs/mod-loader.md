@@ -115,6 +115,16 @@ leaving its ownership with the player.
 - **Failed Apply recovery.** Apply writes before-images and absence records for the game and profile paths it is about to mutate. The journal is stored in the selected loader data directory. A failed Apply restores those paths, including removed mod files and the previous receipt. An interrupted process leaves the journal available to `recover-apply --game <folder>`. Use the same loader data directory and repeat `--profile-dir <folder>` for every profile whose mod or site paths were affected. Apply and Uninstall require recovery first when a journal is present.
 - Apply commits the deployment receipt before attempting the optional Proton override and finishing a save-set switch. An interrupted save switch retains its existing retry procedure for the committed loadout. Automatic save backups and edited-site backups remain available. A restored copy can have a new file ID, so the existing stat caches recheck affected files and map cleanup may conservatively preserve an affected file as a player edit.
 - `uninstall_from_steam()` removes all tracked loader-managed files across both `<game_dir>` (`version.dll`, `dt_mods.toml`, `dt_mods.ingame.toml`, `dt_materials.toml`, `dt_heavy_shaders.toml`, `dt_visual_overhaul.toml`, `dt_flowing_water.toml`, `dt_vehicle_opt.toml` and their `.tmp` files, `.dt_exe_hash.cache` / `.dt_exe_hash.cache.tmp`, logs, state, providers, `dt_mods/`, managed `mods/`, `dt_overlays/`, `dt_chainload_*.dll`, managed `winmm.dll` & companions) and `<profile_dir>` (managed `mods/` & `sites/`), restoring preserved foreign `version.dll` / `winmm.dll` backups and leaving stock files, saves, and unmanaged third-party mods untouched.
+  When a verified DLL backup cannot be restored, Uninstall keeps the original
+  SHA-256 and its backup slot in the game folder's `.dt-foreign-proxy-restore.json`
+  after removing the deployment receipt. Close the game and use
+  `restore-foreign --game PATH` after resolving the conflicts reported by Uninstall.
+  The command verifies the recorded bytes, requires a vacant destination for
+  each move, and needs no profile. It restores each eligible DLL independently
+  and exits with status 1 while any remain pending. Apply keeps pending backup
+  aliases inactive and stops before deploying a proxy into a slot with a pending
+  restore. Backups from older deployments without a recorded hash require manual
+  restoration.
 
 ### 6. Overlay Conflict Checks, Config Editor & Named Profiles
 - `detect_overlay_conflicts(mods, enabled_ids, overlay_order)` reports file replacement order and individual winners for contested settings in bare, single-line TOML patches. It also reports disjoint patches, mixed whole-file replacements and merges, and TOML syntax whose key precedence is unverified. A site-edit overlap reports the sequence because its result depends on the current site text and preceding edits. Use `order --json` for all setting-key results and `order --profile <name> --json` to inspect the overlays enabled in that profile.
@@ -368,7 +378,7 @@ tab shows the host's DLL load result after launch.
   duplicate handling, and restoring the original bytes. The failure
   fixture verified rollback of the previously applied configuration,
   receipt, and in-game override. Live startup with third-party loaders
-  remains a separate check.
+  is tracked under [DTML and community mod compatibility](#dtml-and-community-mod-compatibility).
 
 ### DTML and community mod compatibility
 
