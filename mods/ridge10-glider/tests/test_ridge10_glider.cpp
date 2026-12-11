@@ -90,11 +90,11 @@ void test_native_walker_input_layouts() {
         const auto neutral = r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous);
         EXPECT_NEAR(neutral.pitch_axis, 0.75f, 1e-4f);
         EXPECT_NEAR(neutral.roll_axis, 0.4f, 1e-4f);
-        EXPECT_TRUE(neutral.speed_tuck && !neutral.jump_held && !neutral.jump_pressed);
+        EXPECT_TRUE(neutral.valid_record && neutral.speed_tuck && !neutral.jump_held && !neutral.jump_pressed);
 
         local[layout.jump] = 1u;
-        EXPECT_TRUE(!r10::read_walker_input(begin, end - 4u, 1, layout.stride, 0.0f, previous).jump_held);
-        EXPECT_TRUE(!r10::read_walker_input(begin, end, 2, layout.stride, 0.0f, previous).jump_held);
+        EXPECT_TRUE(!r10::read_walker_input(begin, end - 4u, 1, layout.stride, 0.0f, previous).valid_record);
+        EXPECT_TRUE(!r10::read_walker_input(begin, end, 2, layout.stride, 0.0f, previous).valid_record);
         EXPECT_TRUE(r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous).jump_pressed);
         const auto held = r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous);
         EXPECT_TRUE(held.jump_held && !held.jump_pressed);
@@ -103,6 +103,49 @@ void test_native_walker_input_layouts() {
         local[layout.jump] = 1u;
         EXPECT_TRUE(r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous).jump_pressed);
     }
+}
+
+void test_deploy_gate_diagnostics() {
+    using r10::DeployGate;
+    r10::GliderSettings cfg{};
+    EXPECT_TRUE(!cfg.deploy_diagnostics);
+    alignas(8) uint8_t records[2u * 0xe4u]{};
+    const auto begin = reinterpret_cast<uintptr_t>(records);
+    const auto end = begin + sizeof(records);
+    auto& jump = records[0xe4u + 0xe2u];
+    bool previous = false;
+    r10::GliderState glider{};
+    r10::GliderState baseline{};
+    constexpr float tick = 1.0f / 60.0f;
+    auto step = [&](bool grounded, float clearance, float vertical,
+                    DeployGate expected_gate, bool expected_deploy) {
+        const auto input = r10::read_walker_input(begin, end, 1, 0xe4u, 0.0f, previous);
+        DeployGate gate{};
+        const bool deploy = glider.update_on_foot_can_deploy(true, grounded, clearance, vertical, input, cfg, tick, &gate);
+        const bool baseline_deploy = baseline.update_on_foot_can_deploy(true, grounded, clearance, vertical, input, cfg, tick);
+        EXPECT_TRUE(gate == expected_gate && deploy == expected_deploy && deploy == baseline_deploy);
+        EXPECT_TRUE(glider.on_foot_deploy_ready == baseline.on_foot_deploy_ready);
+    };
+
+    step(true, 0.0f, 0.0f, DeployGate::Ineligible, false);
+    jump = 1u;
+    step(false, 0.5f, 2.0f, DeployGate::TakeoffGrace, false);
+    for (int i = 0; i < 5; ++i) step(false, 0.5f, 1.0f, DeployGate::TakeoffGrace, false);
+    step(false, 0.3f, 0.0f, DeployGate::Clearance, false);
+    step(false, 0.5f, 0.0f, DeployGate::Ready, false);
+    jump = 0u;
+    glider.stow_cooldown = baseline.stow_cooldown = 2.0f * tick;
+    step(false, 0.5f, 0.0f, DeployGate::Cooldown, false);
+    jump = 1u;
+    step(false, 0.3f, -2.0f, DeployGate::Ready, true);
+
+    r10::DeployTrace trace{};
+    for (uint8_t event = 0; event <= static_cast<uint8_t>(r10::DeployDiagnostic::JumpAccepted); ++event) {
+        const auto diagnostic = static_cast<r10::DeployDiagnostic>(event);
+        EXPECT_TRUE(trace.first(diagnostic) && !trace.first(diagnostic));
+    }
+    trace = {};
+    EXPECT_TRUE(trace.first(r10::DeployDiagnostic::Ready));
 }
 
 void test_on_foot_deploy_prompt_follows_gate() {
@@ -995,6 +1038,7 @@ static void R10_WIN_ABI mock_draw_indexed(void*, uint32_t, uint32_t, uint32_t, i
 void test_settings_read_and_write_retry_preserve_existing_preferences() {
     constexpr char original[] = "enabled = false\nridge_lift = false\nthermals = false\n"
                                 "show_hud = false\ninvert_pitch = true\ndefault_first_person = true\n"
+                                "deploy_diagnostics = true\n"
                                 "audio_volume_pct = 63\nmin_deploy_cm = 91\n"
                                 "paint_sail_rgb = \"10,20,30\"\npaint_harness_rgb = \"40,50,60\"\n";
     std::string disk = original;
@@ -1037,7 +1081,7 @@ void test_settings_read_and_write_retry_preserve_existing_preferences() {
     service(1000u);
     EXPECT_TRUE(file.ready() && loads == 2 && releases == 1 && writes == 0);
     EXPECT_TRUE(!settings.enabled && !settings.ridge_lift && !settings.thermals && !settings.show_hud);
-    EXPECT_TRUE(settings.invert_pitch && settings.default_first_person);
+    EXPECT_TRUE(settings.invert_pitch && settings.default_first_person && settings.deploy_diagnostics);
     EXPECT_NEAR(settings.audio_volume, 0.63f, 1e-6f);
     EXPECT_NEAR(settings.min_deploy_agl_m, 0.91f, 1e-6f);
     EXPECT_TRUE(paint.slots[r10::PAINT_ZONE_WING_SAIL].is_active());
@@ -1056,6 +1100,7 @@ void test_settings_read_and_write_retry_preserve_existing_preferences() {
     EXPECT_TRUE(disk.find("audio_volume_pct = 73\n") != std::string::npos);
     EXPECT_TRUE(disk.find("min_deploy_cm = 91\n") != std::string::npos);
     EXPECT_TRUE(disk.find("enabled = false\n") != std::string::npos);
+    EXPECT_TRUE(disk.find("deploy_diagnostics = true\n") != std::string::npos);
     EXPECT_TRUE(disk.find("invert_pitch = true\n") != std::string::npos);
     EXPECT_TRUE(disk.find("paint_sail_rgb = \"10,20,30\"\n") != std::string::npos);
     EXPECT_TRUE(disk.find("paint_harness_rgb = \"40,50,60\"\n") != std::string::npos);
@@ -1298,6 +1343,7 @@ int main() {
     test_math_and_basis();
     test_deploy_and_stow_state_machine();
     test_native_walker_input_layouts();
+    test_deploy_gate_diagnostics();
     test_on_foot_deploy_prompt_follows_gate();
     test_aerodynamics_polar_turn_and_soaring();
     test_pose_and_ergonomic_hand_reach();

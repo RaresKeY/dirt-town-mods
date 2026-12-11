@@ -20,6 +20,7 @@ struct GliderSettings {
     bool show_hud = true;
     bool invert_pitch = false;
     bool default_first_person = false;
+    bool deploy_diagnostics = false;
     float min_deploy_agl_m = 0.35f; // Low enough to deploy cleanly from a normal running jump
     float wind_speed_mps = 4.8f;    // Ambient valley breeze for hillside ridge lift
     float audio_volume = 0.85f;
@@ -31,7 +32,42 @@ struct GliderInput {
     bool speed_tuck = false;  // Sprint / Shift: tighter VG sail trim for fast penetration glide
     bool jump_held = false;
     bool jump_pressed = false; // Rising edge of native player.jump across any control scheme
+    bool valid_record = false;
 };
+
+enum class DeployDiagnostic : uint8_t {
+    WorldTick,
+    WalkerMissing,
+    Paused,
+    InputMissing,
+    JumpEdge,
+    Disabled,
+    NotControllingWalker,
+    Riding,
+    AvatarState,
+    JoltInactive,
+    JumpGrounded,
+    JumpTakeoffGrace,
+    JumpCooldown,
+    JumpTerrainMissing,
+    JumpClearance,
+    Ready,
+    JumpAccepted,
+};
+static_assert(static_cast<uint8_t>(DeployDiagnostic::JumpAccepted) < 32u);
+
+struct DeployTrace {
+    uint32_t seen = 0u;
+
+    bool first(DeployDiagnostic event) {
+        const uint32_t bit = 1u << static_cast<uint8_t>(event);
+        if ((seen & bit) != 0u) return false;
+        seen |= bit;
+        return true;
+    }
+};
+
+enum class DeployGate : uint8_t { Ineligible, TakeoffGrace, Cooldown, Clearance, Ready };
 
 inline GliderInput read_walker_input(uintptr_t begin, uintptr_t end, int32_t index, uint32_t stride,
                                      float ref_cam_yaw, bool& previous_jump) {
@@ -60,6 +96,7 @@ inline GliderInput read_walker_input(uintptr_t begin, uintptr_t end, int32_t ind
     out.jump_held = actions[10u] != 0u;
     out.jump_pressed = out.jump_held && !previous_jump;
     previous_jump = out.jump_held;
+    out.valid_record = true;
     return out;
 }
 
@@ -272,12 +309,14 @@ struct GliderState {
         float vertical_vel_mps,
         const GliderInput& input,
         const GliderSettings& cfg,
-        float dt) {
+        float dt,
+        DeployGate* gate = nullptr) {
         just_stowed = false;
         landed_soft = false;
         if (stow_cooldown > 0.0f) stow_cooldown = maxf(0.0f, stow_cooldown - dt);
         if (!on_foot_eligible || on_ground || !cfg.enabled) {
             clear_on_foot_deploy();
+            if (gate) *gate = DeployGate::Ineligible;
             return false;
         }
         ground_clearance_m = maxf(0.0f, feet_agl_m);
@@ -287,6 +326,11 @@ struct GliderState {
         const bool past_takeoff = airborne_time >= 0.11f;
         const bool high_enough = (feet_agl_m >= cfg.min_deploy_agl_m) || (vertical_vel_mps < -1.5f && feet_agl_m >= 0.25f);
         on_foot_deploy_ready = stow_cooldown <= 0.0f && past_takeoff && high_enough;
+        if (gate) {
+            *gate = on_foot_deploy_ready ? DeployGate::Ready
+                : stow_cooldown > 0.0f ? DeployGate::Cooldown
+                : !past_takeoff ? DeployGate::TakeoffGrace : DeployGate::Clearance;
+        }
         return on_foot_deploy_ready && input.jump_pressed;
     }
 

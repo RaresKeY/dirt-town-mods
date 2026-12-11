@@ -34,6 +34,12 @@ Committed specification for the standalone 16-player co-op non-vehicle player ha
 - With the HUD enabled, **Jump · Deploy Glider** appears when the fixed-tick
   deploy check is ready. It uses the action name for keyboard, controller, and
   custom bindings. Pause, menus, and ineligible player states hide it.
+- For a deploy investigation, set `deploy_diagnostics = true` in the copied
+  profile's `settings.ridge10_glider.toml` before launch. RIDGE 10 logs the first
+  occurrence of each deployment marker per world in `dt_mod_loader.log`.
+  The markers show whether the stock input resolved to a Jump edge, whether
+  the player reached the airborne readiness check, and what blocked or
+  accepted a Jump. Diagnostics default to off.
 - Camera toggle uses `C` or Gamepad Right-Stick click; Chase & 1st-Person mouse/stick look reads Dirt Town's live `Settings::mouse`, `invert_look`, and `invert_look_stick` (`off_settings_volume + 0x0C/+0x10/+0x11`) with canonical `0.002443461 rad/px` scale (`+yaw` RIGHT, `+pitch` UP, `-yrel` UP when uninverted) and skips high-altitude (`agl > 16 m`) camera terrain probes.
 
 ## Flight Physics & Soaring HUD (`src/r10_flight.h`, `src/r10_hud.h`)

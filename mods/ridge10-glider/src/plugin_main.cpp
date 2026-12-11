@@ -461,6 +461,7 @@ dt_control_settings::FileState g_config_file;
 
 // Input & fixed-tick -> render-frame audio/shadow handoff
 bool g_prev_native_jump = false;
+r10::DeployTrace g_deploy_trace{};
 float g_last_cam_yaw = 0.0f;
 bool g_have_cam_yaw = false;
 r10::Vec3d g_last_cam_pos{0.0, 0.0, 0.0};
@@ -511,6 +512,32 @@ void cstr_append(char* dst, size_t cap, const char* src) {
 
 void host_log(uint32_t level, const char* msg) {
     if (g_host_api.log && msg) g_host_api.log(level, kLogTag, msg);
+}
+
+void trace_deploy(r10::DeployDiagnostic event) {
+    if (!g_cfg.deploy_diagnostics || !g_deploy_trace.first(event)) return;
+    using enum r10::DeployDiagnostic;
+    const char* message = nullptr;
+    switch (event) {
+        case WorldTick: message = "Deploy check: world tick"; break;
+        case WalkerMissing: message = "Deploy check: local Walker unavailable"; break;
+        case Paused: message = "Deploy check: gameplay paused or menu open"; break;
+        case InputMissing: message = "Deploy check: active input record unavailable"; break;
+        case JumpEdge: message = "Deploy check: resolved Jump edge"; break;
+        case Disabled: message = "Deploy check: glider disabled in settings"; break;
+        case NotControllingWalker: message = "Deploy check: Walker control inactive"; break;
+        case Riding: message = "Deploy check: Walker riding a vehicle"; break;
+        case AvatarState: message = "Deploy check: Walker in water, climbing, or ragdolled"; break;
+        case JoltInactive: message = "Deploy check: Walker physics body inactive or unavailable"; break;
+        case JumpGrounded: message = "Deploy check: Jump while grounded"; break;
+        case JumpTakeoffGrace: message = "Deploy check: Jump during takeoff grace"; break;
+        case JumpCooldown: message = "Deploy check: Jump during stow cooldown"; break;
+        case JumpTerrainMissing: message = "Deploy check: Jump with unavailable terrain height"; break;
+        case JumpClearance: message = "Deploy check: Jump below required terrain clearance"; break;
+        case Ready: message = "Deploy check: airborne and ready for Jump"; break;
+        case JumpAccepted: message = "Deploy check: Jump accepted"; break;
+    }
+    host_log(DT_LOG_INFO, message);
 }
 
 void* vm_alloc(size_t bytes) {
@@ -1169,6 +1196,7 @@ void reset_glider_for_world(void* world) {
     g_renderer.reset_motion_history();
     g_last_world = world;
     g_prev_native_jump = false;
+    g_deploy_trace = {};
     g_have_cam_yaw = false;
     g_have_cam_pos = false;
     g_step_audio_ev = {};
@@ -1210,6 +1238,7 @@ void WIN_ABI hook_avatar_world_step(void* world) {
     if (world != g_last_world) {
         reset_glider_for_world(world);
     }
+    trace_deploy(r10::DeployDiagnostic::WorldTick);
 
     g_in_gameplay = true;
     const float fixed_dt = read_engine_fixed_dt();
@@ -1224,6 +1253,7 @@ void WIN_ABI hook_avatar_world_step(void* world) {
     const bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0u) || g_last_paused;
 
     if (!r10::is_aligned_user_ptr(av)) {
+        trace_deploy(r10::DeployDiagnostic::WalkerMissing);
         g_glider.clear_on_foot_deploy();
         if (g_glider.is_active()) {
             g_glider.reset_stowed();
@@ -1369,12 +1399,20 @@ void WIN_ABI hook_avatar_world_step(void* world) {
     if (orig) orig(world);
     step_remote_gliders_in_world(world, fixed_dt, ref_pos, true);
 
-    if (menu_open) return;
+    if (menu_open) {
+        trace_deploy(r10::DeployDiagnostic::Paused);
+        return;
+    }
 
+    using enum r10::DeployDiagnostic;
     const r10::GliderInput g_in = read_native_walker_input(world, ref_yaw);
+    if (!g_in.valid_record) trace_deploy(InputMissing);
+    if (g_in.jump_pressed) trace_deploy(JumpEdge);
     const uint8_t* gptr = *reinterpret_cast<const uint8_t* const*>(avb + g_build->off_avatar_ground_ptr);
     const bool on_ground = r10::is_aligned_user_ptr(gptr, 1u) && (gptr[0] != 0u);
     if (on_ground || !g_cfg.enabled) {
+        if (!g_cfg.enabled) trace_deploy(Disabled);
+        else if (g_in.jump_pressed) trace_deploy(JumpGrounded);
         g_glider.update_on_foot_can_deploy(false, true, 0.0f, av_vel[1], g_in, g_cfg, fixed_dt);
         return;
     }
@@ -1387,6 +1425,12 @@ void WIN_ABI hook_avatar_world_step(void* world) {
         && (in_water == 0u) && (climb == 0) && (ragdoll == 0u);
     const bool eligible = stock_eligible && is_avatar_jolt_body_active(physics, av);
     if (!eligible) {
+        if (g_cfg.deploy_diagnostics) {
+            if (ctrl_mode != 2 || !is_walker_active_machine) trace_deploy(NotControllingWalker);
+            else if (riding >= 0) trace_deploy(Riding);
+            else if (!stock_eligible) trace_deploy(AvatarState);
+            else trace_deploy(JoltInactive);
+        }
         g_glider.update_on_foot_can_deploy(false, false, 0.0f, av_vel[1], g_in, g_cfg, fixed_dt);
         return;
     }
@@ -1396,9 +1440,23 @@ void WIN_ABI hook_avatar_world_step(void* world) {
 
     const float ty = dt_sample_terrain_height(g_query_terrain, world, static_cast<float>(av_pos[0]),
                                               static_cast<float>(av_pos[2]), static_cast<float>(av_pos[1]) + 2.0f);
-    const float feet_agl = r10::isfinite_f(ty) ? r10::maxf(0.0f, static_cast<float>(av_pos[1]) - ty) : 0.0f;
+    const bool terrain_valid = r10::isfinite_f(ty);
+    const float feet_agl = terrain_valid ? r10::maxf(0.0f, static_cast<float>(av_pos[1]) - ty) : 0.0f;
 
-    if (g_glider.update_on_foot_can_deploy(eligible, on_ground, feet_agl, av_vel[1], g_in, g_cfg, fixed_dt)) {
+    r10::DeployGate gate{};
+    const bool deploy = g_glider.update_on_foot_can_deploy(eligible, on_ground, feet_agl, av_vel[1], g_in, g_cfg,
+                                                           fixed_dt, g_cfg.deploy_diagnostics ? &gate : nullptr);
+    if (gate == r10::DeployGate::Ready) trace_deploy(Ready);
+    if (g_in.jump_pressed) {
+        switch (gate) {
+            case r10::DeployGate::Ineligible: break;
+            case r10::DeployGate::TakeoffGrace: trace_deploy(JumpTakeoffGrace); break;
+            case r10::DeployGate::Cooldown: trace_deploy(JumpCooldown); break;
+            case r10::DeployGate::Clearance: trace_deploy(terrain_valid ? JumpClearance : JumpTerrainMissing); break;
+            case r10::DeployGate::Ready: trace_deploy(JumpAccepted); break;
+        }
+    }
+    if (deploy) {
         const r10::Vec3d feet{av_pos[0], av_pos[1], av_pos[2]};
         const r10::Vec3 v{av_vel[0], av_vel[1], av_vel[2]};
         r10::GliderAudioEvents deploy_ev{};
@@ -1406,7 +1464,7 @@ void WIN_ABI hook_avatar_world_step(void* world) {
         if (deploy_ev.trigger_deploy) g_step_audio_ev.trigger_deploy = true;
         g_step_audio_ev.active = true;
         g_step_audio_ev.airspeed_mps = g_glider.airspeed_mps;
-        if (r10::isfinite_f(ty)) {
+        if (terrain_valid) {
             g_prev_ground_y = ty;
             g_last_ground_y = ty;
             g_last_ground_valid = true;

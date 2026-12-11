@@ -85,6 +85,7 @@ bool read_settings_file(const char* path, GliderSettings& settings, GliderPaintS
     settings_detail::parse_toml_bool(data, "show_hud", settings.show_hud);
     settings_detail::parse_toml_bool(data, "invert_pitch", settings.invert_pitch);
     settings_detail::parse_toml_bool(data, "default_first_person", settings.default_first_person);
+    settings_detail::parse_toml_bool(data, "deploy_diagnostics", settings.deploy_diagnostics);
     int32_t vol_pct = 85;
     if (settings_detail::parse_toml_int(data, "audio_volume_pct", vol_pct)) {
         settings.audio_volume = clampf(static_cast<float>(vol_pct) / 100.0f, 0.0f, 1.5f);
@@ -120,6 +121,7 @@ inline size_t write_settings_toml(const GliderSettings& settings, const GliderPa
     append_kv_b("show_hud", settings.show_hud);
     append_kv_b("invert_pitch", settings.invert_pitch);
     append_kv_b("default_first_person", settings.default_first_person);
+    append_kv_b("deploy_diagnostics", settings.deploy_diagnostics);
     append_kv_i("audio_volume_pct", static_cast<int32_t>(settings.audio_volume * 100.0f + 0.5f));
     append_kv_i("min_deploy_cm", static_cast<int32_t>(settings.min_deploy_agl_m * 100.0f + 0.5f));
     append_paint_toml_lines(paint, out, sizeof(out));
