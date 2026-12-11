@@ -178,7 +178,7 @@ python3 loader/main.py apply --game "/path/to/Dirt Town" --mod <imported-id> --m
 ### Loader-Only Install (Pick Individual Mod ZIPs)
 1. Download `dirt-town-native-mod-loader-0.6.9-b27184849-windows-x64.zip` (Windows, no Python needed) or `dirt-town-native-mod-loader-0.6.9-b27184849.zip` (Linux / Steam Deck, Python 3.10+) plus whichever standalone mod ZIPs you want from [Releases](https://github.com/RaresKeY/dirt-town-mods/releases) (including standalone `Dirt Town Materials` or `Dirt Town Heavy Shaders` if you prefer a lighter individual visual pack instead of `Visual Overhaul`).
 2. Extract the portable Mod Loader to any folder **outside** your Steam library (for example `C:\Tools\DirtTownModLoader`) and launch `Start Loader.cmd` (Windows) or `bash 'Start Loader.sh'` (Linux / Steam Deck).
-3. Use **Import Mod / Pack…**, **Import Folder…** or drag-and-drop. Extract `.7z` and `.rar` archives before importing. Check the mods you want active, provide your local vendor DLL if DLSS or FSR is checked, and click **Apply to Steam**.
+3. Use **Import Mod / Pack…**, **Import Folder…** or drag-and-drop. Linux can import single-mod `.7z` and `.rar` archives directly when Bubblewrap and libarchive 3.8.11 or later are available. On other systems, extract these archives and import the mod folder. Check the mods you want active, provide your local vendor DLL if DLSS or FSR is checked, and click **Apply to Steam**.
    - Installs `version.dll` + enabled plugins (automatically isolated in `dt_mods/` when chainloading is active so third-party `mods/` scanners never double-load) + `dt_mods.toml`, `dt_overlays/`, and `<profile>/{mods,sites}/`. Stock `dirttown.exe` and `data.pack` stay untouched.
 
 ### Linux / Steam Deck (Proton Manual Fallback)

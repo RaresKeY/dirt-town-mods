@@ -461,6 +461,8 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
         self.assertIn("python\\python.exe", text)
         self.assertIn("--open %*", text)
         self.assertIn('"%~x1"==".zip"', text)
+        self.assertIn('"%~x1"==".7z" goto open_gui', text)
+        self.assertIn('"%~x1"==".rar" goto open_gui', text)
         self.assertIn('"%~x1"==".json"', text)
         self.assertIn('start "" "%~dp0python\\pythonw.exe" -I "%~dp0loader\\main.py"', text)
         self.assertIn('start "" "%~dp0python\\pythonw.exe" -I "%~dp0loader\\main.py" --open %*', text)
@@ -485,7 +487,7 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
         required_loader_files = {
             "loader/deployment_journal.py",
             "loader/install_inventory.py", "loader/library.py", "loader/package_check.py",
-            "loader/native-hook-catalog.json", "loader/native_hooks.py",
+            "loader/archive_reader.py", "loader/native-hook-catalog.json", "loader/native_hooks.py",
             "loader/save_sets.py", "loader/updates.py", "loader/win_dnd.py",
             *(f"loader/{manifest}" for _, manifest in KNOWN_STOCK_BUILDS.values()),
         }

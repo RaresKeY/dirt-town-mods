@@ -649,7 +649,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("discover", help="Find Dirt Town Steam installations")
     sub.add_parser("list", help="List available / imported mods across all supported kinds")
 
-    p_imp = sub.add_parser("import", help="Import a mod ZIP, extracted folder, DLL, mod pack or preset")
+    p_imp = sub.add_parser("import", help="Import a mod archive, extracted folder, DLL, mod pack or preset")
     p_imp.add_argument("path", type=Path, help="Path to the mod, pack or preset")
     p_imp.add_argument("--load-dll-anyway", action="store_true",
                        help="Approve chainloading a loose DLL or unrecognized standalone DLL package")
@@ -662,7 +662,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (optional; used with --import-configs)")
 
     p_check = sub.add_parser("check-package", help="Validate a mod package before publishing")
-    p_check.add_argument("path", type=Path, help="Path to the mod ZIP, extracted folder or loose DLL")
+    p_check.add_argument("path", type=Path, help="Path to the mod archive, extracted folder or loose DLL")
     p_check.add_argument("--dependency", type=Path, action="append", default=[], metavar="PATH",
                          help="Supply a required mod package (repeatable)")
     p_check.add_argument("--build", choices=known_build_ids(), action="append", default=[],

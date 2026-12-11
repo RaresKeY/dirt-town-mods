@@ -317,6 +317,7 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION, d
     for name in (
         "ui.py",
         "ui_pack_qt.py",
+        "archive_reader.py",
         "core.py",
         "deployment_journal.py",
         "diagnostics.py",
@@ -352,6 +353,8 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION, d
         'cd /d "%~dp0"\r\n'
         'if "%~1"=="" goto run_normal\r\n'
         'if /i "%~x1"==".zip" goto run_open\r\n'
+        'if /i "%~x1"==".7z" goto run_open\r\n'
+        'if /i "%~x1"==".rar" goto run_open\r\n'
         'if /i "%~x1"==".json" goto run_open\r\n'
         "goto run_normal\r\n"
         ":run_open\r\n"
@@ -979,6 +982,7 @@ def build_all_mods_bundle_zip(
     for name in (
         "ui.py",
         "ui_pack_qt.py",
+        "archive_reader.py",
         "core.py",
         "deployment_journal.py",
         "diagnostics.py",
@@ -1014,6 +1018,8 @@ def build_all_mods_bundle_zip(
         'cd /d "%~dp0"\r\n'
         'if "%~1"=="" goto run_normal\r\n'
         'if /i "%~x1"==".zip" goto run_open\r\n'
+        'if /i "%~x1"==".7z" goto run_open\r\n'
+        'if /i "%~x1"==".rar" goto run_open\r\n'
         'if /i "%~x1"==".json" goto run_open\r\n'
         "goto run_normal\r\n"
         ":run_open\r\n"

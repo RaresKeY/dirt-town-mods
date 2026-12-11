@@ -3,6 +3,8 @@ setlocal
 cd /d "%~dp0"
 if "%~1"=="" goto run_normal
 if /i "%~x1"==".zip" goto run_open
+if /i "%~x1"==".7z" goto run_open
+if /i "%~x1"==".rar" goto run_open
 if /i "%~x1"==".json" goto run_open
 if /i "%~x1"==".dll" goto run_open
 if exist "%~1\NUL" goto run_open

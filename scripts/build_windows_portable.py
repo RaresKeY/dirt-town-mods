@@ -125,6 +125,8 @@ def portable_cmd_launcher() -> bytes:
         'cd /d "%~dp0"',
         'if "%~1"=="" goto gui',
         'if /i "%~x1"==".zip" goto open_gui',
+        'if /i "%~x1"==".7z" goto open_gui',
+        'if /i "%~x1"==".rar" goto open_gui',
         'if /i "%~x1"==".json" goto open_gui',
         'if /i "%~x1"==".dll" goto open_gui',
         'if exist "%~1\\NUL" goto open_gui',
@@ -285,6 +287,7 @@ def build_portable_zip(
     for fname in (
         "ui.py",
         "ui_pack_qt.py",
+        "archive_reader.py",
         "core.py",
         "deployment_journal.py",
         "diagnostics.py",

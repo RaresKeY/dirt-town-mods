@@ -23,7 +23,23 @@ The loader makes zero network requests, performs no auto-updates, and never down
 - **Linux/Proton automatic DLL override**: On Linux, `deploy_to_steam()` (when `version.dll` is deployed) and GUI **Launch via Steam** automatically write `"version"="native,builtin"` under `[Software\\Wine\\DllOverrides]` inside Dirt Town's own Proton prefix (`steamapps/compatdata/5275590/pfx/user.reg`) atomically so Proton loads `version.dll` without requiring manual Steam Launch Options; `uninstall_from_steam()` removes that entry cleanly. The loader still shows `WINEDLLOVERRIDES="version=n,b" %command%` as a manual fallback if the prefix has not been created yet.
 
 ### 3. Universal Mod Archive Classification & Import
-`import_mod_source()` accepts ZIPs, extracted folders, and standalone Win64 DLLs. Qt and Tk expose **Import Mod / Pack…**, **Import Folder…**, and drag-and-drop. The CLI accepts `import <path>`. Folder imports snapshot regular files, reject links, junctions and case-insensitive path collisions, and use the ZIP importer's classification, checksums and trust checks. New folder and loose DLL imports are staged unchecked. Extract `.7z` and `.rar` files before importing.
+`import_mod_source()` accepts ZIPs, extracted folders, and standalone Win64 DLLs. Qt and Tk expose **Import Mod / Pack…**, **Import Folder…**, and drag-and-drop. The CLI accepts `import <path>`. Folder imports snapshot regular files, reject links, junctions and case-insensitive path collisions, and use the ZIP importer's classification, checksums and trust checks. New folder and loose DLL imports are staged unchecked.
+
+On Linux, `.7z` and `.rar` single-mod archives can use the same import, author
+`check-package`, and Update Preview flows when Bubblewrap and libarchive
+3.8.11 or later pass the loader's local capability check. When the reader is
+unavailable, extract the archive and import the mod folder. Modpacks and
+All-in-One Bundles use ZIP.
+
+The [archive reader](../loader/archive_reader.py) receives a regular archive file
+descriptor and writes a temporary ZIP for the existing importer. Bubblewrap
+isolates the reader from the library, game files, and network. The reader checks
+the format signature and typed UTF-8 paths, rejects links, special files,
+encryption and sparse entries, and checks declared sizes against decoded
+bytes. The same 512 MiB limit applies to decoded payloads, and the direct
+reader counts directories and files toward the 2,048-entry limit.
+The ZIP importer still checks package paths, checksums, and DLL trust.
+The desktop stages direct archive imports unchecked.
 
 `import_mod_zip()` rejects unsafe relative paths, names reserved on Windows, case-insensitive path collisions, symlinks, nested ZIP/7z/RAR archives and oversized packages (`MAX_IMPORT_BYTES = 512 MiB`, `MAX_IMPORT_FILES = 2048`). It strips wrapper folders, validates `SHA256SUMS` when present, and classifies archives into `ModPackage.kind` values. Non-native packages get a normalized `.dt-pkg.json` sidecar so `discover_mods()` can load every kind:
 1. `plugin` / `shader_pack` (`Native` / `Native Shaders`) — Native `mod.json` schema v2 (`plugin.abi_version == 1`, Win64 PE32+ verified via `verify.verify_win64_dll`, `.dxilpatch`/`.dtmat` validated).
@@ -241,14 +257,12 @@ refusing a loadout with no surviving mod or chainload.
 
 ## More universal loader support
 
-- [ ] Evaluate direct `.7z` and `.rar` import with the same validation and
-  preview as ZIPs. A local libarchive probe preserved exact `.7z` names and
-  entry types. The 7-Zip text listing rendered two distinct names identically.
-  Libarchive 3.8.11 read synthetic stored RAR4 and RAR5 members in an isolated
-  Bubblewrap process. It preserved the path, including a UTF-8 RAR5 name, the
-  regular-file type, declared size, and exact payload. Compressed RAR files,
-  bounded decoding through the loader, and a suitable Windows Portable reader
-  still need verification. Players can import extracted folders today.
+- [x] Add direct Linux import and preview for `.7z` and `.rar` single-mod
+  archives. Compressed 7-Zip and synthetic stored RAR4 and RAR5 fixtures
+  exercised the reader and ZIP importer, including a UTF-8 RAR5 pathname.
+- [ ] Verify compressed RAR4 and RAR5 packages through the loader. Windows
+  Portable still needs a provenance-pinned reader with typed entries and
+  bounded decoding. Windows players can import extracted folders.
 - [x] Report installed Workshop, loader-recorded and unrecorded mod files.
   [Installed mod inventory](#installed-mod-inventory)
 - [ ] Look into adapters that deploy a third-party loader with its companion
@@ -455,9 +469,10 @@ run on an unrecognized build, use **Uninstall (Vanilla)** for that installation.
 ### Update from a bundle or local downloads
 
 **Update…** in either desktop UI opens the official All-in-One Bundle download
-page on request and previews a local ZIP or directory. Use **Scan Downloads**
-or choose a different directory to inspect completed ZIPs and see any unreadable
-ones. A directory can also be an extracted bundle or its `mods/` folder.
+page on request and previews a local mod archive, bundle ZIP, or directory.
+Use **Scan Downloads** or choose a different directory to inspect completed
+ZIPs and, on Linux with direct import available, `.7z` and `.rar` archives.
+A directory can also be an extracted bundle or its `mods/` folder.
 The offline CLI equivalent is `updates [SOURCE] [--game GAME]`.
 
 Update previews show matching library versions, changed content, game build

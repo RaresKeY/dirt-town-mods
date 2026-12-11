@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 import hashlib
 import json
 import ntpath
@@ -19,6 +20,7 @@ import secrets
 import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -132,6 +134,7 @@ SAFE_DIRNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
 PATCH_STEM_PATTERN = re.compile(r"^([a-z0-9][a-z0-9_-]{0,47})(?:\.([0-9]{5,12}))?$")
 MAX_IMPORT_BYTES = 512 << 20
 MAX_IMPORT_FILES = 2048
+DIRECT_ARCHIVE_SUFFIXES = frozenset({".7z", ".rar"})
 MAX_CONFIG_BYTES = 1 << 20
 HOST_ABI_VERSION = 1
 DTMAT_MAGIC = b"DTMT"
@@ -3486,6 +3489,7 @@ def import_mod_zip(
     confirm_dlls: Callable[[list[UntrustedDllEntry], bool], bool] | None = None,
     allow_chainload_override: bool = False,
     _loose_dll: bool = False,
+    _source_name: str | None = None,
 ) -> ModPackage:
     """Import a Dirt Town ZIP, optionally asking for trust approval before installing staged files.
 
@@ -3495,6 +3499,7 @@ def import_mod_zip(
     zip_path = zip_path.expanduser().resolve()
     if not zip_path.is_file():
         raise ValueError(f"Mod archive not found: {zip_path}")
+    source_name = _source_name or zip_path.name
 
     with zipfile.ZipFile(zip_path, "r") as archive:
         all_infos = archive.infolist()
@@ -3617,7 +3622,7 @@ def import_mod_zip(
             chainload_entry = None
             if _loose_dll:
                 chainload_entry = _normalize_chainload_override(
-                    staged, staged_rels, zip_path.name, wrapper_hint, loose_dll=True,
+                    staged, staged_rels, source_name, wrapper_hint, loose_dll=True,
                 )
                 if chainload_entry is None:
                     raise ValueError("This loose DLL cannot be used as a standalone chainload mod.")
@@ -3627,12 +3632,12 @@ def import_mod_zip(
             else:
                 try:
                     pkg = _classify_and_normalize_staged(
-                        staged, sorted(set(staged_rels)), zip_path.stem, wrapper_hint,
+                        staged, sorted(set(staged_rels)), Path(source_name).stem, wrapper_hint,
                     )
                 except _UnrecognizedModArchive:
                     if confirm_dlls is None and not allow_chainload_override:
                         raise
-                    chainload_entry = _normalize_chainload_override(staged, staged_rels, zip_path.name, wrapper_hint)
+                    chainload_entry = _normalize_chainload_override(staged, staged_rels, source_name, wrapper_hint)
                     if chainload_entry is None:
                         raise
                     pkg = load_pkg_metadata(staged)
@@ -3640,7 +3645,7 @@ def import_mod_zip(
             if confirm_dlls is not None:
                 entries = (
                     [chainload_entry] if chainload_entry is not None
-                    else _archive_untrusted_dlls(archive, zip_path.name)
+                    else _archive_untrusted_dlls(archive, source_name)
                 )
                 if entries and not confirm_dlls(entries, chainload_entry is not None):
                     raise ModImportCancelled
@@ -3688,6 +3693,88 @@ def _local_source_name(name: str) -> str:
     return name
 
 
+def _archive_reader_command() -> list[str]:
+    worker = Path(__file__).resolve().with_name("archive_reader.py")
+    return [
+        "/usr/bin/bwrap", "--unshare-all", "--new-session", "--die-with-parent",
+        "--clearenv", "--setenv", "LC_ALL", "C.UTF-8",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind-try", "/lib", "/lib",
+        "--ro-bind-try", "/lib64", "/lib64",
+        "--ro-bind", str(worker), "/archive-reader.py",
+        "--remount-ro", "/", "--chdir", "/",
+        "/usr/bin/python3", "-I", "-S", "-B", "/archive-reader.py",
+    ]
+
+
+@lru_cache(maxsize=1)
+def can_import_direct_archives() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        result = subprocess.run(
+            [*_archive_reader_command(), "--probe"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+@contextmanager
+def open_mod_archive_as_zip(source: Path) -> Iterator[Path]:
+    """Yield the original ZIP or a temporary ZIP decoded in an isolated process."""
+    source = source.expanduser()
+    suffix = source.suffix.lower()
+    if suffix not in DIRECT_ARCHIVE_SUFFIXES:
+        yield source
+        return
+    if not can_import_direct_archives():
+        raise ValueError(
+            "Extract this archive first and import its mod folder. "
+            "Direct .7z and .rar import requires Bubblewrap and libarchive 3.8.11 or later on Linux."
+        )
+    info = _local_source_info(source)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Mod archive must be a regular file: {source.name}")
+    if info.st_size > MAX_IMPORT_BYTES + (16 << 20):
+        raise ValueError("Compressed archive exceeds the import size limit")
+
+    name = _local_source_name(source.stem)
+    with tempfile.TemporaryDirectory(prefix="dirttown-archive-") as directory:
+        snapshot = Path(directory) / f"{name}.zip"
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(source, flags), "rb") as stream, \
+                snapshot.open("xb") as output, tempfile.TemporaryFile() as errors:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+                raise ValueError(f"Import source changed while opening: {source.name}")
+            if (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != (
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns
+            ):
+                raise ValueError(f"Import source changed while opening: {source.name}")
+            try:
+                result = subprocess.run(
+                    [*_archive_reader_command(), suffix, str(MAX_IMPORT_BYTES), str(MAX_IMPORT_FILES)],
+                    stdin=stream, stdout=output, stderr=errors, timeout=90,
+                )
+            except subprocess.TimeoutExpired as error:
+                raise ValueError("Archive decoding exceeded the time limit") from error
+            checked = os.fstat(stream.fileno())
+            if (checked.st_size, checked.st_mtime_ns, checked.st_ctime_ns) != (
+                opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns
+            ):
+                raise ValueError(f"Import source changed while reading: {source.name}")
+            if result.returncode:
+                errors.seek(0)
+                detail = errors.readline(512).decode("utf-8", errors="replace").strip()
+                detail = "".join(char for char in detail if char.isprintable())
+                raise ValueError(f"Cannot decode {source.name}. {detail or 'The archive reader stopped.'}")
+        if not zipfile.is_zipfile(snapshot):
+            raise ValueError("The archive reader produced an invalid ZIP")
+        yield snapshot
+
+
 def _walk_local_source(source: Path, loose_dll: bool) -> Iterator[tuple[Path, str, os.stat_result]]:
     if loose_dll:
         yield source, _local_source_name(source.name), _local_source_info(source)
@@ -3723,15 +3810,15 @@ def import_mod_source(
     confirm_dlls: Callable[[list[UntrustedDllEntry], bool], bool] | None = None,
     allow_chainload_override: bool = False,
 ) -> ModPackage:
-    """Import a ZIP or snapshot local files through the same classification and trust checks."""
+    """Import an archive or snapshot local files through shared classification and trust checks."""
     source = source.expanduser()
     is_folder = source.is_dir()
     suffix = source.suffix.lower()
-    if not is_folder and suffix in (".7z", ".rar"):
-        raise ValueError("Extract this archive first and import its mod folder.")
     if not is_folder and suffix != ".dll":
-        return import_mod_zip(source, data_dir, confirm_dlls=confirm_dlls,
-                              allow_chainload_override=allow_chainload_override)
+        with open_mod_archive_as_zip(source) as snapshot:
+            return import_mod_zip(snapshot, data_dir, confirm_dlls=confirm_dlls,
+                                  allow_chainload_override=allow_chainload_override,
+                                  _source_name=source.name if suffix in DIRECT_ARCHIVE_SUFFIXES else None)
 
     _local_source_info(source)
     source = source.absolute()
