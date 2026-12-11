@@ -161,7 +161,10 @@ releases.
   - Before deploying site/catalog-altering mods (`overlay` with `[[site_edit]]`/`sites/`, `official`, `community`, `proxy_version`, `proxy_winmm`, or `[chainload]`) and before `uninstall_from_steam()`, captures a content-deduplicated rolling automatic snapshot (`MAX_AUTO_BACKUPS = 12`; never prunes pinned `auto-vanilla-baseline`, `manual`, or `modded-before-vanilla-swap` snapshots).
   - Apply and Uninstall bind cleanup to the profile recorded by the previous deployment. Reapply keeps player-modified and added map files in place while updating untouched package files. A failed preservation copy aborts removal and leaves the receipt available for retry.
   - Restore protects the chosen snapshot during creation and pruning of the pre-restore backup. It checks available file counts for the selected categories before copying into the live profile.
-  - Before removing a managed custom map directory from `<profile>/sites/<map>/` (on uncheck or uninstall), backs up any player-modified or player-added site files whose stats differ from `deployed_fingerprints` into `<profile>/dt_save_backups/<stamp>-site-edits-<map>/`.
+  - Before removing a managed custom map from `<profile>/sites/<map>/`,
+    Apply and Uninstall stage player edits under `<profile>/dt_save_backups/`.
+    The loader checks each staged file against its source digest and publishes
+    the backup directory atomically before removing the live map.
 - **Per-mod Save Safety classification (`classify_mod_save_impact`)**: Surfaces clear save impact in Mod Inspector (`format_mod_summary`) across `Vanilla-Save Safe` (native plugins/shaders, presentation overlays, and Vehicle Framework `.vfsave` sidecar isolation), `Custom Map Save` (`map`), and `Modifies Site / Game Data` (`overlay` site edits, `official`, `community`, proxy DLLs).
 - **Smart `Uninstall (Vanilla)` transfer (`inspect_uninstall_plan`)**: Parses active `DIGSAVEG` save headers read-only before uninstall:
   - When all active saves match vanilla stamps (the normal case for native/visual/audio/optimization/Vehicle Framework mods), `Uninstall (Vanilla)` runs in one click with zero modal nag while creating a pre-uninstall backup and preserving saves & `.vfsave` sidecars as-is.
@@ -187,6 +190,11 @@ file. Conflicting or unavailable legacy choices ask for a fresh selection,
 and a saved clear takes precedence over the old files. Apply verifies the
 selected DLL by its expected SHA-256. The CLI accepts its existing explicit
 provider arguments.
+
+Fixtures on Linux and Windows Python under Proton covered migration,
+conflicts, saved clears, and a missing legacy DLL with a verified deployed
+copy. Both desktop frontends passed offscreen. The package contract includes
+the shared preferences module in the portable loader.
 
 - [ ] Ship default trust for the STRATA MG190 Motor Grader and its companion
   Vehicle Framework build. Pin the full SHA-256 hashes of `motor_grader.dll`
@@ -456,6 +464,19 @@ or profiles. Results cover the supplied packages and the shipped stock
 profiles. Live gameplay and provider checks happen separately.
 
 ### Vanilla and modded save switching
+
+Open **Map Edit Backups…** in **Saves & Backups** or run
+`saves status --game <folder>` to find files preserved from a managed map.
+The list checks archive files when opened. **Verified** means
+the file list and recorded SHA-256 hashes match. **Legacy** entries from an
+older loader have no recorded hashes and can still be opened. **Invalid**
+identifies a copy that failed verification. Use **Open Folder** to
+find the preserved files for manual recovery.
+
+Linux and Windows Python under Proton verified staged capture, rollback
+after a failed promotion, and detection of modified copies. On a read-only
+mount of the v0.6.9 launcher replay, both legacy Quarry backup folders
+were found and all four archived files retained their hashes.
 
 - [ ] **Verify save recovery in the Windows All-in-One Bundle.** A player
   reported missing saves after installing the GitHub bundle. Reproduce on a

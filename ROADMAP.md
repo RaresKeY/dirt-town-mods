@@ -22,6 +22,7 @@
 - [ ] **Simplify where mods, saves, and mod data live.**
   The loader has a Mod Inbox for manual imports, Storage Locations for
   active mod, save, and profile paths, and an archive copy for kit upgrades.
+  Both desktop frontends share provider paths and can find edited-map backups.
   Consolidate remaining loader-owned settings, mod data, and backups while
   resolving any paths Dirt Town or Steam Cloud requires. Detect older
   layouts and migrate safely without overwriting saves or sidecars, and
