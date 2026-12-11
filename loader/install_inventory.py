@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -14,7 +15,7 @@ import core
 from deployment_journal import JOURNAL_DIR_NAME
 from library import ARCHIVED_MODS_DIR_NAME, MOD_INBOX_DIR_NAME
 from provider_paths import PROVIDER_PATHS_FILENAME
-from revisions import REVISION_STORE_NAME
+from revisions import REVISION_STORE_NAME, unchanged_file_info
 from save_sets import SAVE_SET_DIR_NAME
 from saves import SAVE_BACKUP_DIR_NAME, VEHICLE_SIDECAR_RE
 import steam
@@ -24,6 +25,8 @@ _INSTALLER = "dirt-town-native-mod-loader"
 _GAME_FOLDERS = ("mods", core.NATIVE_ISOLATED_MODS_DIR, core.OVERLAYS_DIR_NAME, "dt_loader_mods", "mod_configs")
 _PROFILE_FOLDERS = ("mods", "sites")
 _MAX_RECEIPT_BYTES = 16 << 20
+_READ_FLAGS = (os.O_RDONLY | getattr(os, "O_BINARY", 0)
+               | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
 _STAMP = tuple[int, int, int]
 _SETTINGS_FILE = re.compile(r"settings(?:\.[^/]+)?\.toml|settings\.fullscreen\.dat", re.IGNORECASE)
 
@@ -33,6 +36,15 @@ class InstalledFile:
     location: str
     path: str
     owner: str
+    status: str
+
+
+@dataclass(frozen=True)
+class InstalledDll:
+    location: str
+    path: str
+    actual_sha256: str | None
+    expected_sha256: str | None
     status: str
 
 
@@ -63,6 +75,7 @@ class InstallInventory:
     workshop_items: list[WorkshopItem] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     storage: list[StoragePath] = field(default_factory=list)
+    dlls: list[InstalledDll] = field(default_factory=list)
 
 
 def _lstat(path: Path) -> os.stat_result | None:
@@ -119,8 +132,7 @@ def _read_receipt(game: Path, warnings: list[str]) -> dict:
             return {}
         if _is_link(info) or not stat.S_ISREG(info.st_mode):
             raise ValueError
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(path, flags), "rb") as stream:
+        with os.fdopen(os.open(path, _READ_FLAGS), "rb") as stream:
             opened = os.fstat(stream.fileno())
             if (_is_link(opened) or not stat.S_ISREG(opened.st_mode)
                     or not os.path.samestat(opened, info)):
@@ -219,8 +231,64 @@ def _recorded_files(
     return exact
 
 
+def _recorded_dll_hashes(state: dict, recorded: dict[str, _STAMP | None]) -> dict[str, str]:
+    claims: dict[str, set[str]] = {}
+
+    def remember(name: str, value: object) -> None:
+        digest = core._read_recorded_digest(value)
+        if name in recorded and PurePosixPath(name).suffix.lower() == ".dll" and digest is not None:
+            claims.setdefault(name, set()).add(digest)
+
+    if state.get("host_dll") == core.HOST_DLL_NAME:
+        remember(core.HOST_DLL_NAME, state.get("host_sha256"))
+
+    providers = state.get("provider_fingerprints")
+    if state.get("schema") == 3 and isinstance(providers, dict):
+        for name in _strings(state, "managed_providers"):
+            fingerprint = providers.get(name)
+            if name in recorded and PurePosixPath(name).name == name and _stamp(fingerprint, {8: 5}) is not None:
+                remember(name, fingerprint[4])
+
+    proxy_hashes = core._recorded_file_digests(state, "proxy_version_alias_sha256")
+    for name in _strings(state, "managed_proxy_version_dlls"):
+        mod_id = name.removeprefix("dt_chainload_").removesuffix(".dll")
+        if core.ID_PATTERN.fullmatch(mod_id) and core._proxy_version_target_name(mod_id) == name:
+            remember(name, proxy_hashes.get(name))
+
+    winmm_companion_hashes = core._recorded_file_digests(state, "winmm_companion_sha256")
+    for name in _strings(state, "managed_winmm_files"):
+        if name == core.WINMM_DLL_NAME:
+            remember(name, state.get("winmm_sha256"))
+        elif name in winmm_companion_hashes:
+            try:
+                core._winmm_companion_path(name)
+            except ValueError:
+                continue
+            remember(name, winmm_companion_hashes[name])
+
+    for path, (_, digest) in core._recorded_chainload_companions(state).items():
+        remember(path.as_posix(), digest)
+
+    native_root = state.get("native_mods_dir", "mods")
+    fingerprints = state.get("deployed_fingerprints")
+    if native_root in ("mods", core.NATIVE_ISOLATED_MODS_DIR) and isinstance(fingerprints, dict):
+        native_key = "managed_native_mods" if "managed_native_mods" in state else "managed_mods"
+        native_ids = {mod_id for mod_id in _strings(state, native_key) if core.ID_PATTERN.fullmatch(mod_id)}
+        for name, digest in core._recorded_file_digests(state, "native_plugin_sha256").items():
+            path = PurePosixPath(name)
+            fingerprint = fingerprints.get(name)
+            if (recorded.get(name) is not None and len(path.parts) >= 3
+                    and path.parts[0] == native_root and path.parts[1] in native_ids
+                    and isinstance(fingerprint, list) and len(fingerprint) == 7
+                    and isinstance(fingerprint[6], str) and fingerprint[6].startswith("plugin_dll|")):
+                remember(name, digest)
+
+    return {name: next(iter(digests)) for name, digests in claims.items() if len(digests) == 1}
+
+
 def _collect_files(
     root: Path, location: str, discovered: set[str], recorded: dict[str, _STAMP | None], report: InstallInventory,
+    *, expected_dll_hashes: dict[str, str] | None = None,
 ) -> None:
     if os.name == "nt":
         spellings: dict[str, list[str]] = {}
@@ -234,6 +302,8 @@ def _collect_files(
                     _, current = _path_details(root, PurePosixPath(matches[0]))
                     if old is not None and current is not None and os.path.samestat(old, current):
                         recorded[matches[0]] = recorded.pop(name)
+                        if expected_dll_hashes is not None and name in expected_dll_hashes:
+                            expected_dll_hashes[matches[0]] = expected_dll_hashes.pop(name)
                 except OSError:
                     pass
     for name in sorted(discovered | recorded.keys()):
@@ -254,6 +324,54 @@ def _collect_files(
         actual = (info.st_size, info.st_mtime_ns, info.st_ino)
         status = "no_fingerprint" if stamp is None else ("stat_matches" if stamp == actual else "stat_changed")
         report.files.append(InstalledFile(location, name, "loader_receipt", status))
+
+
+def _hash_inventory_dll(root: Path, relative: PurePosixPath) -> tuple[str | None, str]:
+    try:
+        kind, before = _path_details(root, relative)
+        if before is None or kind != "file":
+            return None, kind if kind in ("missing", "linked") else "unreadable"
+
+        hasher = hashlib.sha256()
+        with os.fdopen(os.open(root / relative, _READ_FLAGS), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            _, current = _path_details(root, relative)
+            if (_is_link(opened) or not unchanged_file_info(before, opened, path_to_descriptor=True)
+                    or current is None or not unchanged_file_info(before, current)):
+                return None, "unreadable"
+
+            remaining = opened.st_size
+            while remaining:
+                chunk = stream.read(min(remaining, 1 << 20))
+                if not chunk:
+                    return None, "unreadable"
+                hasher.update(chunk)
+                remaining -= len(chunk)
+            if stream.read(1) or not unchanged_file_info(opened, os.fstat(stream.fileno())):
+                return None, "unreadable"
+
+        _, after = _path_details(root, relative)
+        if after is None or not unchanged_file_info(before, after):
+            return None, "unreadable"
+        return hasher.hexdigest(), ""
+    except (OSError, ValueError):
+        return None, "unreadable"
+
+
+def _collect_dll_hashes(game: Path, expected: dict[str, str], report: InstallInventory) -> None:
+    for installed in report.files:
+        relative = PurePosixPath(installed.path)
+        if installed.location != "game" or relative.suffix.lower() != ".dll":
+            continue
+        recorded_digest = expected.get(installed.path)
+        actual, failure = _hash_inventory_dll(game, relative)
+        if failure:
+            status = failure
+        elif recorded_digest is None:
+            status = "no_recorded_hash"
+        else:
+            status = "match" if actual == recorded_digest else "mismatch"
+        report.dlls.append(InstalledDll(installed.location, installed.path, actual, recorded_digest, status))
 
 
 def _matches_profile(profile: Path, saved: object) -> bool:
@@ -467,7 +585,7 @@ def format_storage_locations(report: InstallInventory) -> str:
 
 def inspect_install_inventory(
     game_dir: Path, profile_dir: Path | None, loader_dir: Path,
-    *, storage_roots: tuple[Path, Path] | None = None,
+    *, storage_roots: tuple[Path, Path] | None = None, verify_dlls: bool = False,
 ) -> InstallInventory:
     """Inspect the selected installation without adopting or modifying any files."""
     game = game_dir.expanduser().resolve()
@@ -481,7 +599,11 @@ def inspect_install_inventory(
     candidates = set(_game_file_names(game, loader_dir))
     for folder in _GAME_FOLDERS:
         candidates.update(_scan_folder(game, PurePosixPath(folder), report.warnings))
-    _collect_files(game, "game", candidates, _recorded_files(receipt, "game", report.recorded_folders), report)
+    recorded = _recorded_files(receipt, "game", report.recorded_folders)
+    expected = _recorded_dll_hashes(receipt, recorded) if verify_dlls else None
+    _collect_files(game, "game", candidates, recorded, report, expected_dll_hashes=expected)
+    if expected is not None:
+        _collect_dll_hashes(game, expected, report)
     if profile is not None:
         candidates = {name for folder in _PROFILE_FOLDERS
                       for name in _scan_folder(profile, PurePosixPath(folder), report.warnings)}

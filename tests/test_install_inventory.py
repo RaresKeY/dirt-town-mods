@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -44,8 +45,10 @@ class TestInstallInventory(unittest.TestCase):
         state = {"schema": 3, "installer": "dirt-town-native-mod-loader", **fields}
         return _write(self.game, core.STATE_FILENAME, json.dumps(state).encode("utf-8"))
 
-    def _scan(self, profile=None):
-        return inspect_install_inventory(self.game, self.profile if profile is None else profile, LOADER_DIR)
+    def _scan(self, profile=None, *, verify_dlls=False):
+        return inspect_install_inventory(
+            self.game, self.profile if profile is None else profile, LOADER_DIR, verify_dlls=verify_dlls,
+        )
 
     def test_apply_receipt_round_trip_reports_native_payload_and_external_file(self):
         data = self.root / "loader-data"
@@ -65,6 +68,23 @@ class TestInstallInventory(unittest.TestCase):
         self.assertEqual(rows["mods/test-mod/test.dll"], ("loader_receipt", "stat_matches"))
         self.assertEqual(rows["mods/test-mod/mod.json"], ("loader_receipt", "stat_matches"))
         self.assertEqual(rows["mods/manual/manual.toml"], ("unrecorded", "present"))
+
+        dll = self.game / "mods/test-mod/test.dll"
+        expected = sha256_file(dll)
+        before = dll.stat()
+        original = dll.read_bytes()
+        changed = original[:-1] + bytes((original[-1] ^ 1,))
+        dll.write_bytes(changed)
+        os.utime(dll, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        verification = self._scan(verify_dlls=True)
+        stats = {file.path: file.status for file in verification.files}
+        self.assertEqual(stats["mods/test-mod/test.dll"], "stat_matches")
+        hashes = {item.path: item for item in verification.dlls}
+        row = hashes["mods/test-mod/test.dll"]
+        self.assertEqual((row.expected_sha256, row.actual_sha256, row.status), (expected, sha256_file(dll), "mismatch"))
+        self.assertEqual(hashes["version.dll"].status, "match")
+        self.assertEqual(dll.read_bytes(), changed)
 
     def test_v3_attributes_only_recorded_leaves_in_the_recorded_root(self):
         dll = _write(self.game, "dt_mods/same/mod.dll")
@@ -105,6 +125,116 @@ class TestInstallInventory(unittest.TestCase):
         self.assertNotIn("../outside.dll", rows)
         self.assertEqual(receipt.read_bytes(), saved_receipt)
         self.assertEqual(dll.read_bytes(), b"edited after Apply")
+
+    def test_dll_hashes_depend_on_exact_owned_paths(self):
+        host = _write(self.game, "version.dll", b"host")
+        provider = _write(self.game, "provider.dll", b"provider")
+        proxy = _write(self.game, "dt_chainload_adapter.dll", b"chainload")
+        winmm = _write(self.game, "winmm.dll", b"proxy")
+        winmm_helper = _write(self.game, "mod_tools/winmm-helper.dll", b"winmm helper")
+        adapter_helper = _write(self.game, "mods/adapter/helper.dll", b"adapter helper")
+        manual = _write(self.game, "manual.dll", b"manual")
+        invalid_owner = _write(self.game, "mods/adapter/unowned.dll", b"unowned")
+        missing = "mod_tools/missing.dll"
+        receipt = self._receipt(
+            host_dll=host.name, host_sha256=sha256_file(host),
+            enabled_mods=["adapter"],
+            managed_providers=[provider.name],
+            provider_fingerprints={
+                provider.name: _fingerprint(provider, ["source", 1, 2, 3, sha256_file(provider)])[:-1],
+                manual.name: _fingerprint(manual, ["source", 1, 2, 3, sha256_file(manual)])[:-1],
+            },
+            managed_proxy_version_dlls=[proxy.name],
+            proxy_version_alias_sha256={proxy.name: sha256_file(proxy), manual.name: sha256_file(manual)},
+            managed_winmm_files=[winmm.name, winmm_helper.relative_to(self.game).as_posix(), missing],
+            winmm_sha256=sha256_file(winmm),
+            winmm_companion_sha256={
+                winmm_helper.relative_to(self.game).as_posix(): sha256_file(winmm_helper),
+                missing: "c" * 64,
+            },
+            managed_chainload_companions={
+                adapter_helper.relative_to(self.game).as_posix(): {"owner": "adapter", "sha256": sha256_file(adapter_helper)},
+                invalid_owner.relative_to(self.game).as_posix(): {"owner": "other", "sha256": sha256_file(invalid_owner)},
+            },
+            managed_native_mods=["adapter"],
+            native_plugin_sha256={invalid_owner.relative_to(self.game).as_posix(): sha256_file(invalid_owner)},
+        )
+        before = receipt.read_bytes()
+        rows = {row.path: row for row in self._scan(verify_dlls=True).dlls}
+        for file in (host, provider, proxy, winmm, winmm_helper, adapter_helper):
+            with self.subTest(path=file.name):
+                row = rows[file.relative_to(self.game).as_posix()]
+                digest = sha256_file(file)
+                self.assertEqual((row.actual_sha256, row.expected_sha256, row.status), (digest, digest, "match"))
+        for file in (manual, invalid_owner):
+            row = rows[file.relative_to(self.game).as_posix()]
+            self.assertEqual((row.actual_sha256, row.expected_sha256, row.status), (sha256_file(file), None, "no_recorded_hash"))
+        self.assertEqual((rows[missing].actual_sha256, rows[missing].expected_sha256, rows[missing].status),
+                         (None, "c" * 64, "missing"))
+        self.assertEqual(receipt.read_bytes(), before)
+
+    def test_dll_verification_skips_links_and_candidate_swaps(self):
+        outside = _write(self.root, "outside/foreign.dll", b"outside game")
+        swap = _write(self.game, "swap.dll", b"original")
+        replacement = _write(self.root, "incoming", b"replacement")
+        direct_link = self.game / "loose.dll"
+        linked_dir = self.game / "mods" / "linked"
+        linked_dir.parent.mkdir()
+        try:
+            direct_link.symlink_to(outside)
+            linked_dir.symlink_to(outside.parent, target_is_directory=True)
+        except OSError:
+            self.skipTest("File and directory links require permission")
+        nested = "mods/linked/foreign.dll"
+        self._receipt(managed_winmm_files=[nested], winmm_companion_sha256={nested: "a" * 64})
+        original_open = os.open
+        opened = []
+
+        def replace_on_open(path, flags, *args, **kwargs):
+            candidate = Path(path)
+            opened.append(candidate)
+            if candidate == swap:
+                replacement.replace(swap)
+            return original_open(path, flags, *args, **kwargs)
+
+        with patch("install_inventory.os.open", side_effect=replace_on_open):
+            rows = {row.path: row for row in self._scan(verify_dlls=True).dlls}
+        self.assertEqual((rows[swap.name].status, rows[swap.name].actual_sha256), ("unreadable", None))
+        for path in (direct_link.name, nested):
+            self.assertEqual((rows[path].status, rows[path].actual_sha256), ("linked", None))
+            self.assertNotIn(self.game / path, opened)
+        self.assertNotIn(outside, opened)
+
+    def test_cli_verify_dlls_is_opt_in_and_game_only(self):
+        manual = _write(self.game, "manual.DLL", b"manual DLL")
+        _write(self.game, "steam_api64.dll", b"stock DLL")
+        _write(self.profile, "mods/profile/official.dll")
+        _write(self.root, "steamapps/workshop/content/5275590/101/workshop.dll")
+        self._receipt(schema=2, managed_mods=["legacy"])
+        legacy = _write(self.game, "mods/legacy/legacy.dll")
+        command = [
+            sys.executable, str(LOADER_DIR / "main.py"), "--data", str(self.root / "data"), "installed-mods",
+            "--game", str(self.game), "--profile-dir", str(self.profile),
+        ]
+
+        def run(*args):
+            return subprocess.run([*command, *args], capture_output=True, text=True, check=True).stdout
+
+        default = json.loads(run("--json"))
+        self.assertNotIn("dlls", default)
+        verified = json.loads(run("--json", "--verify-dlls"))
+        rows = {row["path"]: row for row in verified.pop("dlls")}
+        self.assertEqual(default, verified)
+        self.assertEqual(set(rows), {manual.name, "mods/legacy/legacy.dll"})
+        self.assertEqual(rows["mods/legacy/legacy.dll"], {
+            "location": "game", "path": "mods/legacy/legacy.dll", "actual_sha256": sha256_file(legacy),
+            "expected_sha256": None, "status": "no_recorded_hash",
+        })
+        text = run("--verify-dlls")
+        self.assertTrue(text.startswith(run()))
+        self.assertIn("Game DLL verification", text)
+        self.assertIn(f"actual={sha256_file(manual)}", text)
+        self.assertFalse((self.root / "data").exists())
 
     def test_legacy_and_malformed_receipts_do_not_assign_files_by_folder(self):
         _write(self.game, "mods/example/plugin.dll")

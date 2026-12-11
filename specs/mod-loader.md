@@ -201,7 +201,10 @@ the shared preferences module in the portable loader.
   and `vehicle_framework.dll` from the verified release archives in the offline
   first-party catalog shipped with each loader distribution. With no saved
   trust acknowledgments, verify that ZIP import, modpack preview, and Apply
-  recognize those builds and still warn for an unrecognized hash.
+  recognize those builds and still warn for an unrecognized hash. Reviewed
+  Standard and Realistic builds exist. Retained release receipts still lack
+  exact identities for the released grader and companion archives. Vehicle
+  Framework binaries can share a version label while having different bytes.
 
 ### 11. UI, Portable Windows Bundle, CLI & Privacy-Scrubbed Diagnostics
 - CLI requires only Python 3.10+ stdlib (`discover`, `list`, `import`, `status`, `health`, `apply`/`install` with repeatable `--mod`/`--order`/`--chainload`/`--chainload-mods-dir` and `--profile-dir`/`--no-survival`/`--no-save-backup`, `uninstall`/`restore` with `--no-save-backup`/`--restore-vanilla-saves`, `saves status|backup|restore`, `profile list|save|load|delete`, `order`, `export-diagnostics`, `--smoke-test`).
@@ -307,7 +310,9 @@ refusing a loadout with no surviving mod or chainload.
   Packaged compressed RAR4 and RAR5 regression fixtures matched independently
   verified payload hashes through Import and read-only Update Preview.
 - [ ] Add a provenance-pinned reader with typed entries and bounded decoding
-  for Windows Portable. Windows players can import extracted folders.
+  for Windows Portable. Direct import needs a reviewed, pinned Win64 decoder
+  and its dependencies, plus native Windows verification of its sandbox and
+  resource limits. Windows players can import extracted folders.
 - [x] Report installed Workshop, loader-recorded and unrecorded mod files.
   [Installed mod inventory](#installed-mod-inventory)
 - [x] Deploy declared companion DLLs, configs, and assets alongside a third-party
@@ -517,6 +522,15 @@ missing files, and older records without a fingerprint. A copy can preserve
 file contents while changing the file ID. Package-level records appear alongside
 extra unrecorded files in those folders. An unrecorded file may come from a
 manual install, another manager or a player edit.
+
+Add `--verify-dlls` to hash DLLs in the game portion of the inventory.
+The separate report includes each file's SHA-256 and the loader's expected
+SHA-256 when a receipt identifies that exact deployed DLL. It reports
+content mismatches even when size, timestamps and file ID still match.
+Unmanaged or older deployments can report a digest without a recorded
+baseline. Missing files and links are reported without reading them.
+Unreadable or changing files have no reported digest. With `--json` these
+results appear in the optional `dlls` list.
 
 Workshop item provenance requires a local record in Steam's
 `WorkshopItemsInstalled` section and a regular payload in that item's local

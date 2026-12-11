@@ -710,6 +710,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inventory.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_inventory.add_argument("--profile-dir", type=Path, help="Dirt Town profile to inspect")
     p_inventory.add_argument("--storage", action="store_true", help="Include local paths for mods, settings and saves")
+    p_inventory.add_argument("--verify-dlls", action="store_true", help="Hash game mod DLLs and compare recorded hashes")
     p_inventory.add_argument("--json", action="store_true", help="Print the inventory as JSON")
 
     p_health = sub.add_parser("health", help="Show install health, Steam branch/build, and migration report")
@@ -1048,11 +1049,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if report.valid else 1
         elif args.command == "installed-mods":
             storage_roots = (kit_dir, data_dir) if args.storage else None
-            inventory = inspect_install_inventory(args.game, args.profile_dir, LOADER_DIR, storage_roots=storage_roots)
+            inventory = inspect_install_inventory(
+                args.game, args.profile_dir, LOADER_DIR, storage_roots=storage_roots, verify_dlls=args.verify_dlls,
+            )
             if args.json:
                 payload = asdict(inventory)
                 if not args.storage:
                     del payload["storage"]
+                if not args.verify_dlls:
+                    del payload["dlls"]
                 print(json.dumps(payload, indent=2))
             else:
                 for warning in inventory.warnings:
@@ -1072,6 +1077,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     for entry in inventory.storage:
                         role = entry.role.replace("_", " ")
                         print(f"{entry.location} · {role}\t{ascii(entry.path)}\t{entry.status}")
+                if args.verify_dlls:
+                    print("\nGame DLL verification")
+                    for dll in inventory.dlls:
+                        status = dll.status.replace("_", " ")
+                        print(
+                            f"{ascii(f'{dll.location}/{dll.path}')}\t{status}"
+                            f"\tactual={dll.actual_sha256 or '-'}\texpected={dll.expected_sha256 or '-'}"
+                        )
+                    if not inventory.dlls:
+                        print("No game mod DLLs found in the inventory.")
         elif args.command == "status":
             st = inspect_game(
                 args.game, kit_dir, LOADER_DIR,
