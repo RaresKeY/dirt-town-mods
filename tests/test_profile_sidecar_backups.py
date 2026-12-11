@@ -1,0 +1,196 @@
+"""Filesystem tests for account-local vehicle sidecar backups."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "loader"))
+
+import saves  # noqa: E402
+
+
+def _write(root: Path, name: str, content: bytes) -> Path:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+class ProfileSidecarBackupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.settings = Path(temp.name).resolve() / "Dirt Town"
+        self.profile = self.settings / "101"
+        self.profile.mkdir(parents=True)
+
+    def test_backup_captures_all_recognized_account_local_sidecars(self) -> None:
+        originals = {
+            "dt_vf_aabb1122.vfsave": b"VF primary",
+            "DT_VF_ABCD1234.VFSAVE": b"VF primary with uppercase spelling",
+            "dt_vf_aabb1122.vfsave.bak": b"VF recovery",
+            "dt_qh400_9988abcd.qhsave": b"QH primary",
+            "DT_QH400_9988ABCD.QHSAVE.BAK": b"QH recovery",
+        }
+        for name, content in originals.items():
+            _write(self.profile, name, content)
+        shared = _write(self.settings, "dt_qh400_9988abcd.qhsave", b"same name in shared settings")
+        sibling = _write(self.settings / "202", "dt_qh400_a1a2a3a4.qhsave.bak", b"other account")
+        _write(self.profile, "dt_vf_aabb1122.vfsave.tmp", b"in-flight save")
+        _write(self.profile, "dt_qh400_aabb1122.qhsave.tmp", b"in-flight save")
+        _write(self.profile, "dt_qh400_123.qhsave.bak", b"malformed filename")
+        _write(self.profile, "saves/dt_qh400_1122aabb.qhsave", b"nested file")
+
+        backup = saves.create_save_backup(self.profile)
+
+        self.assertIsNotNone(backup)
+        assert backup is not None
+        self.assertEqual(backup.vf_sidecar_count, 1)
+        self.assertEqual(backup.vehicle_sidecar_count, len(originals))
+        stored = {entry.name: entry.read_bytes() for entry in (backup.path / "sidecars").iterdir()}
+        self.assertEqual(stored, originals)
+        self.assertEqual(backup.total_bytes, sum(len(content) for content in originals.values()))
+        metadata = json.loads((backup.path / saves.BACKUP_META_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(metadata["vf_sidecar_count"], 1)
+        self.assertEqual(metadata["vehicle_sidecar_count"], len(originals))
+        self.assertEqual(metadata["vehicle_sidecar_sha256"], {
+            name: hashlib.sha256(content).hexdigest() for name, content in originals.items()
+        })
+        self.assertEqual(saves.list_loader_backups(self.profile)[0], backup)
+        self.assertEqual(shared.read_bytes(), b"same name in shared settings")
+        self.assertEqual(sibling.read_bytes(), b"other account")
+
+    def test_recovery_only_profile_can_back_up_without_pinning_vanilla(self) -> None:
+        name = "dt_qh400_aabb1122.qhsave.bak"
+        recovery = _write(self.profile, name, b"old")
+        self.assertIsNone(saves.ensure_vanilla_baseline_backup(self.profile))
+        self.assertEqual(saves.get_vanilla_baseline_info(self.profile), (None, {}))
+
+        first = saves.create_save_backup(self.profile, reason="rolling", kind="auto-pre-uninstall")
+        self.assertIsNotNone(first)
+        assert first is not None
+        self.assertEqual(saves.create_save_backup(self.profile, reason="rolling", kind="auto-pre-uninstall"), first)
+        recovery.write_bytes(b"new")
+        second = saves.create_save_backup(self.profile, reason="rolling", kind="auto-pre-uninstall")
+        self.assertIsNotNone(second)
+        assert second is not None
+        self.assertNotEqual(first.content_fingerprint, second.content_fingerprint)
+        self.assertEqual((first.path / "sidecars" / name).read_bytes(), b"old")
+        self.assertEqual((second.path / "sidecars" / name).read_bytes(), b"new")
+        self.assertEqual(saves.get_vanilla_baseline_info(self.profile), (None, {}))
+
+        _write(self.profile, "player/owned.toml", b"machines = []\n")
+        baseline = saves.ensure_vanilla_baseline_backup(self.profile)
+        self.assertIsNotNone(baseline)
+        assert baseline is not None
+        self.assertTrue(baseline.pinned)
+        self.assertEqual(baseline.vehicle_sidecar_count, 1)
+        self.assertEqual(saves.get_vanilla_baseline_info(self.profile)[0], baseline.backup_id)
+
+    def test_legacy_snapshot_restore_and_pre_restore_backup(self) -> None:
+        name = "dt_vf_aabb1122.vfsave"
+        snapshot = self.profile / saves.SAVE_BACKUP_DIR_NAME / "legacy"
+        _write(snapshot, "sidecars/" + name, b"saved VF primary")
+        _write(snapshot, saves.BACKUP_META_NAME, b'{"schema": 1, "vf_sidecar_count": 1}')
+        primary = _write(self.profile, name, b"current VF primary")
+        recovery = _write(self.profile, name + ".bak", b"current VF recovery")
+        qh = _write(self.profile, "dt_qh400_aabb1122.qhsave", b"current QH primary")
+        self.assertEqual(saves.list_loader_backups(self.profile)[0].vehicle_sidecar_count, 1)
+
+        result = saves.restore_loader_backup(
+            self.profile, "legacy", restore_vf_sidecars=True, check_running=False,
+        )
+        self.assertEqual(result["restored_vf_sidecars"], [name])
+        self.assertEqual(primary.read_bytes(), b"saved VF primary")
+        self.assertEqual(recovery.read_bytes(), b"current VF recovery")
+        self.assertEqual(qh.read_bytes(), b"current QH primary")
+        safety = snapshot.parent / result["pre_restore_backup_id"] / "sidecars"
+        self.assertEqual((safety / name).read_bytes(), b"current VF primary")
+        self.assertEqual((safety / recovery.name).read_bytes(), b"current VF recovery")
+        self.assertEqual((safety / qh.name).read_bytes(), b"current QH primary")
+
+        recovery.write_bytes(b"newer VF recovery")
+        saves.restore_loader_backup(
+            self.profile, result["pre_restore_backup_id"], restore_vf_sidecars=True, check_running=False,
+        )
+        self.assertEqual(primary.read_bytes(), b"current VF primary")
+        self.assertEqual(recovery.read_bytes(), b"newer VF recovery")
+
+    def test_existing_linked_sidecar_and_profile_are_ignored(self) -> None:
+        outside = _write(self.settings / "202", "dt_qh400_aabb1122.qhsave", b"other account")
+        alias = self.settings / "303"
+        try:
+            alias.symlink_to(outside.parent, target_is_directory=True)
+            (self.profile / outside.name).symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest("Creating symlinks requires permission")
+        self.assertIsNone(saves.create_save_backup(self.profile))
+        self.assertIsNone(saves.create_save_backup(alias))
+        self.assertFalse((outside.parent / saves.SAVE_BACKUP_DIR_NAME).exists())
+        self.assertEqual(outside.read_bytes(), b"other account")
+
+    def test_existing_hard_link_to_other_account_is_ignored(self) -> None:
+        outside = _write(self.settings / "202", "dt_qh400_aabb1122.qhsave", b"other account")
+        try:
+            os.link(outside, self.profile / outside.name)
+        except (OSError, NotImplementedError):
+            self.skipTest("Creating hard links requires support")
+        self.assertIsNone(saves.create_save_backup(self.profile))
+        self.assertEqual(outside.read_bytes(), b"other account")
+
+    def test_account_backup_refuses_a_linked_destination(self) -> None:
+        _write(self.profile, "dt_qh400_aabb1122.qhsave", b"selected account")
+        outside = self.settings / "202" / saves.SAVE_BACKUP_DIR_NAME
+        outside.mkdir(parents=True)
+        try:
+            (self.profile / saves.SAVE_BACKUP_DIR_NAME).symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("Creating directory symlinks requires permission")
+        with self.assertRaisesRegex(ValueError, "linked save backup directory"):
+            saves.create_save_backup(self.profile)
+        with self.assertRaisesRegex(ValueError, "linked save backup directory"):
+            saves.ensure_vanilla_baseline_backup(self.profile)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_windows_reparse_point_is_never_opened(self) -> None:
+        sidecar = _write(self.profile, "dt_qh400_aabb1122.qhsave.bak", b"pretend reparse")
+        lstat = Path.lstat
+
+        def lstat_with_reparse(path: Path):
+            if path == sidecar:
+                return SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return lstat(path)
+
+        with (
+            patch.object(Path, "lstat", autospec=True, side_effect=lstat_with_reparse),
+            patch.object(saves, "_open_vehicle_sidecar", side_effect=AssertionError("reparse source was opened")),
+        ):
+            self.assertIsNone(saves.create_save_backup(self.profile))
+
+    def test_changed_sidecar_does_not_publish_a_partial_snapshot(self) -> None:
+        sidecar = _write(self.profile, "dt_qh400_aabb1122.qhsave.bak", b"before")
+        open_sidecar = saves._open_vehicle_sidecar
+        opens = 0
+
+        def changed_on_copy(path: Path):
+            nonlocal opens
+            opens += 1
+            if opens == 2:
+                sidecar.write_bytes(b"after!")
+            return open_sidecar(path)
+
+        with patch.object(saves, "_open_vehicle_sidecar", side_effect=changed_on_copy):
+            with self.assertRaisesRegex(ValueError, "Vehicle sidecar changed while copying"):
+                saves.create_save_backup(self.profile)
+
+        self.assertEqual(sidecar.read_bytes(), b"after!")
+        self.assertEqual(list((self.profile / saves.SAVE_BACKUP_DIR_NAME).iterdir()), [])
+        self.assertEqual(saves.list_loader_backups(self.profile), [])

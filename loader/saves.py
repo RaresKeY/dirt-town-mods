@@ -18,19 +18,21 @@ Protects player saves in `<profile_dir>/saves/` across modded <-> vanilla transi
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import datetime as dt
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import struct
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
 
 DIGSAVEG_MAGIC = b"DIGSAVEG"
@@ -58,6 +60,10 @@ PLAYER_PROFILE_FILES = (
 # Dirt Town's built-in backup filename pattern: `<save_stem>-YYYYMMDD-HHMMSS.save`.
 _GAME_BACKUP_RE = re.compile(r"^(?P<stem>.+)-(?P<date>\d{8})-(?P<time>\d{6})\.save$")
 _VF_SIDECAR_RE = re.compile(r"^dt_vf_[0-9a-fA-F]{8}\.vfsave$")
+VEHICLE_SIDECAR_RE = re.compile(
+    r"(?:dt_vf_[0-9a-f]{8}\.vfsave|dt_qh400_[0-9a-f]{8}\.qhsave)(?:\.bak)?",
+    re.ASCII | re.IGNORECASE,
+)
 _SAFE_BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_SAVE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}\.save$")
 _REFUSED_LOG_RE = re.compile(
@@ -158,6 +164,7 @@ class LoaderBackupRecord:
     content_fingerprint: str
     active_mods: tuple[str, ...] = ()
     stamps: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    vehicle_sidecar_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -236,12 +243,47 @@ def _atomic_copy_file(src: Path, dst: Path, *, set_mtime_now: bool = False) -> i
         raise
 
 
-def _sha256_file(path: Path) -> str:
+def _sha256_stream(handle: BinaryIO) -> str:
     h = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            h.update(chunk)
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        h.update(chunk)
     return h.hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as handle:
+        return _sha256_stream(handle)
+
+
+def _is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _is_plain_directory(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISDIR(info.st_mode) and not _is_link(info)
+
+
+def _is_plain_sidecar(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and not _is_link(info) and info.st_nlink <= 1
+
+
+@contextmanager
+def _open_vehicle_sidecar(path: Path) -> Iterator[BinaryIO]:
+    expected = path.lstat()
+    if not _is_plain_sidecar(expected):
+        raise ValueError(f"Expected an unlinked vehicle sidecar: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if not _is_plain_sidecar(opened) or not os.path.samestat(opened, expected):
+            raise ValueError(f"Vehicle sidecar changed while opening: {path}")
+        yield handle
 
 
 def _extract_site_id(site_path: str | None) -> str | None:
@@ -657,6 +699,16 @@ def _backup_root(profile_dir: Path) -> Path:
     return profile_dir / SAVE_BACKUP_DIR_NAME
 
 
+def _checked_backup_root(profile_dir: Path) -> Path:
+    root = _backup_root(profile_dir)
+    try:
+        if _is_link(root.lstat()):
+            raise ValueError(f"Refusing to use a linked save backup directory: {root}")
+    except FileNotFoundError:
+        pass
+    return root
+
+
 def _manifest_path(profile_dir: Path) -> Path:
     return _backup_root(profile_dir) / BACKUP_MANIFEST_NAME
 
@@ -687,8 +739,8 @@ def _collect_profile_snapshot_files(
     profile_dir: Path,
     *,
     include_player_files: bool = True,
-    include_vf_sidecars: bool = True,
-) -> tuple[list[tuple[str, Path]], dict[str, list[str]], str]:
+    include_vehicle_sidecars: bool = True,
+) -> tuple[list[tuple[str, Path]], dict[str, list[str]], str, dict[str, tuple[int, str]]]:
     """Collect snapshotable files, DIGSAVEG stamp map, and deterministic content fingerprint."""
     items: list[tuple[str, Path]] = []
     stamps: dict[str, set[str]] = {}
@@ -707,22 +759,42 @@ def _collect_profile_snapshot_files(
                 if cand.is_file() and not cand.is_symlink():
                     items.append((f"player/{fname}", cand.resolve()))
 
-    if include_vf_sidecars:
-        for sidecar in list_vf_sidecars(profile_dir):
+    if include_vehicle_sidecars:
+        names: set[str] = set()
+        for sidecar in profile_dir.iterdir():
+            if not VEHICLE_SIDECAR_RE.fullmatch(sidecar.name) or not _is_plain_sidecar(sidecar.lstat()):
+                continue
+            folded = sidecar.name.casefold()
+            if folded in names:
+                raise ValueError(f"Vehicle sidecar names collide by case: {sidecar.name}")
+            names.add(folded)
             items.append((f"sidecars/{sidecar.name}", sidecar))
 
     items.sort(key=lambda pair: pair[0].lower())
     fp_hasher = hashlib.sha256()
+    vehicle_sidecars: dict[str, tuple[int, str]] = {}
     for rel, path in items:
-        try:
-            file_sha = _sha256_file(path)
-            size = path.stat().st_size
-        except OSError:
-            continue
+        if rel.startswith("sidecars/"):
+            with _open_vehicle_sidecar(path) as handle:
+                before = os.fstat(handle.fileno())
+                file_sha = _sha256_stream(handle)
+                after = os.fstat(handle.fileno())
+                if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                    after.st_size, after.st_mtime_ns, after.st_ctime_ns
+                ):
+                    raise ValueError(f"Vehicle sidecar changed while reading: {path}")
+                size = before.st_size
+            vehicle_sidecars[rel] = (size, file_sha)
+        else:
+            try:
+                file_sha = _sha256_file(path)
+                size = path.stat().st_size
+            except OSError:
+                continue
         fp_hasher.update(f"{rel}|{size}|{file_sha}\n".encode("utf-8"))
 
     norm_stamps = {k: sorted(v) for k, v in sorted(stamps.items())}
-    return items, norm_stamps, fp_hasher.hexdigest()
+    return items, norm_stamps, fp_hasher.hexdigest(), vehicle_sidecars
 
 
 def list_loader_backups(profile_dir: Path) -> list[LoaderBackupRecord]:
@@ -763,6 +835,7 @@ def list_loader_backups(profile_dir: Path) -> list[LoaderBackupRecord]:
                         content_fingerprint=str(raw.get("content_fingerprint") or ""),
                         active_mods=tuple(str(m) for m in (raw.get("active_mods") or ()) if isinstance(m, str)),
                         stamps=stamps_clean,
+                        vehicle_sidecar_count=int(raw.get("vehicle_sidecar_count", raw.get("vf_sidecar_count", 0))),
                     )
                 )
             except (OSError, json.JSONDecodeError, TypeError, ValueError):
@@ -819,24 +892,27 @@ def create_save_backup(
     record_as_vanilla_baseline: bool = False,
     keep_during_prune: tuple[str, ...] = (),
 ) -> LoaderBackupRecord | None:
-    """Create an atomic snapshot of `<profile_dir>/saves/`, `player/`, and `.vfsave` sidecars.
+    """Snapshot the selected profile's saves, player files, and vehicle sidecars.
 
-    Returns None when the profile contains zero saves and zero player progression files.
+    A pinned vanilla baseline still requires a save or player progression file.
     When `dedupe=True` and the newest existing backup has an identical content fingerprint
     (and we are not creating a manual backup or new vanilla baseline), reuses that backup.
     """
-    profile_dir = profile_dir.expanduser().resolve()
-    if not profile_dir.is_dir() or profile_dir.is_symlink():
+    profile_dir = profile_dir.expanduser()
+    if not _is_plain_directory(profile_dir):
         return None
+    profile_dir = profile_dir.resolve()
 
-    items, stamps, fingerprint = _collect_profile_snapshot_files(profile_dir)
+    items, stamps, fingerprint, sidecars = _collect_profile_snapshot_files(profile_dir)
     save_items = [p for p in items if p[0].startswith("saves/")]
     player_items = [p for p in items if p[0].startswith("player/")]
-    sidecar_items = [p for p in items if p[0].startswith("sidecars/")]
-    if not save_items and not player_items:
+    baseline = record_as_vanilla_baseline or kind == "auto-vanilla-baseline"
+    if not items or (baseline and not save_items and not player_items):
         return None
+    vf_sidecar_count = sum(bool(_VF_SIDECAR_RE.fullmatch(PurePosixPath(rel).name)) for rel in sidecars)
 
     is_pinned = pinned if pinned is not None else (kind in ("manual", "auto-vanilla-baseline", "modded-before-vanilla-swap"))
+    root = _checked_backup_root(profile_dir)
     manifest = _load_backup_manifest(profile_dir)
 
     if dedupe and kind not in ("manual", "modded-before-vanilla-swap") and not record_as_vanilla_baseline:
@@ -844,9 +920,6 @@ def create_save_backup(
         if existing and existing[0].content_fingerprint == fingerprint:
             return existing[0]
 
-    root = _backup_root(profile_dir)
-    if root.is_symlink():
-        raise ValueError(f"Refusing to write backups into symlink: {root}")
     root.mkdir(parents=True, exist_ok=True)
 
     now_utc = dt.datetime.now(dt.timezone.utc)
@@ -863,7 +936,18 @@ def create_save_backup(
     try:
         for rel, src in items:
             dst = stage_dir / rel
-            total_bytes += _atomic_copy_file(src, dst, set_mtime_now=False)
+            if rel in sidecars:
+                dst.parent.mkdir(exist_ok=True)
+                with _open_vehicle_sidecar(src) as reader, dst.open("xb") as writer:
+                    shutil.copyfileobj(reader, writer)
+                    writer.flush()
+                    os.fsync(writer.fileno())
+                size = dst.stat().st_size
+                if (size, _sha256_file(dst)) != sidecars[rel]:
+                    raise ValueError(f"Vehicle sidecar changed while copying: {src}")
+                total_bytes += size
+            else:
+                total_bytes += _atomic_copy_file(src, dst, set_mtime_now=False)
 
         meta = {
             "schema": BACKUP_SCHEMA_VERSION,
@@ -874,7 +958,9 @@ def create_save_backup(
             "pinned": bool(is_pinned),
             "save_count": len(save_items),
             "player_file_count": len(player_items),
-            "vf_sidecar_count": len(sidecar_items),
+            "vf_sidecar_count": vf_sidecar_count,
+            "vehicle_sidecar_count": len(sidecars),
+            "vehicle_sidecar_sha256": {PurePosixPath(rel).name: digest for rel, (_, digest) in sidecars.items()},
             "total_bytes": total_bytes,
             "content_fingerprint": fingerprint,
             "active_mods": sorted({str(m) for m in active_mods if isinstance(m, str) and m}),
@@ -911,23 +997,26 @@ def create_save_backup(
         pinned=bool(is_pinned),
         save_count=len(save_items),
         player_file_count=len(player_items),
-        vf_sidecar_count=len(sidecar_items),
+        vf_sidecar_count=vf_sidecar_count,
         total_bytes=total_bytes,
         content_fingerprint=fingerprint,
         active_mods=tuple(meta["active_mods"]),
         stamps={k: tuple(v) for k, v in stamps.items()},
+        vehicle_sidecar_count=len(sidecars),
     )
 
 
 def ensure_vanilla_baseline_backup(profile_dir: Path) -> LoaderBackupRecord | None:
     """Capture a permanent `auto-vanilla-baseline` snapshot once before a profile's first modded deploy."""
-    profile_dir = profile_dir.expanduser().resolve()
-    if not profile_dir.is_dir() or profile_dir.is_symlink():
+    profile_dir = profile_dir.expanduser()
+    if not _is_plain_directory(profile_dir):
         return None
+    profile_dir = profile_dir.resolve()
+    root = _checked_backup_root(profile_dir)
     manifest = _load_backup_manifest(profile_dir)
     vb = manifest.get("vanilla_baseline")
     if isinstance(vb, dict) and isinstance(vb.get("backup_id"), str):
-        existing_dir = _backup_root(profile_dir) / vb["backup_id"]
+        existing_dir = root / vb["backup_id"]
         if existing_dir.is_dir() and (existing_dir / BACKUP_META_NAME).is_file():
             for rec in list_loader_backups(profile_dir):
                 if rec.backup_id == vb["backup_id"]:
