@@ -260,9 +260,10 @@ refusing a loadout with no surviving mod or chainload.
 - [x] Add direct Linux import and preview for `.7z` and `.rar` single-mod
   archives. Compressed 7-Zip and synthetic stored RAR4 and RAR5 fixtures
   exercised the reader and ZIP importer, including a UTF-8 RAR5 pathname.
-- [ ] Verify compressed RAR4 and RAR5 packages through the loader. Windows
-  Portable still needs a provenance-pinned reader with typed entries and
-  bounded decoding. Windows players can import extracted folders.
+  Compressed RAR4 and RAR5 regression fixtures matched independently verified
+  member hashes through the isolated reader.
+- [ ] Add a provenance-pinned reader with typed entries and bounded decoding
+  for Windows Portable. Windows players can import extracted folders.
 - [x] Report installed Workshop, loader-recorded and unrecorded mod files.
   [Installed mod inventory](#installed-mod-inventory)
 - [ ] Look into adapters that deploy a third-party loader with its companion
