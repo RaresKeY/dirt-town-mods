@@ -131,9 +131,11 @@ launching with a replacement. Vendor DLLs are supplied locally.
     whether Vehicle Framework destroys Jolt bodies after physics teardown.
   - On Public `27184849`, load Flower Hill and compare D3D12 graphics pipeline
     creation with Core Optimizations' async PSO compiler enabled and disabled.
-  - On Staging `27290801`, resume a Flower Hill save and check the terrain
-    query used by Vehicle Framework and QH-400. Verify that callers supply
-    the terrain-normal output argument expected by that build.
+  - On Staging `27290801`, resume a copied Flower Hill save containing
+    custom vehicles and verify that Vehicle Framework and QH-400 restore and
+    run. Check RIDGE 10 deployment and terrain probes during flight.
+    The three plugins supply the 16-byte normal output required by both
+    Staging builds. Public and Legacy use the height-only call.
 
 ## Verification
 

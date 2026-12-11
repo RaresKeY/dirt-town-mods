@@ -14,6 +14,7 @@
 //  10. Vanilla <-> Modded VFSV v2 sidecar round-trip (worst-case 32-veh/512-owned sizing, elevated pad vs 25m deep pit,
 //      cross-save ownership reset, pose.visible sync, NaN/duplicate-UID/non-NUL corruption atomic rejection)
 
+#include "dt_ground_query.h"
 #include "../src/engine_voice_pool.h"
 #define VF_NO_EMBEDDED_SHADERS 1
 #include "../src/vf_avatar_safety.h"
@@ -77,6 +78,29 @@ static float mock_terrain_fn(double x, double z, float, void* ctx) {
 static float mock_water_fn(double, double, float, void* ctx) {
     return static_cast<const MockTerrain*>(ctx)->water_y;
 }
+
+#ifdef _WIN32
+#define STOCK_TERRAIN_CALL
+#else
+#define STOCK_TERRAIN_CALL __attribute__((ms_abi))
+#endif
+
+static float STOCK_TERRAIN_CALL mock_stock_terrain_height(const void* world, float x, float z, float hint_y) {
+    return *static_cast<const float*>(world) + x - z + hint_y;
+}
+
+static float STOCK_TERRAIN_CALL mock_stock_terrain_normal(
+    const void* world, float x, float z, float hint_y, float* normal) {
+    assert(reinterpret_cast<uintptr_t>(normal) % 16u == 0u);
+    volatile float* out = normal;
+    out[0] = 0.0f;
+    out[1] = 1.0f;
+    out[2] = 0.0f;
+    out[3] = 0.0f;
+    return mock_stock_terrain_height(world, x, z, hint_y);
+}
+
+#undef STOCK_TERRAIN_CALL
 
 // Live in-process DtEngineSoundsApi backed by our real EngineVoicePool
 static dt_eng_mod::EngineVoicePool g_test_audio_pool{};
@@ -205,6 +229,15 @@ static void attach_mock_qh400(dt_vf::VehicleFrameworkWorld& w, ExtHeliMock& mock
 }
 
 int main() {
+    {
+        const float surface = 12.0f;
+        const DtTerrainQuery public_query{reinterpret_cast<void*>(mock_stock_terrain_height), 0};
+        const DtTerrainQuery staging_query{reinterpret_cast<void*>(mock_stock_terrain_normal), 1};
+        assert(dt_sample_terrain_height(public_query, &surface, 2.0f, 3.0f, 4.0f) == 15.0f);
+        assert(dt_sample_terrain_height(staging_query, &surface, 2.0f, 3.0f, 4.0f) == 15.0f);
+        assert(dt_sample_terrain_height(staging_query, nullptr, 2.0f, 3.0f, 4.0f) == 0.0f);
+        assert(dt_sample_terrain_height({}, &surface, 2.0f, 3.0f, 4.0f) == 0.0f);
+    }
     g_test_audio_pool.init_builtin_profiles();
     static dt_vf::VehicleFrameworkWorld world{};
     world.init_defaults();

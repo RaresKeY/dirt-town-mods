@@ -9,6 +9,7 @@
 
 #include "dt_controls_ui_api.h"
 #include "dt_engine_sounds_api.h"
+#include "dt_ground_query.h"
 #include "dt_heavy_shaders_api.h"
 #include "dt_mod_api.h"
 #include "dt_temporal_mv_api.h"
@@ -126,6 +127,7 @@ struct VehicleFrameworkBuildTable {
     uint32_t depth_store_rva;
     uint32_t query_terrain;
     uint32_t query_water;
+    bool terrain_writes_normal;
     uint32_t settings_dir;
     uint32_t get_settings;
     uint32_t off_settings_volume;
@@ -300,7 +302,7 @@ struct VehicleFrameworkBuildTable {
 
 constexpr VehicleFrameworkBuildTable kBuild27290801 = {
     0xBCC184u,
-    0xC541A0u, 0xC550F0u, 0x72F7B0u, 0xAB75C0u, 0x14u,
+    0xC541A0u, 0xC550F0u, true, 0x72F7B0u, 0xAB75C0u, 0x14u,
     0x8A2628u, 0x88A920u,
     0xBEDE84u, 0xBD3730u, 0x60u,
     {0x889AE9u, 0x8A7616u, 0x90BA63u, 0x922AD0u}, 0x178DBF0u,
@@ -344,7 +346,7 @@ constexpr VehicleFrameworkBuildTable kBuild27290801 = {
 
 constexpr VehicleFrameworkBuildTable kBuild27267753 = {
     0xB92204u,
-    0xC1A0E0u, 0xC1B030u, 0x6F6870u, 0xA7DF40u, 0x14u,
+    0xC1A0E0u, 0xC1B030u, true, 0x6F6870u, 0xA7DF40u, 0x14u,
     0x869676u, 0x8517E0u,
     0xBB3EC4u, 0xB997B0u, 0x60u,
     {0x8509A9u, 0x86B476u, 0x8D22E3u, 0x8E9420u}, 0x174E670u,
@@ -388,7 +390,7 @@ constexpr VehicleFrameworkBuildTable kBuild27267753 = {
 
 constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0xC0B044u,
-    0xC966A0u, 0xC97550u, 0x647610u, 0xA22CB0u, 0x14u,
+    0xC966A0u, 0xC97550u, false, 0x647610u, 0xA22CB0u, 0x14u,
     0x7C9336u, 0x7A1160u,
     0xC2B051u, 0xC11570u, 0x48u,
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
@@ -432,7 +434,7 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
 
 constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0xBC57C4u,
-    0xC4E680u, 0xC4F530u, 0x617550u, 0x9E6C90u, 0x0Cu,
+    0xC4E680u, 0xC4F530u, false, 0x617550u, 0x9E6C90u, 0x0Cu,
     0x797EE4u, 0x7726A0u,
     0xBE46F7u, 0xBCBC90u, 0x0u,
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
@@ -569,7 +571,6 @@ using ClearHoldFn = void (WIN_ABI *)(void*, int32_t);
 using ForwardStationFn = int32_t (WIN_ABI *)(void*, void*, void*, uint8_t);
 using NetRecvDispatchFn = void (WIN_ABI *)(uint8_t*, uint8_t*, uint8_t*, const StdVecU8*);
 using ConnSendFn = void (WIN_ABI *)(void*, uint8_t, const uint8_t*, size_t);
-using TerrainQueryFn = float (WIN_ABI *)(const void*, float, float, float);
 using SettingsDirFn = const StockPath* (WIN_ABI *)();
 using GetSettingsFn = const void* (WIN_ABI *)();
 using SdlPollEventFn = bool (WIN_ABI *)(void*);
@@ -759,8 +760,8 @@ dt_vf::ExternalLightBank g_ext_light_bank{};
 uint32_t g_light_frame_stamp = 0u;
 float g_last_night_factor = 0.0f;
 
-TerrainQueryFn g_query_terrain = nullptr;
-TerrainQueryFn g_query_water = nullptr;
+DtTerrainQuery g_query_terrain{};
+DtSurfaceHeightFn g_query_water = nullptr;
 SettingsDirFn g_settings_dir = nullptr;
 GetSettingsFn g_get_settings = nullptr;
 WorldComputeSiteSigFn g_world_compute_site_sig = nullptr;
@@ -1099,8 +1100,7 @@ void append_hex32(char* dst, size_t cap, uint32_t v) {
 }
 
 float live_terrain_cb(double x, double z, float ref_y, void* ctx) {
-    if (!ctx || !g_query_terrain) return 0.0f;
-    return g_query_terrain(ctx, static_cast<float>(x), static_cast<float>(z), ref_y);
+    return dt_sample_terrain_height(g_query_terrain, ctx, static_cast<float>(x), static_cast<float>(z), ref_y);
 }
 
 float live_water_cb(double x, double z, float ref_y, void* ctx) {
@@ -7645,8 +7645,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     const uint32_t sd = g_build->sdl_slot_delta;
     const uint32_t id = g_build->imgui_delta;
 
-    g_query_terrain = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_terrain));
-    g_query_water = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_water));
+    g_query_terrain = {api->resolve_rva(g_build->query_terrain), g_build->terrain_writes_normal};
+    g_query_water = reinterpret_cast<DtSurfaceHeightFn>(api->resolve_rva(g_build->query_water));
     g_settings_dir = reinterpret_cast<SettingsDirFn>(api->resolve_rva(g_build->settings_dir));
     g_get_settings = reinterpret_cast<GetSettingsFn>(api->resolve_rva(g_build->get_settings));
     g_world_compute_site_sig = g_build->world_compute_site_sig

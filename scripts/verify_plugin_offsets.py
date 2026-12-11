@@ -1172,6 +1172,23 @@ def verify_disassembly_struct_contracts(
                     errors.append(f"VF direct-call RVA {fn_field}=0x{rva_val:X} in '{sec}', expected '.text'")
         passed.append("VF direct-call RVAs in .text")
 
+        terrain_rva = int(vf_prof["query_terrain"])  # type: ignore[arg-type]
+        normal_arg_load = r"movq?\s+0xf0\(%rsp\),\s*%rax"
+        normal_output_store = r"vmovups\s+%xmm4,\s*\(%rax\)"
+        if vf_prof["terrain_writes_normal"]:
+            expect_dis(
+                "Terrain sampler takes a fifth argument and writes a 16-byte normal",
+                terrain_rva,
+                0x222,
+                [("fifth argument", normal_arg_load), ("normal output", normal_output_store)],
+            )
+        else:
+            terrain_dis = dis(terrain_rva, 0x1AB)
+            if re.search(normal_arg_load, terrain_dis, re.I) or re.search(normal_output_store, terrain_dis, re.I):
+                errors.append(f"DISASM CONTRACT FAIL Height-only terrain sampler @ 0x{terrain_rva:X}: unexpected normal output")
+            else:
+                passed.append("Terrain sampler uses the height-only ABI")
+
     # 23. Vehicle Framework 2.0 Jolt Dynamic BodyInterface & OffsetCenterOfMassShapeSettings ABI contracts
     if vf_prof and "jph_offset_com_create" in vf_prof:
         expect_dis(
@@ -1680,10 +1697,15 @@ def run_self_test() -> int:
                             f"Missing VF hook_call op for {site_f} 0x{s_rva:X}->0x{t_rva:X} ({build_id})"
                         )
         vtable_pose_vals: dict[str, int] = {}
+        terrain_writes_normal = int(build_id in ("27290801", "27267753"))
         for mod_name in ("vehicle-framework", "qh400-helicopter", "ridge10-glider"):
             prof = profiles.get(f"{mod_name}:kBuild{build_id}")
             if not prof:
                 continue
+            if prof.get("terrain_writes_normal") != terrain_writes_normal:
+                errs.append(f"Wrong terrain_writes_normal in {mod_name} ({build_id})")
+            if vf_prof and any(prof.get(field) != vf_prof.get(field) for field in ("query_terrain", "query_water")):
+                errs.append(f"Terrain/water sampler RVAs differ from Vehicle Framework in {mod_name} ({build_id})")
             sp_off = int(prof.get("off_vtable_get_seat_pose", 0))  # type: ignore[arg-type]
             if sp_off == 0 or (sp_off % 8) != 0 or sp_off >= 128 * 8:
                 errs.append(f"Invalid/missing off_vtable_get_seat_pose=0x{sp_off:X} in {mod_name} ({build_id})")

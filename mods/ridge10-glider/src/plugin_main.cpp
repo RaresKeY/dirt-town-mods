@@ -16,6 +16,7 @@
  *     fsr, materials, and heavy-shaders.
  */
 
+#include "dt_ground_query.h"
 #include "dt_mod_api.h"
 #include "dt_temporal_mv_api.h"
 #include "dt_vehicle_opt_api.h"
@@ -128,6 +129,7 @@ struct GliderBuildTable {
     uint32_t depth_store_rva;
     uint32_t query_terrain;
     uint32_t query_water;
+    bool terrain_writes_normal;
     uint32_t jolt_set_active;
     uint32_t jolt_get_body_interface;
     uint32_t jolt_body_is_active;
@@ -198,7 +200,7 @@ struct GliderBuildTable {
 };
 
 constexpr GliderBuildTable kBuild27290801 = {
-    0xBCC184u, 0xC541A0u, 0xC550F0u, 0x3F4B00u, 0x3F5120u, 0x160B420u, 0x5236F0u, 0x3F8C30u,
+    0xBCC184u, 0xC541A0u, 0xC550F0u, true, 0x3F4B00u, 0x3F5120u, 0x160B420u, 0x5236F0u, 0x3F8C30u,
     0x1BAD900u, 0x1BBF4D0u,
     0x72F7B0u, 0xAB75C0u, 0x14u, 0x1BBF470u,
     -0x14560, 0xCAE20u, -0x143C0, 0x1267F00u, 0x128D730u, 0x128EE70u,
@@ -217,7 +219,7 @@ constexpr GliderBuildTable kBuild27290801 = {
 };
 
 constexpr GliderBuildTable kBuild27267753 = {
-    0xB92204u, 0xC1A0E0u, 0xC1B030u, 0x3BD800u, 0x3BDE20u, 0x15CBEA0u, 0x4EB130u, 0x3C1930u,
+    0xB92204u, 0xC1A0E0u, 0xC1B030u, true, 0x3BD800u, 0x3BDE20u, 0x15CBEA0u, 0x4EB130u, 0x3C1930u,
     0x1B6D900u, 0x1B7F4B0u,
     0x6F6870u, 0xA7DF40u, 0x14u, 0x1B7F450u,
     -0x53AE0, 0x8AE20u, -0x53940, 0x1225B40u, 0x124CF30u, 0x124E670u,
@@ -236,7 +238,7 @@ constexpr GliderBuildTable kBuild27267753 = {
 };
 
 constexpr GliderBuildTable kBuild27184849 = {
-    0xC0B044u, 0xC966A0u, 0xC97550u, 0x2FFFA0u, 0x3005C0u, 0x1692B20u, 0x44CE70u, 0x3040D0u,
+    0xC0B044u, 0xC966A0u, 0xC97550u, false, 0x2FFFA0u, 0x3005C0u, 0x1692B20u, 0x44CE70u, 0x3040D0u,
     0x1B596A0u, 0x1B6B050u,
     0x647610u, 0xA22CB0u, 0x14u, 0x1B6AFF0u,
     0x73200, 0x780E0u, 0x73340, 0x12DDBA0u, 0x1308B90u, 0x130A2C0u,
@@ -255,7 +257,7 @@ constexpr GliderBuildTable kBuild27184849 = {
 };
 
 constexpr GliderBuildTable kBuild27140130 = {
-    0xBC57C4u, 0xC4E680u, 0xC4F530u, 0x2E2A20u, 0x2E3040u, 0x161F7E0u, 0x42A9B0u, 0x2E6B50u,
+    0xBC57C4u, 0xC4E680u, 0xC4F530u, false, 0x2E2A20u, 0x2E3040u, 0x161F7E0u, 0x42A9B0u, 0x2E6B50u,
     0x1AE1680u, 0x1AF2EF0u,
     0x617550u, 0x9E6C90u, 0x0Cu, 0x1AF2E90u,
     0, 0x0u, 0, 0x126B6E0u, 0x1296150u, 0x1297880u,
@@ -323,7 +325,6 @@ struct GliderPoseSlotEntry {
     bool is_local = false;
 };
 
-using TerrainQueryFn       = float (WIN_ABI *)(const void* world, float x, float z, float hint_y);
 using JoltSetActiveFn      = void (WIN_ABI *)(void* physics, uint32_t body_id, uint8_t active);
 using JoltGetBiFn          = void* (WIN_ABI *)(void* physics);
 using JoltBodyIsActiveFn   = uint8_t (WIN_ABI *)(void* body_iface, const uint32_t* body_id);
@@ -362,8 +363,8 @@ using SdlFreeFn            = void (WIN_ABI *)(void* ptr);
 DtHostApi g_host_api{};
 void* g_hmodule = nullptr;
 
-TerrainQueryFn g_query_terrain = nullptr;
-TerrainQueryFn g_query_water = nullptr;
+DtTerrainQuery g_query_terrain{};
+DtSurfaceHeightFn g_query_water = nullptr;
 JoltSetActiveFn g_jolt_set_active = nullptr;
 JoltGetBiFn g_jolt_get_bi = nullptr;
 JoltBodyIsActiveFn g_jolt_body_is_active = nullptr;
@@ -684,8 +685,7 @@ void* find_local_avatar(const void* world) {
 }
 
 float query_terrain_cb(double x, double z, float hint_y, void* user) {
-    if (!g_query_terrain || !user) return 0.0f;
-    return g_query_terrain(user, static_cast<float>(x), static_cast<float>(z), hint_y);
+    return dt_sample_terrain_height(g_query_terrain, user, static_cast<float>(x), static_cast<float>(z), hint_y);
 }
 
 void sync_avatar_to_world_pos(void* avatar, void* physics, float dt, double wx, double wy, double wz, float yaw_rad) {
@@ -1378,11 +1378,11 @@ void WIN_ABI hook_avatar_world_step(void* world) {
             g_prev_ground_y = g_last_ground_y;
 
             r10::GroundProbe probe{};
-            if (g_query_terrain) {
+            if (g_query_terrain.address) {
                 const float gx = static_cast<float>(g_glider.pos.x);
                 const float gz = static_cast<float>(g_glider.pos.z);
                 const float hint = static_cast<float>(g_glider.pos.y) + 8.0f;
-                const float h0 = g_query_terrain(world, gx, gz, hint);
+                const float h0 = dt_sample_terrain_height(g_query_terrain, world, gx, gz, hint);
                 if (r10::isfinite_f(h0)) {
                     probe.terrain_y = h0;
                     probe.terrain_valid = true;
@@ -1392,8 +1392,8 @@ void WIN_ABI hook_avatar_world_step(void* world) {
                     // Skip the 2 slope queries when ridge lift is disabled (cuts terrain queries by 66%)
                     if (g_cfg.ridge_lift) {
                         constexpr float kSpanSample = 4.5f;
-                        const float hx = g_query_terrain(world, gx + kSpanSample, gz, h0 + 8.0f);
-                        const float hz = g_query_terrain(world, gx, gz + kSpanSample, h0 + 8.0f);
+                        const float hx = dt_sample_terrain_height(g_query_terrain, world, gx + kSpanSample, gz, h0 + 8.0f);
+                        const float hz = dt_sample_terrain_height(g_query_terrain, world, gx, gz + kSpanSample, h0 + 8.0f);
                         if (r10::isfinite_f(hx) && r10::isfinite_f(hz)) {
                             const float dhdx = (hx - h0) / kSpanSample;
                             const float dhdz = (hz - h0) / kSpanSample;
@@ -1503,9 +1503,8 @@ void WIN_ABI hook_avatar_world_step(void* world) {
     // Lazy async asset pre-warm on first airborne eligible frame (0 ms startup cost when never used!)
     request_assets_async();
 
-    const float ty = g_query_terrain
-        ? g_query_terrain(world, static_cast<float>(av_pos[0]), static_cast<float>(av_pos[2]), static_cast<float>(av_pos[1]) + 2.0f)
-        : 0.0f;
+    const float ty = dt_sample_terrain_height(g_query_terrain, world, static_cast<float>(av_pos[0]),
+                                              static_cast<float>(av_pos[2]), static_cast<float>(av_pos[1]) + 2.0f);
     const float feet_agl = r10::isfinite_f(ty) ? r10::maxf(0.0f, static_cast<float>(av_pos[1]) - ty) : 0.0f;
 
     if (g_glider.update_on_foot_can_deploy(eligible, on_ground, feet_agl, av_vel[1], g_in, g_cfg, fixed_dt)) {
@@ -1986,8 +1985,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     const uint32_t sd = g_build->sdl_slot_delta;
     const uint32_t id = g_build->imgui_delta;
 
-    g_query_terrain       = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_terrain));
-    g_query_water         = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_water));
+    g_query_terrain       = {api->resolve_rva(g_build->query_terrain), g_build->terrain_writes_normal};
+    g_query_water         = reinterpret_cast<DtSurfaceHeightFn>(api->resolve_rva(g_build->query_water));
     g_jolt_set_active     = reinterpret_cast<JoltSetActiveFn>(api->resolve_rva(g_build->jolt_set_active));
     g_jolt_get_bi         = reinterpret_cast<JoltGetBiFn>(api->resolve_rva(g_build->jolt_get_body_interface));
     g_jolt_body_is_active = reinterpret_cast<JoltBodyIsActiveFn>(api->resolve_rva(g_build->jolt_body_is_active));

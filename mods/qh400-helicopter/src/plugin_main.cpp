@@ -5,6 +5,7 @@
  */
 
 #include "dt_controls_ui_api.h"
+#include "dt_ground_query.h"
 #include "dt_heavy_shaders_api.h"
 #include "dt_mod_api.h"
 #include "dt_temporal_mv_api.h"
@@ -114,6 +115,7 @@ struct Qh400BuildTable {
     uint32_t depth_store_rva;
     uint32_t query_terrain;
     uint32_t query_water;
+    bool terrain_writes_normal;
     uint32_t jolt_set_active;
     uint32_t avatar_seat_sync;
     uint32_t settings_dir;
@@ -214,7 +216,7 @@ struct Qh400BuildTable {
 };
 
 constexpr Qh400BuildTable kBuild27290801 = {
-    0xBCC184u, 0xC541A0u, 0xC550F0u, 0x3F4B00u, 0x5236F0u, 0x72F7B0u, 0xAB75C0u, 0x14u, 0x1BBF470u,
+    0xBCC184u, 0xC541A0u, 0xC550F0u, true, 0x3F4B00u, 0x5236F0u, 0x72F7B0u, 0xAB75C0u, 0x14u, 0x1BBF470u,
     -0x14560, 0xCAE20u, -0x143C0, 0x1267F00u, 0x12CBD70u, 0x128D730u, 0x12680B0u,
     0x8A2628u, 0x88A920u, 0xBEDE84u, 0xBD3730u,
     {0x889AE9u, 0x8A7616u, 0x90BA63u, 0x922AD0u}, 0x178DBF0u,
@@ -241,7 +243,7 @@ constexpr Qh400BuildTable kBuild27290801 = {
 };
 
 constexpr Qh400BuildTable kBuild27267753 = {
-    0xB92204u, 0xC1A0E0u, 0xC1B030u, 0x3BD800u, 0x4EB130u, 0x6F6870u, 0xA7DF40u, 0x14u, 0x1B7F450u,
+    0xB92204u, 0xC1A0E0u, 0xC1B030u, true, 0x3BD800u, 0x4EB130u, 0x6F6870u, 0xA7DF40u, 0x14u, 0x1B7F450u,
     -0x53AE0, 0x8AE20u, -0x53940, 0x1225B40u, 0x128C830u, 0x124CF30u, 0x1225CF0u,
     0x869676u, 0x8517E0u, 0xBB3EC4u, 0xB997B0u,
     {0x8509A9u, 0x86B476u, 0x8D22E3u, 0x8E9420u}, 0x174E670u,
@@ -268,7 +270,7 @@ constexpr Qh400BuildTable kBuild27267753 = {
 };
 
 constexpr Qh400BuildTable kBuild27184849 = {
-    0xC0B044u, 0xC966A0u, 0xC97550u, 0x2FFFA0u, 0x44CE70u, 0x647610u, 0xA22CB0u, 0x14u, 0x1B6AFF0u,
+    0xC0B044u, 0xC966A0u, 0xC97550u, false, 0x2FFFA0u, 0x44CE70u, 0x647610u, 0xA22CB0u, 0x14u, 0x1B6AFF0u,
     0x73200, 0x780E0u, 0x73340, 0x12DDBA0u, 0x134D3B0u, 0x1308B90u, 0x12DDD50u,
     0x7C9336u, 0x7A1160u, 0xC2B051u, 0xC11570u,
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
@@ -295,7 +297,7 @@ constexpr Qh400BuildTable kBuild27184849 = {
 };
 
 constexpr Qh400BuildTable kBuild27140130 = {
-    0xBC57C4u, 0xC4E680u, 0xC4F530u, 0x2E2A20u, 0x42A9B0u, 0x617550u, 0x9E6C90u, 0x0Cu, 0x1AF2E90u,
+    0xBC57C4u, 0xC4E680u, 0xC4F530u, false, 0x2E2A20u, 0x42A9B0u, 0x617550u, 0x9E6C90u, 0x0Cu, 0x1AF2E90u,
     0, 0x0u, 0, 0x126B6E0u, 0x12DA670u, 0x1296150u, 0x126B890u,
     0x797EE4u, 0x7726A0u, 0xBE46F7u, 0xBCBC90u,
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
@@ -390,7 +392,6 @@ using ControlsResetConfirmFn = void (WIN_ABI *)(void*);
 using BeginComboFn = bool (WIN_ABI *)(const char*, const char*, int);
 using EndComboFn = void (WIN_ABI *)();
 using SetCursorFn = void (WIN_ABI *)(const qh_hud::Vec2&);
-using TerrainQueryFn = float (WIN_ABI *)(const void*, float, float, float);
 using JoltSetActiveFn = void (WIN_ABI *)(void*, uint32_t, uint8_t);
 using JoltGetBiFn = void* (WIN_ABI *)(void*);
 using JoltBodyIsActiveFn = uint8_t (WIN_ABI *)(void*, const uint32_t*);
@@ -611,8 +612,8 @@ float g_live_pad_axes[6]{};
 uint32_t g_live_pad_buttons = 0u;
 uint32_t g_live_mouse_mask = 0u;
 
-TerrainQueryFn g_query_terrain = nullptr;
-TerrainQueryFn g_query_water = nullptr;
+DtTerrainQuery g_query_terrain{};
+DtSurfaceHeightFn g_query_water = nullptr;
 JoltSetActiveFn g_jolt_set_active = nullptr;
 JoltGetBiFn g_jolt_get_bi = nullptr;
 JoltBodyIsActiveFn g_jolt_body_is_active = nullptr;
@@ -1280,8 +1281,8 @@ bool io_want_capture_keyboard() {
 
 qh::GroundSample query_ground_cb(double x, double z, float ref_y, void* user) {
     qh::GroundSample gs{0.0f, -1e30f};
-    if (!user || !g_query_terrain) return gs;
-    gs.ground_y = g_query_terrain(user, static_cast<float>(x), static_cast<float>(z), ref_y);
+    if (!user || !g_query_terrain.address) return gs;
+    gs.ground_y = dt_sample_terrain_height(g_query_terrain, user, static_cast<float>(x), static_cast<float>(z), ref_y);
     if (g_query_water) {
         gs.water_y = g_query_water(user, static_cast<float>(x), static_cast<float>(z), ref_y);
     }
@@ -3515,8 +3516,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     const uint32_t sd = g_build->sdl_slot_delta;
     const uint32_t id = g_build->imgui_delta;
 
-    g_query_terrain = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_terrain));
-    g_query_water = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_water));
+    g_query_terrain = {api->resolve_rva(g_build->query_terrain), g_build->terrain_writes_normal};
+    g_query_water = reinterpret_cast<DtSurfaceHeightFn>(api->resolve_rva(g_build->query_water));
     g_jolt_set_active = reinterpret_cast<JoltSetActiveFn>(api->resolve_rva(g_build->jolt_set_active));
     g_jolt_get_bi = reinterpret_cast<JoltGetBiFn>(api->resolve_rva(g_build->jolt_get_body_interface));
     g_jolt_body_is_active = reinterpret_cast<JoltBodyIsActiveFn>(api->resolve_rva(g_build->jolt_body_is_active));
