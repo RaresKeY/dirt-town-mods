@@ -13,7 +13,7 @@ import zipfile
 import zlib
 
 import core
-from packs import _find_zip_pack_prefix, compute_mod_content_sha256
+from packs import compute_mod_content_sha256
 from verify import sha256_file, verify_win64_dll
 
 
@@ -292,7 +292,6 @@ def _archive_lines(
     source: Path, installed: dict[str, core.ModPackage], kit_dir: Path,
     loader_dir: Path, game_dir: Path | None,
 ) -> list[str]:
-    direct = source.suffix.lower() in core.DIRECT_ARCHIVE_SUFFIXES
     with (
         core.open_mod_archive_as_zip(source) as zip_source,
         tempfile.TemporaryDirectory(prefix="dt-update-preview-") as tmp,
@@ -300,13 +299,9 @@ def _archive_lines(
         scratch = Path(tmp)
         with zipfile.ZipFile(zip_source, "r") as archive:
             entries = _zip_entries(archive)
-            if _LOADER in entries or _RUNTIME in entries:
-                if direct:
-                    raise ValueError("Bundles require their original ZIP archive")
+            if source.suffix.lower() == ".zip" and (_LOADER in entries or _RUNTIME in entries):
                 _stage_bundle(archive, entries, scratch)
                 return _bundle_lines(scratch, installed, kit_dir, loader_dir, game_dir, set(entries) - {_RECEIPT})
-            if direct and _find_zip_pack_prefix(archive) is not None:
-                raise ValueError("Modpacks require their original ZIP archive")
         mod = core.import_mod_zip(zip_source, scratch, _source_name=source.name)
         checked = (mod.root_dir / _RECEIPT).is_file()
         return [

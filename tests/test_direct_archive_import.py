@@ -11,7 +11,8 @@ from unittest.mock import Mock, patch
 import zipfile
 import zlib
 
-from test_loader import core, make_synthetic_plugin_zip, sha256_bytes
+from test_loader import LOADER_DIR, core, make_synthetic_plugin_zip, sha256_bytes
+from updates import preview_updates
 
 
 _OFFICIAL_MEMBERS = {
@@ -200,3 +201,34 @@ class TestDirectArchiveImport(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "(?i)(conflict|collisi|duplicate)"):
             core.import_mod_source(source, self.data)
         self.assertFalse(self.data.exists())
+
+    def test_import_and_preview_distinguish_mods_from_zip_only_containers(self):
+        source = self.root / "package.rar"
+        _write_stored_rar5(source, {**_OFFICIAL_MEMBERS, "Fixture/dt-pack.json": b"{}"})
+        preview = preview_updates(source, self.root, self.data, LOADER_DIR)
+        self.assertIn("Archive Fixture (archive-fixture)", preview)
+        self.assertFalse(self.data.exists())
+        mod = core.import_mod_source(source, self.data)
+        self.assertEqual((mod.root_dir / "dt-pack.json").read_bytes(), b"{}")
+
+        other_data = self.root / "other-library"
+        for members, error in (
+            (
+                {
+                    "Fixture/dt-pack.json": b'{"format":"dirt-town-modpack","schema":1,"mode":"bundle"}',
+                    "Fixture/README.md": b"Modpack",
+                },
+                "Modpacks require their original ZIP",
+            ),
+            (
+                {"loader/main.py": b"# Loader", "runtime/version.dll": b"Test runtime", **_OFFICIAL_MEMBERS},
+                "Bundles require their original ZIP",
+            ),
+        ):
+            with self.subTest(error=error):
+                _write_stored_rar5(source, members)
+                with self.assertRaisesRegex(ValueError, error):
+                    core.import_mod_source(source, other_data)
+                with self.assertRaisesRegex(ValueError, error):
+                    preview_updates(source, self.root, other_data, LOADER_DIR)
+                self.assertFalse(other_data.exists())

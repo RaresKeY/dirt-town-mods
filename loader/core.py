@@ -3721,6 +3721,32 @@ def can_import_direct_archives() -> bool:
     return result.returncode == 0
 
 
+def _require_single_mod_direct_archive(archive: zipfile.ZipFile) -> None:
+    from packs import (
+        MAX_PRESET_JSON_BYTES,
+        PACK_FORMAT,
+        PACK_MANIFEST_FILENAME,
+        _find_zip_pack_prefix,
+        _read_zip_member_bounded,
+    )
+
+    names = set(archive.namelist())
+    if {"loader/main.py", "runtime/version.dll"} <= names:
+        raise ValueError("Bundles require their original ZIP archive")
+    prefix = _find_zip_pack_prefix(archive)
+    if prefix is None:
+        return
+    entry = archive.getinfo(PurePosixPath(*prefix, PACK_MANIFEST_FILENAME).as_posix())
+    if entry.file_size > MAX_PRESET_JSON_BYTES:
+        return
+    try:
+        manifest = json.loads(_read_zip_member_bounded(archive, entry, MAX_PRESET_JSON_BYTES, entry.filename))
+    except (ValueError, RecursionError):
+        return
+    if isinstance(manifest, dict) and manifest.get("format") == PACK_FORMAT:
+        raise ValueError("Modpacks require their original ZIP archive")
+
+
 @contextmanager
 def open_mod_archive_as_zip(source: Path) -> Iterator[Path]:
     """Yield the original ZIP or a temporary ZIP decoded in an isolated process."""
@@ -3770,8 +3796,11 @@ def open_mod_archive_as_zip(source: Path) -> Iterator[Path]:
                 detail = errors.readline(512).decode("utf-8", errors="replace").strip()
                 detail = "".join(char for char in detail if char.isprintable())
                 raise ValueError(f"Cannot decode {source.name}. {detail or 'The archive reader stopped.'}")
-        if not zipfile.is_zipfile(snapshot):
-            raise ValueError("The archive reader produced an invalid ZIP")
+        try:
+            with zipfile.ZipFile(snapshot) as archive:
+                _require_single_mod_direct_archive(archive)
+        except zipfile.BadZipFile as error:
+            raise ValueError("The archive reader produced an invalid ZIP") from error
         yield snapshot
 
 

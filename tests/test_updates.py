@@ -144,25 +144,19 @@ class TestUpdatePreview(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Extract this archive first"):
                     preview_updates(archive, root, root / "data", LOADER_DIR)
 
-    def test_direct_archive_preview_checks_mod_checksums_and_rejects_bundles_and_modpacks(self):
+    def test_direct_archive_preview_checks_mod_checksums(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source, converted = root / "download.rar", root / "converted.zip"
             source.write_bytes(b"archive input")
             payload = {name: data for name, (data, _) in plugin_entries("1.0.0", "a" * 64).items()}
-            cases = (
-                ({**payload, "SHA256SUMS": f"{'0' * 64}  example.dll\n"}, "Archive checksum mismatch for example.dll"),
-                ({**payload, "loader/main.py": "# loader"}, "Bundles require their original ZIP"),
-                ({"wrapper/dt-pack.json": "{}", "wrapper/README.md": "A pack"}, "Modpacks require their original ZIP"),
-            )
+            with zipfile.ZipFile(converted, "w") as archive:
+                for name, content in payload.items():
+                    archive.writestr(name, content)
+                archive.writestr("SHA256SUMS", f"{'0' * 64}  example.dll\n")
             with patch.object(core, "open_mod_archive_as_zip", side_effect=lambda path: nullcontext(converted)):
-                for entries, diagnostic in cases:
-                    with self.subTest(diagnostic=diagnostic):
-                        with zipfile.ZipFile(converted, "w") as archive:
-                            for name, content in entries.items():
-                                archive.writestr(name, content)
-                        with self.assertRaisesRegex(ValueError, diagnostic):
-                            preview_updates(source, root, root / "data", LOADER_DIR)
+                with self.assertRaisesRegex(ValueError, "Archive checksum mismatch for example.dll"):
+                    preview_updates(source, root, root / "data", LOADER_DIR)
             self.assertFalse((root / "data").exists())
 
     def test_rejects_tampered_bundle_and_unsafe_paths(self):
