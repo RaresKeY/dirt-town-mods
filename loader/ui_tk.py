@@ -30,6 +30,7 @@ from core import (
     INGAME_CONTROL_ID,
     MOD_KIND_LABELS,
     MULTIPLAYER_SHORT_LABELS,
+    PRESERVED_FOREIGN_HOST_NAME,
     WINMM_DLL_NAME,
     ComparisonPair,
     GalleryImage,
@@ -58,6 +59,7 @@ from core import (
     filter_unacknowledged_dll_entries,
     format_build_label,
     format_chainload_mods_dir_csv,
+    format_chainload_sources,
     format_game_status,
     format_mod_build_compatibility,
     format_mod_summary,
@@ -219,7 +221,9 @@ def _format_ui_status_line(st: GameStatus) -> str:
         head = f"{format_build_label(st.steam_manifest_build, st.steam_branch)} · Survival Mode"
     base = format_game_status(st)
     tail = base.split(" · ", 1)[1] if " · " in base else ""
-    return f"{head} · {tail}" if tail else head
+    summary = f"{head} · {tail}" if tail else head
+    chainload_sources = format_chainload_sources(st)
+    return f"{summary}\n{chainload_sources}" if chainload_sources else summary
 
 
 def _save_switch_detail(result: dict[str, object]) -> str:
@@ -1989,6 +1993,7 @@ class TkLoaderApp:
         self.overlay_order: list[str] = load_overlay_order(self.data_dir)
         self._selected_mod_id: str | None = None
         self._last_status: GameStatus | None = None
+        self._pending_preserved_chainloads: dict[Path, bool] = {}
         self._selected_mod_configs: list[Path] = []
         self._row_widgets: dict[str, tuple[tk.Frame, tk.Checkbutton, tk.Label, tk.Label]] = {}
         self._row_mp_widgets: dict[str, tuple[tk.Frame, tk.Frame, tk.Label]] = {}
@@ -2494,6 +2499,18 @@ class TkLoaderApp:
             highlightbackground=BORDER, highlightthickness=1, relief="flat",
         ).pack(side="left", fill="x", expand=True, ipady=3)
 
+        self.preserved_chainload_var = tk.BooleanVar(value=True)
+        self.preserved_chainload_check = tk.Checkbutton(
+            self._form_frame, text="Load preserved version.dll", variable=self.preserved_chainload_var,
+            command=self._stage_preserved_chainload, bg=INSTALL_BG, fg=FG, selectcolor=CHECK_BG,
+            activebackground=INSTALL_BG, activeforeground=FG, font=(UI_FONT, 9), anchor="w",
+            bd=0, highlightthickness=0, cursor="hand2",
+        )
+        _TkTooltip(
+            self.preserved_chainload_check,
+            "Clear the checkbox before Apply to keep the original DLL for Uninstall. The backup stays unloaded.",
+        )
+
         self.trust_status_var = tk.StringVar(value="")
         self._trust_row = tk.Frame(self._form_frame, bg=INSTALL_BG)
         tk.Label(self._trust_row, text="Trust warnings", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
@@ -2929,8 +2946,34 @@ class TkLoaderApp:
             self._trust_row.pack(fill="x", pady=(0, 5))
             self._save_set_row.pack(fill="x", pady=(0, 5))
             self._storage_locations_row.pack(fill="x", pady=(0, 5))
+        self._sync_preserved_chainload_control()
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         self._set_profile_row_visible(needs_profile or self._advanced_expanded)
+
+    def _sync_preserved_chainload_control(self) -> None:
+        status = self._last_status
+        if (not self._advanced_expanded or self._inspect_in_flight or status is None
+                or not (status.foreign_host_dll or status.preserved_foreign_host == PRESERVED_FOREIGN_HOST_NAME)):
+            self.preserved_chainload_check.pack_forget()
+            return
+        self.preserved_chainload_var.set(
+            self._pending_preserved_chainloads.get(status.game_dir, status.load_preserved_chainload)
+        )
+        if not self.preserved_chainload_check.winfo_manager():
+            self.preserved_chainload_check.pack(fill="x", pady=(0, 5), before=self._trust_row)
+
+    def _stage_preserved_chainload(self) -> None:
+        status = self._last_status
+        if status is None or not self.preserved_chainload_check.winfo_manager():
+            return
+        game = self._active_game_dir()
+        if game is None or game.resolve() != status.game_dir:
+            return
+        checked = self.preserved_chainload_var.get()
+        if checked == status.load_preserved_chainload:
+            self._pending_preserved_chainloads.pop(status.game_dir, None)
+        else:
+            self._pending_preserved_chainloads[status.game_dir] = checked
 
     def _refresh_row_styles(self) -> None:
         enabled_ids = {m.id for m in self.enabled_mods()}
@@ -3945,6 +3988,7 @@ class TkLoaderApp:
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         if err is not None or st is None:
             self._last_status = None
+            self._sync_preserved_chainload_control()
             self.header_meta_var.set(_format_header_meta(None))
             self.badge_var.set(str(err) if err is not None else "Select folder containing dirttown.exe")
             self.badge_lbl.configure(fg=ERR if err is not None else WARN)
@@ -3954,6 +3998,7 @@ class TkLoaderApp:
             return
 
         self._last_status = st
+        self._sync_preserved_chainload_control()
         self.header_meta_var.set(_format_header_meta(st))
         self.badge_var.set(_format_ui_status_line(st))
         has_err = any(i.severity == "error" for i in st.health_issues)
@@ -4026,6 +4071,7 @@ class TkLoaderApp:
             self._inspect_in_flight = False
             self._initial_refresh_pending = False
             self._last_status = None
+            self._sync_preserved_chainload_control()
             self.header_meta_var.set(_format_header_meta(None))
             self.badge_var.set("Select folder containing dirttown.exe")
             self.badge_lbl.configure(fg=WARN)
@@ -4037,6 +4083,7 @@ class TkLoaderApp:
 
         if async_inspect:
             self._inspect_in_flight = True
+            self._sync_preserved_chainload_control()
             self.badge_var.set("Checking Dirt Town install…")
             self.badge_lbl.configure(fg=MUTED)
             self._set_uninstall_enabled(False)
@@ -5178,7 +5225,8 @@ class TkLoaderApp:
     def on_apply(self, *, switch_saves: bool = False) -> None:
         try:
             self._require_profile_revisions()
-            game = Path(self.game_var.get().strip())
+            game = Path(self.game_var.get().strip()).expanduser().resolve()
+            load_preserved = self._pending_preserved_chainloads.get(game)
             selected = self.enabled_mods()
             raw_chain = self.chainload_var.get().strip()
             chainloads = parse_chainload_csv(raw_chain) if raw_chain else []
@@ -5235,8 +5283,11 @@ class TkLoaderApp:
                 profile_dir=self._typed_profile_dir(),
                 omitted_mod_ids=omitted,
                 expected_profile_exe_sha256=self._profile_exe_sha256,
+                load_preserved_chainload=load_preserved,
                 **({"switch_saves": True} if switch_saves else {}),
             )
+            if load_preserved is not None and self._pending_preserved_chainloads.get(game) == load_preserved:
+                self._pending_preserved_chainloads.pop(game, None)
             names = ", ".join(state["enabled_mods"]) or "none (host only)"
             if state.get("host_dll"):
                 self.append_log(f"Applied version.dll host + mods [{names}] to {game}. Stock dirttown.exe untouched.")
