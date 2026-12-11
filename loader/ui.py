@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 import json
 from pathlib import Path
 import queue
@@ -138,6 +139,7 @@ from core import (
     write_config_text,
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
+from provider_paths import ProviderChoice, load_provider_choices, save_provider_choices
 from saves import SAVE_BACKUP_DIR_NAME, format_bytes
 import library
 import steam
@@ -2261,6 +2263,9 @@ class Window(QMainWindow):
         self._profile_exe_sha256: str | None = None
         self._profile_revision_error: str | None = None
         self.provider_inputs: dict[str, QLineEdit] = {}
+        self._provider_loaded: dict[str, tuple[str, bool]] = {}
+        self._provider_edits: dict[str, str] = {}
+        self._provider_save_errors: dict[str, str] = {}
         self.overlay_order: list[str] = load_overlay_order(self.data_dir)
         self._last_status: GameStatus | None = None
         self._selected_mod_configs: list[Path] = []
@@ -4018,21 +4023,26 @@ class Window(QMainWindow):
         self.rebuild_providers()
 
     def rebuild_providers(self) -> None:
-        for provider_id, field in self.provider_inputs.items():
-            self.prefs.setValue(f"provider/{provider_id}", field.text())
+        self.provider_inputs.clear()
+        self._provider_loaded.clear()
         while self.provider_form.rowCount():
             self.provider_form.removeRow(0)
-        self.provider_inputs.clear()
 
         seen: dict[str, ProviderSpec] = {}
         for mod in self.enabled_mods():
             for spec in mod.providers:
                 seen[spec.id] = spec
+        choices = self._load_provider_choices(seen)
         for spec in seen.values():
-            saved = str(self.prefs.value(f"provider/{spec.id}", ""))
-            entry = QLineEdit(saved)
+            choice = choices[spec.id]
+            self._provider_loaded[spec.id] = (choice.value, choice.legacy)
+            entry = QLineEdit(self._provider_edits.get(spec.id, choice.value))
             entry.setPlaceholderText(f"Select local {spec.filename} ({spec.label})")
-            entry.setToolTip(f"Expected SHA-256: {spec.sha256}\nOfficial source: {spec.source_url}")
+            entry.setProperty("providerHelp", f"Expected SHA-256: {spec.sha256}\nOfficial source: {spec.source_url}")
+            entry.setProperty("providerLoadWarning", choice.warning)
+            self._set_provider_warning(entry, self._provider_save_errors.get(spec.id, choice.warning))
+            entry.textEdited.connect(lambda value, provider_id=spec.id: self._provider_edits.update({provider_id: value}))
+            entry.editingFinished.connect(lambda provider_id=spec.id: self._finish_provider_edit(provider_id))
             pick = QPushButton("Browse")
             pick.setFixedHeight(28)
             pick.setProperty("providerId", spec.id)
@@ -4050,6 +4060,59 @@ class Window(QMainWindow):
         self.provider_box.setVisible(bool(seen))
         if not self._initializing:
             self.refresh_state()
+
+    def _load_provider_choices(self, provider_ids: Collection[str]) -> dict[str, ProviderChoice]:
+        if not provider_ids:
+            return {}
+        legacy = {
+            provider_id: self.prefs.value(key)
+            for provider_id in provider_ids
+            if self.prefs.contains(key := f"provider/{provider_id}")
+        }
+        return load_provider_choices(self.data_dir, provider_ids, qt_legacy=legacy)
+
+    @staticmethod
+    def _set_provider_warning(field: QLineEdit, warning: str) -> None:
+        help_text = field.property("providerHelp")
+        field.setToolTip(f"{warning}\n\n{help_text}" if warning else help_text)
+
+    def _finish_provider_edit(self, provider_id: str, *, from_browse: bool = False) -> None:
+        if self._closing or provider_id not in self.provider_inputs:
+            return
+        field = self.provider_inputs[provider_id]
+        value = field.text().strip()
+        saved, legacy = self._provider_loaded[provider_id]
+        if value != saved or (from_browse and legacy):
+            self._save_provider_paths({provider_id: value})
+        else:
+            self._provider_edits.pop(provider_id, None)
+            if self._provider_save_errors.pop(provider_id, None):
+                self._set_provider_warning(field, field.property("providerLoadWarning"))
+
+    def _save_provider_paths(self, changes: dict[str, str], *, legacy: dict[str, str] | None = None) -> bool:
+        if not changes and not legacy:
+            return True
+        legacy = legacy or {}
+        self._provider_edits.update(changes)
+        try:
+            save_provider_choices(self.data_dir, changes, legacy=legacy)
+        except (ValueError, OSError) as error:
+            warning = f"Could not save provider DLL paths. {error}"
+            for provider_id in changes.keys() | legacy.keys():
+                self._provider_save_errors[provider_id] = warning
+                self._set_provider_warning(self.provider_inputs[provider_id], warning)
+            self.append_log(warning)
+            self._set_status_msg(warning, "warning")
+            return False
+
+        for provider_id, value in (changes | legacy).items():
+            self._provider_edits.pop(provider_id, None)
+            self._provider_save_errors.pop(provider_id, None)
+            self._provider_loaded[provider_id] = (value, False)
+            field = self.provider_inputs[provider_id]
+            field.setProperty("providerLoadWarning", "")
+            self._set_provider_warning(field, "")
+        return True
 
     def create_config_dialog(self) -> ConfigEditorDialog | None:
         mod = self._selected_mod()
@@ -4080,7 +4143,7 @@ class Window(QMainWindow):
         chosen, _ = QFileDialog.getOpenFileName(self, f"Select {filename}", field.text(), "DLL files (*.dll)")
         if chosen:
             field.setText(chosen)
-            self.prefs.setValue(f"provider/{provider_id}", chosen)
+            self._finish_provider_edit(provider_id, from_browse=True)
 
     def _on_game_dir_changed(self) -> None:
         if self._staged_profile is not None:
@@ -4283,12 +4346,36 @@ class Window(QMainWindow):
             self._apply_game_status(None, err)
 
     def _provider_map(self) -> dict[str, Path | None]:
-        out: dict[str, Path | None] = {}
-        for key, edit in self.provider_inputs.items():
-            val = edit.text().strip()
-            self.prefs.setValue(f"provider/{key}", val)
-            out[key] = Path(val) if val else None
-        return out
+        return {
+            provider_id: Path(value) if (value := field.text().strip()) else None
+            for provider_id, field in self.provider_inputs.items()
+        }
+
+    def _provider_paths_for_apply(self, selected: list[ModPackage]) -> tuple[dict[str, Path | None], bool]:
+        paths = self._provider_map()
+        changes: dict[str, str] = {}
+        legacy: dict[str, str] = {}
+        ids = {spec.id for mod in selected for spec in mod.providers} & self.provider_inputs.keys()
+        for provider_id in ids:
+            value = self.provider_inputs[provider_id].text().strip()
+            saved, is_legacy = self._provider_loaded[provider_id]
+            if value != saved:
+                changes[provider_id] = value
+            elif is_legacy:
+                legacy[provider_id] = saved
+        paths_saved = self._save_provider_paths(changes, legacy=legacy)
+
+        # Another loader may have changed a path while this window was open.
+        # Keep explicit edits for deployment even if writing preferences failed.
+        for provider_id, choice in self._load_provider_choices(ids - changes.keys()).items():
+            self._provider_loaded[provider_id] = (choice.value, choice.legacy)
+            self._provider_edits.pop(provider_id, None)
+            field = self.provider_inputs[provider_id]
+            field.setText(choice.value)
+            field.setProperty("providerLoadWarning", choice.warning)
+            self._set_provider_warning(field, self._provider_save_errors.get(provider_id, choice.warning))
+            paths[provider_id] = Path(choice.value) if choice.value else None
+        return paths, paths_saved
 
     def _auto_enable_imported(self, imported: list[ModPackage]) -> None:
         """Persist enabled state + transitive requires closure for newly imported packages."""
@@ -5294,13 +5381,14 @@ class Window(QMainWindow):
             if not self.confirm_untrusted_dlls(entries, "Apply to Steam"):
                 return
             eff_order = self._effective_overlay_order() or None
+            provider_paths, provider_paths_saved = self._provider_paths_for_apply(selected)
             state = deploy_to_steam(
                 game,
                 selected,
                 self.kit_dir,
                 self.data_dir,
                 self.loader_dir,
-                provider_paths=self._provider_map(),
+                provider_paths=provider_paths,
                 chainload_dlls=chainloads,
                 chainload_mods_dirs=iso_dirs or None,
                 overlay_order=eff_order,
@@ -5350,8 +5438,11 @@ class Window(QMainWindow):
             if state.get("skipped_mods"):
                 extra_parts.append(f"{len(state['skipped_mods'])} skipped")
             extra = f" · {' · '.join(extra_parts)}" if extra_parts else ""
-            sev = "warning" if state.get("skipped_mods") else "ok"
-            self._set_status_msg(f"Applied ({len(state['enabled_mods'])} mod(s) active{extra}). Launch via Steam.", sev)
+            sev = "warning" if state.get("skipped_mods") or not provider_paths_saved else "ok"
+            provider_notice = " Provider paths could not be saved." if not provider_paths_saved else ""
+            self._set_status_msg(
+                f"Applied ({len(state['enabled_mods'])} mod(s) active{extra}). Launch via Steam.{provider_notice}", sev,
+            )
         except Exception as err:
             self.append_log(f"Apply failed: {err}")
             self._set_status_msg(f"Apply failed: {err}", "error")
