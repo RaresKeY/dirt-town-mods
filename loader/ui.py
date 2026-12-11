@@ -140,6 +140,7 @@ from core import (
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
 from provider_paths import ProviderChoice, load_provider_choices, save_provider_choices
+import saves
 from saves import SAVE_BACKUP_DIR_NAME, format_bytes
 import library
 import steam
@@ -1822,6 +1823,86 @@ class ConfigEditorDialog(QDialog):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent.resolve())))
 
 
+class MapEditBackupsDialog(QDialog):
+    def __init__(self, profile_dir: Path, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("configDialog")
+        self.setWindowTitle("Map Edit Backups")
+        self.resize(540, 340)
+        self.profile_dir = profile_dir
+
+        layout = QVBoxLayout(self)
+        self.list_widget = QListWidget()
+        self.list_widget.setAccessibleName("Map edit backups")
+        layout.addWidget(self.list_widget, 1)
+
+        self.status_lbl = QLabel("Checking map edit backups…", objectName="dialogStatus")
+        self.status_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.status_lbl.setWordWrap(True)
+        layout.addWidget(self.status_lbl)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.open_folder_btn = QPushButton("Open Folder")
+        self.open_folder_btn.setEnabled(False)
+        self.open_folder_btn.clicked.connect(self.open_selected_folder)
+        buttons.addWidget(self.open_folder_btn)
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+        self.list_widget.currentItemChanged.connect(self._update_open_button)
+        replies: queue.SimpleQueue[tuple[list[saves.MapEditBackupRecord], str | None]] = queue.SimpleQueue()
+        self._replies = replies
+        self._poll = QTimer(self)
+        self._poll.timeout.connect(self._read_scan_result)
+        self.finished.connect(self._poll.stop)
+
+        def scan() -> None:
+            try:
+                replies.put((saves.list_map_edit_backups(profile_dir), None))
+            except Exception as error:
+                replies.put(([], f"Could not check map edit backups. {error}"))
+
+        threading.Thread(target=scan, name="dt-map-edit-backups-qt", daemon=True).start()
+        self._poll.start(30)
+
+    def _read_scan_result(self) -> None:
+        try:
+            records, error = self._replies.get_nowait()
+        except queue.Empty:
+            return
+        self._poll.stop()
+        self.status_lbl.setText(error or ("" if records else "No map edit backups for this profile."))
+        for record in records:
+            name = record.site_name or record.backup_id
+            files = f"{record.file_count} file{'s' if record.file_count != 1 else ''}"
+            item = QListWidgetItem(f"{record.status.capitalize()} · {files} · {name}")
+            item.setData(Qt.ItemDataRole.UserRole, record.backup_id)
+            item.setToolTip(record.backup_id)
+            self.list_widget.addItem(item)
+        if records:
+            self.list_widget.setCurrentRow(0)
+
+    def _update_open_button(self) -> None:
+        self.open_folder_btn.setEnabled(self.list_widget.currentItem() is not None)
+
+    def open_selected_folder(self) -> None:
+        item = self.list_widget.currentItem()
+        if item is None:
+            return
+        try:
+            target = saves.map_edit_backup_folder(self.profile_dir, item.data(Qt.ItemDataRole.UserRole))
+        except (OSError, ValueError) as error:
+            self.status_lbl.setText(f"Could not open this backup folder. {error}")
+            return
+        if QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+            self.status_lbl.clear()
+        else:
+            self.status_lbl.setText("Could not open this backup folder.")
+
+
 class SavesBackupsDialog(QDialog):
     """Dark-themed Dirt Town save-safety, automatic backup, and refused-save recovery dialog."""
 
@@ -1853,6 +1934,7 @@ class SavesBackupsDialog(QDialog):
         self.game_dir = game_dir
         self.profile_dir = profile_dir.expanduser().resolve()
         self.actions_taken: list[str] = []
+        self._map_edit_profile_dir = profile_dir
         self._mode = "game" if focus_game_backups else "loader"
         self._loader_records: list = []
         self._game_records: list = []
@@ -1886,6 +1968,11 @@ class SavesBackupsDialog(QDialog):
         self.game_tab_btn.setFixedHeight(26)
         self.game_tab_btn.clicked.connect(lambda: self.set_mode("game"))
         tab_row.addWidget(self.game_tab_btn)
+
+        self.map_edit_backups_btn = QPushButton("Map Edit Backups…", objectName="mediaTabBtn")
+        self.map_edit_backups_btn.setFixedHeight(26)
+        self.map_edit_backups_btn.clicked.connect(self.open_map_edit_backups)
+        tab_row.addWidget(self.map_edit_backups_btn)
 
         tab_row.addStretch(1)
 
@@ -2085,6 +2172,11 @@ class SavesBackupsDialog(QDialog):
                 self._set_dialog_status(msg, "ok")
         except Exception as err:
             self._set_dialog_status(f"Restore failed: {err}", "error")
+
+    def open_map_edit_backups(self) -> None:
+        dialog = MapEditBackupsDialog(self._map_edit_profile_dir, self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def open_saves_folder(self) -> None:
         target = self.profile_dir / "saves"
