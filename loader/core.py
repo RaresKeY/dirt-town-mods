@@ -5612,21 +5612,21 @@ def _winmm_companion_stat(root: Path, relative: PurePosixPath) -> os.stat_result
     return info
 
 
-def _recorded_winmm_companion_digests(state: dict[str, Any]) -> dict[str, str]:
-    digests = state.get("winmm_companion_sha256")
+def _recorded_file_digests(state: dict[str, Any], field: str) -> dict[str, str]:
+    digests = state.get(field)
     if not isinstance(digests, dict):
         return {}
     return {name: digest for name, digest in digests.items()
             if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)}
 
 
-def _matches_winmm_companion(
-    path: Path, info: os.stat_result, fingerprint: object, digest: str | None,
+def _matches_deployed_file(
+    path: Path, info: os.stat_result, fingerprint: object, digest: str | None, *, tag: str,
 ) -> bool:
     if digest is not None:
         return sha256_file(path) == digest
     return (isinstance(fingerprint, list) and len(fingerprint) == 7
-            and isinstance(fingerprint[6], str) and fingerprint[6].startswith("winmm_companion|")
+            and isinstance(fingerprint[6], str) and fingerprint[6].startswith(f"{tag}|")
             and fingerprint[3:6] == [info.st_size, info.st_mtime_ns, info.st_ino])
 
 
@@ -5636,7 +5636,7 @@ def _should_copy_winmm_companion(
 ) -> bool:
     installed = _winmm_companion_stat(game, relative)
     destination = game / relative
-    if installed is None or _matches_winmm_companion(destination, installed, fingerprint, digest):
+    if installed is None or _matches_deployed_file(destination, installed, fingerprint, digest, tag="winmm_companion"):
         return True
     if source.stat().st_size == installed.st_size and (source_digest or sha256_file(source)) == sha256_file(destination):
         return False
@@ -5654,7 +5654,54 @@ def _remove_winmm_companions(
             if info is None:
                 continue
             path = game / relative
-            owned = _matches_winmm_companion(path, info, fingerprints.get(name), digests.get(name))
+            owned = _matches_deployed_file(path, info, fingerprints.get(name), digests.get(name), tag="winmm_companion")
+        except (OSError, ValueError):
+            preserved.append(name)
+            continue
+        if owned:
+            _deployment_unlink(path)
+        else:
+            preserved.append(name)
+    return preserved
+
+
+def _proxy_version_alias_stat(game: Path, name: str) -> os.stat_result | None:
+    mod_id = name.removeprefix("dt_chainload_").removesuffix(".dll")
+    if not ID_PATTERN.fullmatch(mod_id) or _proxy_version_target_name(mod_id) != name:
+        raise ValueError(f"Invalid managed version proxy alias: {name!r}")
+    if any(path.name.lower() == name and path.name != name for path in game.iterdir()):
+        raise ValueError(f"An unmanaged file with different casing already occupies {name}.")
+    try:
+        info = _local_source_info(game / name)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Expected a regular version proxy alias at {game / name}.")
+    return info
+
+
+def _require_proxy_version_destination(
+    game: Path, name: str, previous: set[str], fingerprints: dict[str, Any], digests: dict[str, str],
+) -> None:
+    info = _proxy_version_alias_stat(game, name)
+    if info is not None and (
+        name not in previous
+        or not _matches_deployed_file(game / name, info, fingerprints.get(name), digests.get(name), tag="proxy_version")
+    ):
+        raise ValueError(f"An unmanaged file or changed version proxy already occupies {name}.")
+
+
+def _remove_proxy_version_aliases(
+    game: Path, names: Iterable[str], fingerprints: dict[str, Any], digests: dict[str, str],
+) -> list[str]:
+    preserved: list[str] = []
+    for name in sorted(names):
+        try:
+            info = _proxy_version_alias_stat(game, name)
+            if info is None:
+                continue
+            path = game / name
+            owned = _matches_deployed_file(path, info, fingerprints.get(name), digests.get(name), tag="proxy_version")
         except (OSError, ValueError):
             preserved.append(name)
             continue
@@ -5901,6 +5948,7 @@ def deploy_to_steam(
         prev_native_dir_name = "mods"
         prev_providers: set[str] = set()
         prev_proxy_version_dlls: set[str] = set()
+        prev_proxy_version_digests: dict[str, str] = {}
         prev_managed_iso_dirs: set[str] = set()
         prev_winmm_files: list[str] = []
         prev_winmm_digests: dict[str, str] = {}
@@ -5929,9 +5977,10 @@ def deploy_to_steam(
                     prev_native_dir_name = nmd
                 prev_providers = set(old.get("managed_providers", []))
                 prev_proxy_version_dlls = {d for d in old.get("managed_proxy_version_dlls", []) if isinstance(d, str)}
+                prev_proxy_version_digests = _recorded_file_digests(old, "proxy_version_alias_sha256")
                 prev_managed_iso_dirs = {d for d in old.get("managed_isolated_mods_dirs", []) if isinstance(d, str)}
                 prev_winmm_files = [f for f in old.get("managed_winmm_files", []) if isinstance(f, str)]
-                prev_winmm_digests = _recorded_winmm_companion_digests(old)
+                prev_winmm_digests = _recorded_file_digests(old, "winmm_companion_sha256")
                 prev_overlays = {o for o in old.get("managed_overlays", []) if isinstance(o, str)}
                 prev_community_mods = {c for c in old.get("managed_community_mods", []) if isinstance(c, str)}
                 prev_official_mods = {o for o in old.get("managed_official_mods", []) if isinstance(o, str)}
@@ -6086,6 +6135,7 @@ def deploy_to_steam(
 
         # Pre-validate proxy DLLs, community DLLs, winmm companions, providers, and shader packs BEFORE mutating game_dir.
         proxy_version_payloads: list[tuple[str, Path, str]] = []  # (target_dll_name, src_path, sha256)
+        new_proxy_version_dlls: set[str] = set()
         for pmod in proxy_version_mods:
             dll_rel = _safe_relpath(str(pmod.deploy_meta.get("dll_rel", HOST_DLL_NAME)))
             src_dll = pmod.root_dir / dll_rel
@@ -6097,10 +6147,12 @@ def deploy_to_steam(
                 )
             p_sha = sha256_file(src_dll) if full_verify else cached_sha256_file(src_dll, now_ns=now_ns)
             target_name = _proxy_version_target_name(pmod.id)
-            target = game_dir / target_name
-            if pmod.source_format == "chainload_dll_override" and target_name not in prev_proxy_version_dlls:
-                if target.exists() or target.is_symlink():
-                    raise ValueError(f"An unmanaged file already occupies {target_name}. Rename the mod ZIP and import it again.")
+            if target_name in new_proxy_version_dlls:
+                raise ValueError(f"Multiple selected version proxies target {target_name}.")
+            new_proxy_version_dlls.add(target_name)
+            _require_proxy_version_destination(
+                game_dir, target_name, prev_proxy_version_dlls, prev_deployed_fps, prev_proxy_version_digests,
+            )
             proxy_version_payloads.append((target_name, src_dll, p_sha))
 
         proxy_winmm_payload: tuple[Path, str, list[tuple[PurePosixPath, Path, object, str | None]]] | None = None
@@ -6651,16 +6703,20 @@ def deploy_to_steam(
                 _deployment_unlink(sp)
 
         # 2. Deploy proxy_version DLLs (`dt_chainload_<id>.dll`) and remove stale ones.
-        new_proxy_version_dlls = {name for name, _, _ in proxy_version_payloads}
-        for stale_dll in prev_proxy_version_dlls - new_proxy_version_dlls:
-            if preserved_foreign_host and stale_dll.lower() == preserved_foreign_host.lower():
-                continue
-            sp = game_dir / stale_dll
-            if sp.is_file() and not sp.is_symlink():
-                _deployment_unlink(sp)
-        for target_dll_name, src_dll, _ in proxy_version_payloads:
+        preserved_proxy_aliases = _remove_proxy_version_aliases(
+            game_dir, (name for name in prev_proxy_version_dlls - new_proxy_version_dlls
+                       if not preserved_foreign_host or name.lower() != preserved_foreign_host.lower()),
+            prev_deployed_fps, prev_proxy_version_digests,
+        )
+        warnings.extend(f"Preserved version proxy alias {name!r} because its ownership could not be verified."
+                        for name in preserved_proxy_aliases)
+        new_proxy_version_digests: dict[str, str] = {}
+        for target_dll_name, src_dll, payload_digest in proxy_version_payloads:
+            _require_proxy_version_destination(
+                game_dir, target_dll_name, prev_proxy_version_dlls, prev_deployed_fps, prev_proxy_version_digests,
+            )
             dst_dll = game_dir / target_dll_name
-            _copy_file_incremental(
+            copied = _copy_file_incremental(
                 src_dll,
                 dst_dll,
                 target_dll_name,
@@ -6669,6 +6725,9 @@ def deploy_to_steam(
                 full_verify=full_verify,
                 tag="proxy_version",
             )
+            if (copied or prev_proxy_version_digests.get(target_dll_name) == payload_digest
+                    or sha256_file(dst_dll) == payload_digest):
+                new_proxy_version_digests[target_dll_name] = payload_digest
 
         # 3. Deploy proxy_winmm DLL + tracked companion files and clean stale ones.
         new_winmm_files: list[str] = []
@@ -7193,6 +7252,8 @@ def deploy_to_steam(
         }
         if effective_profile_dir is not None:
             state["profile_dir"] = str(effective_profile_dir)
+        if new_proxy_version_digests:
+            state["proxy_version_alias_sha256"] = new_proxy_version_digests
         if new_winmm_digests:
             state["winmm_companion_sha256"] = new_winmm_digests
         recent_additions = _latest_added_mods(old if isinstance(old, dict) else {}, all_enabled_ordered, effective_profile_dir)
@@ -7274,6 +7335,7 @@ def uninstall_from_steam(
         state_path = game_dir / STATE_FILENAME
         saved_meta: dict[str, Any] = {}
         saved_deployed_fps: dict[str, Any] = {}
+        saved_proxy_version_digests: dict[str, str] = {}
         saved_winmm_digests: dict[str, str] = {}
         managed_mods: list[str] = []
         managed_native_mods: list[str] = []
@@ -7295,7 +7357,8 @@ def uninstall_from_steam(
                     saved_meta = meta
                 if isinstance(meta.get("deployed_fingerprints"), dict):
                     saved_deployed_fps = meta["deployed_fingerprints"]
-                saved_winmm_digests = _recorded_winmm_companion_digests(meta)
+                saved_proxy_version_digests = _recorded_file_digests(meta, "proxy_version_alias_sha256")
+                saved_winmm_digests = _recorded_file_digests(meta, "winmm_companion_sha256")
                 managed_mods = [m for m in meta.get("managed_mods", []) if isinstance(m, str)]
                 managed_native_mods = [m for m in meta.get("managed_native_mods", managed_mods) if isinstance(m, str)]
                 managed_providers = [p for p in meta.get("managed_providers", []) if isinstance(p, str)]
@@ -7469,7 +7532,6 @@ def uninstall_from_steam(
             EXE_HASH_CACHE_FILENAME,
             EXE_HASH_CACHE_FILENAME + ".tmp",
             *managed_providers,
-            *managed_proxy_version_dlls,
         ):
             try:
                 rel = _safe_relpath(fname)
@@ -7478,6 +7540,12 @@ def uninstall_from_steam(
             target = game_dir / rel
             if target.is_file() and not target.is_symlink():
                 target.unlink()
+
+        preserved_proxy_aliases = _remove_proxy_version_aliases(
+            game_dir, (name for name in managed_proxy_version_dlls
+                       if not preserved_foreign_host or name.lower() != preserved_foreign_host.lower()),
+            saved_deployed_fps, saved_proxy_version_digests,
+        )
 
         # Remove managed winmm.dll + companion files and restore preserved foreign winmm.dll if any.
         winmm = game_dir / WINMM_DLL_NAME
@@ -7584,6 +7652,7 @@ def uninstall_from_steam(
         "restored_foreign_host": restored_foreign_host,
         "restored_foreign_winmm": restored_foreign_winmm,
         "preserved_winmm_companions": preserved_winmm_companions,
+        "preserved_proxy_version_aliases": preserved_proxy_aliases,
         "removed_self_chainload_host": removed_self_chainload_host,
         "save_backup_id": save_backup_id,
         "restored_vanilla_saves": restored_vanilla_saves,

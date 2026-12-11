@@ -86,6 +86,9 @@ class TestDeployPreflight(unittest.TestCase):
             **entries,
         })
 
+    def _version_proxy(self, name: str = "example-proxy", marker: bytes = b"version proxy") -> core.ModPackage:
+        return self._package(name, {"version.dll": make_synthetic_win64_dll(marker)})
+
     def _apply(self, *mods: core.ModPackage, **options):
         return core.deploy_to_steam(
             self.game, list(mods), self.kit, self.data, LOADER_DIR,
@@ -169,6 +172,131 @@ class TestDeployPreflight(unittest.TestCase):
         external_before = _image(other.parent)
         self._expect_no_writes("Expected a regular installation directory", package)
         self.assertEqual(_image(other.parent), external_before)
+
+    def test_unmanaged_version_proxy_alias_stops_apply_before_writes(self) -> None:
+        package = self._version_proxy()
+        name = core._proxy_version_target_name(package.id)
+        user_file = (package.root_dir / "version.dll").read_bytes()
+        existing = _write(self.game, name, user_file)
+        self._expect_no_writes("An unmanaged file", package)
+        state = self._apply(chainload_dlls=[name])
+        self.assertEqual(state["managed_proxy_version_dlls"], [])
+        core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertEqual(existing.read_bytes(), user_file)
+
+    def test_version_proxy_rejects_case_alias_and_duplicate_generated_target(self) -> None:
+        package = self._version_proxy("version")
+        other = self._version_proxy("mod_version")
+        name = core._proxy_version_target_name(package.id)
+        duplicate = _write(self.game, name.upper(), b"unmanaged file")
+        self._expect_no_writes("different casing", package)
+        duplicate.unlink()
+        self.assertEqual(name, core._proxy_version_target_name(other.id))
+        self._expect_no_writes("Multiple selected version proxies target", package, other)
+
+    def test_version_proxy_can_update_owned_legacy_alias_then_remove_it(self) -> None:
+        package = self._version_proxy()
+        name = core._proxy_version_target_name(package.id)
+        state = self._apply(package)
+        self.assertIn(name, state.pop("proxy_version_alias_sha256"))
+        (self.game / core.STATE_FILENAME).write_text(json.dumps(state), encoding="utf-8")
+
+        updated = self._version_proxy(marker=b"replacement version proxy")
+        updated_state = self._apply(updated)
+        alias = self.game / name
+        self.assertEqual(alias.read_bytes(), (updated.root_dir / "version.dll").read_bytes())
+        self.assertEqual(updated_state["proxy_version_alias_sha256"][name], sha256_file(alias))
+        self._apply()
+        self.assertFalse(alias.exists())
+
+    def test_edited_version_proxy_alias_is_preserved_even_with_same_fingerprint(self) -> None:
+        import main as cli
+
+        package = self._version_proxy()
+        name = core._proxy_version_target_name(package.id)
+        for cleanup in ("Apply", "Uninstall"):
+            with self.subTest(cleanup=cleanup):
+                self._apply(package)
+                alias = self.game / name
+                before = alias.stat()
+                edited = alias.read_bytes()[:-1] + b"!"
+                alias.write_bytes(edited)
+                os.utime(alias, ns=(before.st_atime_ns, before.st_mtime_ns))
+                after = alias.stat()
+                self.assertEqual((after.st_size, after.st_mtime_ns, after.st_ino),
+                                 (before.st_size, before.st_mtime_ns, before.st_ino))
+                self._expect_no_writes("changed version proxy", package)
+                warning = f"Preserved version proxy alias {name!r} because its ownership could not be verified."
+                if cleanup == "Apply":
+                    state = self._apply()
+                    self.assertIn(warning, state["warnings"])
+                    self.assertEqual(state["managed_proxy_version_dlls"], [])
+                    self.assertIn(f'"{name}" = false', (self.game / core.CONFIG_FILENAME).read_text(encoding="utf-8"))
+                else:
+                    output = StringIO()
+                    with redirect_stdout(output):
+                        exit_code = cli.main(["--data", str(self.data), "uninstall", "--game", str(self.game),
+                                              "--profile-dir", str(self.profile), "--no-save-backup"])
+                    self.assertEqual(exit_code, 0)
+                    self.assertIn(warning, output.getvalue())
+                self.assertEqual(alias.read_bytes(), edited)
+                alias.unlink()
+
+    def test_version_proxy_preserves_unverifiable_legacy_and_reserved_aliases(self) -> None:
+        package = self._version_proxy()
+        name = core._proxy_version_target_name(package.id)
+        state = self._apply(package)
+        state.pop("proxy_version_alias_sha256")
+        state.pop("deployed_fingerprints")
+        preserved = core.PRESERVED_FOREIGN_HOST_NAME
+        state["managed_proxy_version_dlls"].extend([preserved, "manual.dll"])
+        _write(self.game, preserved, b"unrelated primary backup")
+        _write(self.game, "manual.dll", b"unrelated manual file")
+        (self.game / core.STATE_FILENAME).write_text(json.dumps(state), encoding="utf-8")
+        self._expect_no_writes("unmanaged file", package)
+        result = core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertEqual(set(result["preserved_proxy_version_aliases"]), {name, preserved, "manual.dll"})
+        self.assertEqual((self.game / name).read_bytes(), (package.root_dir / "version.dll").read_bytes())
+        self.assertEqual((self.game / preserved).read_bytes(), b"unrelated primary backup")
+        self.assertEqual((self.game / "manual.dll").read_bytes(), b"unrelated manual file")
+
+    def test_version_proxy_rechecks_destination_before_copy(self) -> None:
+        package = self._version_proxy()
+        name = core._proxy_version_target_name(package.id)
+        write = core.atomic_write
+
+        def put_user_file_during_apply(path, payload):
+            write(path, payload)
+            if path == self.game / "version.dll":
+                _write(self.game, name, b"manually added alias during Apply")
+
+        with patch.object(core, "atomic_write", side_effect=put_user_file_during_apply):
+            with self.assertRaisesRegex(ValueError, "An unmanaged file"):
+                self._apply(package)
+        self.assertEqual((self.game / name).read_bytes(), b"manually added alias during Apply")
+        self.assertFalse((self.game / "version.dll").exists())
+        self.assertFalse((self.game / core.STATE_FILENAME).exists())
+
+    def test_version_proxy_receipt_keeps_ownership_after_apply_rollback(self) -> None:
+        original = self._version_proxy()
+        name = core._proxy_version_target_name(original.id)
+        alias = self.game / name
+        self._apply(original)
+        original_bytes = alias.read_bytes()
+        updated = self._version_proxy(marker=b"replacement")
+        write = core.atomic_write
+
+        def fail_at_receipt(path, payload):
+            write(path, payload)
+            if path == self.game / core.STATE_FILENAME:
+                raise OSError("simulated version proxy receipt failure")
+
+        with patch.object(core, "atomic_write", side_effect=fail_at_receipt):
+            with self.assertRaisesRegex(OSError, "simulated version proxy receipt failure"):
+                self._apply(updated)
+        self.assertEqual(alias.read_bytes(), original_bytes)
+        self._apply(updated)
+        self.assertEqual(alias.read_bytes(), (updated.root_dir / "version.dll").read_bytes())
 
     def test_unmanaged_winmm_companion_conflict_stops_apply_before_writes(self) -> None:
         package = self._winmm({"mod_tools/settings.ini": "package settings"})
