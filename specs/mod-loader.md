@@ -286,6 +286,12 @@ effect remains unverified. The report covers static audited sites. Runtime
 conditions, dynamic hooks, and foreign chainloads can change what loads.
 The runtime host still validates actual writes and controls initialization.
 
+Regenerate the catalog with
+`scripts/verify_plugin_offsets.py --write-hook-catalog loader/native-hook-catalog.json`
+using `--release-tag` and `--release-dist` for the checksummed release and
+one `--exe` for each exact supported executable. The catalog stores site
+ranges and signatures. Keep the stock executables out of the loader.
+
 ### Installed mod inventory
 
 Run `installed-mods --game <folder>` to inspect game mod folders, non-stock

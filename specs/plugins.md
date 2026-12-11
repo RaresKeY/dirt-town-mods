@@ -110,7 +110,7 @@ Every mod under `mods/<slug>/` is an independent Win64 freestanding PE DLL (`ker
 - Two headless Public launches with the combined DLL stopped at a Proton
   PlugPlay service failure before the host opened its log. A later
   isolated Wine `--version` run on an exact Public `27184849` copy initialized
-  the published v0.6.8 host, Core Optimizations, and Multiplayer Optimizations.
+  the host, Core Optimizations, and Multiplayer Optimizations shipped with v0.6.8.
   The integrated Gen-1 AVX2+FMA hooks activated and the retained standalone Tow
   plugin was skipped because it conflicts with Core. Loaded tow and winch
   scenes, controlled timing, save/reload, native Windows D3D12 gameplay, and
