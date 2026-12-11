@@ -6963,6 +6963,7 @@ void on_mod_settings_ui(float row_height, void*) {
         cstr_append(g_ui_tmp, sizeof(g_ui_tmp), cur_sw.name);
         const UiVec2 row3_lbl = g_ui_cursor();
         g_ui_draw_label(0, {row3_lbl.x, row3_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
+        if (g_ui_dummy) g_ui_dummy({0.0f, 0.0f});
         if (g_ui_set_cursor) g_ui_set_cursor({row3_origin.x, row3_origin.y + line_h});
 
         // Row 3b: Custom RGB Sliders + Live Preview + Paid Custom Paint ($200) + Reset Stock
@@ -6999,8 +7000,6 @@ void on_mod_settings_ui(float row_height, void*) {
         if (save_sidecar_to_disk(g_active_site_hash)) set_toast("Saved vehicle sidecar");
     }
 
-    // Row 4: S70 Control Layout Selector + Spatial SFX Volume Trim & Mute (persisted in settings.vehicle_framework.toml)
-    const UiVec2 row4_origin = g_ui_cursor();
     load_sfx_config_once();
     bool cfg_dirty = false;
     static constexpr const char* kLayoutLabels[5] = {
@@ -7015,62 +7014,55 @@ void on_mod_settings_ui(float row_height, void*) {
         g_vf_bindings.apply_layout_preset(static_cast<dt_vf::SkidControlLayout>(g_skid_layout_pref));
         cfg_dirty = true;
     }
-    g_ui_same_line(0.0f, unit * 0.35f);
-    if (g_ui_paper_button("SFX -10%###vf_svdn", 0u, 0u, 0.80f, nullptr)) {
-        g_sfx_volume_pct = (g_sfx_volume_pct > 10u) ? (g_sfx_volume_pct - 10u) : 0u;
-        cfg_dirty = true;
-    }
-    g_ui_same_line(0.0f, unit * 0.30f);
-    if (g_ui_paper_button("SFX +10%###vf_svup", 0u, 0u, 0.80f, nullptr)) {
-        g_sfx_volume_pct = (g_sfx_volume_pct + 10u <= 150u) ? (g_sfx_volume_pct + 10u) : 150u;
-        cfg_dirty = true;
-    }
-    g_ui_same_line(0.0f, unit * 0.30f);
-    const char* sfx_mute_lbl = g_sfx_muted ? "SFX: MUTED###vf_smute" : "SFX: ACTIVE###vf_smute";
-    if (g_ui_paper_button(sfx_mute_lbl, 0u, g_sfx_muted ? 1u : 0u, 0.80f, nullptr)) {
-        g_sfx_muted = !g_sfx_muted;
-        cfg_dirty = true;
-    }
-    g_ui_same_line(0.0f, unit * 0.45f);
-    g_ui_tmp[0] = '\0';
-    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "SFX ");
-    append_u32(g_ui_tmp, sizeof(g_ui_tmp), g_sfx_volume_pct > 150u ? 150u : g_sfx_volume_pct);
-    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "%");
-    const UiVec2 row4_lbl = g_ui_cursor();
-    g_ui_draw_label(0, {row4_lbl.x, row4_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
-    if (g_ui_set_cursor) g_ui_set_cursor({row4_origin.x, row4_origin.y + line_h});
 
-    // Row 5: Embedded Vehicle Engine Volume Trim & Mute + Toast Readout (persisted in settings.vehicle_framework.toml)
-    const UiVec2 row5_origin = g_ui_cursor();
-    if (g_ui_paper_button("Engine -10%###vf_evdn", 0u, 0u, 0.80f, nullptr)) {
-        g_eng_volume_pct = (g_eng_volume_pct > 10u) ? (g_eng_volume_pct - 10u) : 0u;
-        cfg_dirty = true;
-    }
-    g_ui_same_line(0.0f, unit * 0.30f);
-    if (g_ui_paper_button("Engine +10%###vf_evup", 0u, 0u, 0.80f, nullptr)) {
-        g_eng_volume_pct = (g_eng_volume_pct + 10u <= 150u) ? (g_eng_volume_pct + 10u) : 150u;
-        cfg_dirty = true;
-    }
-    g_ui_same_line(0.0f, unit * 0.30f);
-    const char* eng_mute_lbl = g_eng_muted ? "Engine: MUTED###vf_emute" : "Engine: ACTIVE###vf_emute";
-    if (g_ui_paper_button(eng_mute_lbl, 0u, g_eng_muted ? 1u : 0u, 0.80f, nullptr)) {
-        g_eng_muted = !g_eng_muted;
-        cfg_dirty = true;
-    }
-    g_ui_same_line(0.0f, unit * 0.45f);
-    g_ui_tmp[0] = '\0';
-    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "Engine ");
-    append_u32(g_ui_tmp, sizeof(g_ui_tmp), g_eng_volume_pct > 150u ? 150u : g_eng_volume_pct);
-    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "% (Voices ");
-    append_u32(g_ui_tmp, sizeof(g_ui_tmp), g_vf_engine_pool.count_in_use_voices());
-    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), ")");
+    const auto volume_row = [&](const char* name, const char* down, const char* up,
+                                const char* mute, const char* unmute,
+                                uint32_t& volume, bool& muted, bool engine) {
+        const UiVec2 origin = g_ui_cursor();
+        g_ui_tmp[0] = '\0';
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), name);
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " ");
+        append_u32(g_ui_tmp, sizeof(g_ui_tmp), volume);
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "%");
+        if (muted) cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " (muted)");
+        if (engine) {
+            cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " / ");
+            append_u32(g_ui_tmp, sizeof(g_ui_tmp), g_vf_engine_pool.count_in_use_voices());
+            cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " voices");
+        }
+        g_ui_draw_label(0, {origin.x, origin.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
+        if (g_ui_dummy) {
+            g_ui_dummy({unit * 17.0f, unit * 1.40f});
+            g_ui_same_line(0.0f, unit * 0.35f);
+        } else if (g_ui_set_cursor) {
+            g_ui_set_cursor({origin.x + unit * 17.0f, origin.y});
+        }
+        if (g_ui_paper_button(down, 0u, 0u, 0.80f, nullptr)) {
+            volume = (volume > 10u) ? (volume - 10u) : 0u;
+            cfg_dirty = true;
+        }
+        g_ui_same_line(0.0f, unit * 0.30f);
+        if (g_ui_paper_button(up, 0u, 0u, 0.80f, nullptr)) {
+            volume = (volume + 10u <= 150u) ? (volume + 10u) : 150u;
+            cfg_dirty = true;
+        }
+        g_ui_same_line(0.0f, unit * 0.30f);
+        if (g_ui_paper_button(muted ? unmute : mute, 0u, muted ? 1u : 0u, 0.80f, nullptr)) {
+            muted = !muted;
+            cfg_dirty = true;
+        }
+        if (g_ui_set_cursor) g_ui_set_cursor({origin.x, origin.y + line_h});
+    };
+    volume_row("SFX", "-10%###vf_svdn", "+10%###vf_svup", "Mute###vf_smute", "Unmute###vf_smute",
+        g_sfx_volume_pct, g_sfx_muted, false);
+    volume_row("Engine", "-10%###vf_evdn", "+10%###vf_evup", "Mute###vf_emute", "Unmute###vf_emute",
+        g_eng_volume_pct, g_eng_muted, true);
+
     if (g_toast_timer_s > 0.0f && g_toast_msg[0] != '\0') {
-        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "  |  ");
-        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), g_toast_msg);
+        const UiVec2 origin = g_ui_cursor();
+        g_ui_draw_label(0, {origin.x, origin.y + unit * 0.25f}, g_toast_msg, 0.0f, 0);
+        if (g_ui_set_cursor) g_ui_set_cursor({origin.x, origin.y + line_h});
     }
-    const UiVec2 row5_lbl = g_ui_cursor();
-    g_ui_draw_label(0, {row5_lbl.x, row5_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
-    if (g_ui_set_cursor) g_ui_set_cursor({row5_origin.x, row5_origin.y + line_h});
     if (g_ui_dummy) g_ui_dummy({1.0f, unit * 0.25f});
     if (cfg_dirty) save_sfx_config();
 }

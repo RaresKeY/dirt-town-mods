@@ -260,7 +260,12 @@ lets loaders coexist. Each foreign loader still needs its own build support.
   versions, game build compatibility, and available checksums before the
   player approves an update. Preserve profiles, configs, and third-party mods.
 
-## Qualification Limits
+## Verification
+
+Run automated desktop loader checks offscreen. Use Qt's offscreen platform or
+a private virtual display for Qt and a private virtual display for Tk. Capture
+screenshots from the test display so test windows stay off the user's desktop.
+
 - Linux CI covers unit tests, freestanding `version.dll` + `dlss.dll` Win64 PE compilation/link verification, and hygiene audit.
 - Windows CI builds the portable Windows x64 ZIP with `runtime/version.dll`, audits it for zero nested archives/leaks, extracts it into a path containing spaces with host Python stripped from `PATH`, and passes `Start Loader.cmd --smoke-test` (live `tkinter` window creation) + CLI commands.
 - Live NVIDIA D3D12 gameplay testing on native Windows is planned. [Roadmap](../ROADMAP.md)

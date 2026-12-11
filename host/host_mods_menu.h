@@ -751,32 +751,29 @@ inline void draw_mods_tab_content(
         const float pad = unit * 0.40f;
         const float inner_w = width - pad * 2.0f;
         const float step = unit * 1.16f;
-        const size_t l1 = layout_wrapped_text(ui, nullptr, 0.0f, 0.0f, inner_w, step, 0u, st.detail_line1, unit, 2u);
-        const size_t l2 = layout_wrapped_text(ui, nullptr, 0.0f, 0.0f, inner_w, step, 0u, st.detail_line2, unit, 2u);
-        const size_t l3 = st.detail_line3[0]
-            ? layout_wrapped_text(ui, nullptr, 0.0f, 0.0f, inner_w, step, 0u, st.detail_line3, unit, 2u)
-            : 0u;
-        const size_t l4 = (dsev > 0u && st.detail_line4[0])
-            ? layout_wrapped_text(ui, nullptr, 0.0f, 0.0f, inner_w, step, 0u, st.detail_line4, unit, 2u)
-            : 0u;
-        const float box_h = static_cast<float>(l1 + l2 + l3 + l4) * step + unit * 0.56f;
+        constexpr size_t max_lines = 2u;
+        const float box_h = static_cast<float>(4u * max_lines) * step + unit * 0.56f;
         if (dl && ui.add_rect_filled && ui.add_rect && ui.add_text) {
             ui.add_rect_filled(dl, dp, {dp.x + width, dp.y + box_h}, abgr(232, 224, 200, 155), 3.0f, 0);
             ui.add_rect(dl, dp, {dp.x + width, dp.y + box_h}, abgr(132, 118, 96, 150), 3.0f, 1.0f, 0);
             float ty = dp.y + unit * 0.28f;
-            layout_wrapped_text(ui, dl, dp.x + pad, ty, inner_w, step, abgr(36, 30, 24, 255), st.detail_line1, unit, 2u);
+            const size_t l1 = layout_wrapped_text(ui, dl, dp.x + pad, ty, inner_w, step,
+                abgr(36, 30, 24, 255), st.detail_line1, unit, max_lines);
             ty += static_cast<float>(l1) * step;
             const uint32_t l2_col = (dr.skip_reason == dt_host::SkipReason::MissingProvider)
                 ? abgr(148, 62, 8, 255)
                 : abgr(92, 82, 68, 255);
-            layout_wrapped_text(ui, dl, dp.x + pad, ty, inner_w, step, l2_col, st.detail_line2, unit, 2u);
-            if (l3 > 0u) {
-                ty += static_cast<float>(l2) * step;
-                layout_wrapped_text(ui, dl, dp.x + pad, ty, inner_w, step, abgr(72, 76, 84, 255), st.detail_line3, unit, 2u);
+            const size_t l2 = layout_wrapped_text(ui, dl, dp.x + pad, ty, inner_w, step,
+                l2_col, st.detail_line2, unit, max_lines);
+            ty += static_cast<float>(l2) * step;
+            if (st.detail_line3[0]) {
+                const size_t l3 = layout_wrapped_text(ui, dl, dp.x + pad, ty, inner_w, step,
+                    abgr(72, 76, 84, 255), st.detail_line3, unit, max_lines);
+                ty += static_cast<float>(l3) * step;
             }
-            if (l4 > 0u) {
-                ty += static_cast<float>(l3 > 0u ? l3 : l2) * step;
-                layout_wrapped_text(ui, dl, dp.x + pad, ty, inner_w, step, abgr(168, 30, 20, 255), st.detail_line4, unit, 2u);
+            if (dsev > 0u && st.detail_line4[0]) {
+                layout_wrapped_text(ui, dl, dp.x + pad, ty, inner_w, step,
+                    abgr(168, 30, 20, 255), st.detail_line4, unit, max_lines);
             }
         } else if (ui.draw_label) {
             ui.draw_label(0, {dp.x, dp.y + unit * 0.2f}, st.detail_line1, width, 0);
@@ -979,16 +976,17 @@ inline void draw_chainload_tab_content(
     const float pad = unit * 0.40f;
     const float inner_w = width - pad * 2.0f;
     const float step = unit * 1.16f;
-    const size_t l1 = layout_wrapped_text(ui, nullptr, 0.0f, 0.0f, inner_w, step, 0u, st.detail_line1, unit, 2u);
-    const size_t l2 = layout_wrapped_text(ui, nullptr, 0.0f, 0.0f, inner_w, step, 0u, st.detail_line2, unit, 2u);
-    const float box_h = static_cast<float>(l1 + l2) * step + unit * 0.54f;
+    constexpr size_t max_lines = 2u;
+    const float box_h = static_cast<float>(2u * max_lines) * step + unit * 0.54f;
     if (dl && ui.add_rect_filled && ui.add_rect && ui.add_text) {
         ui.add_rect_filled(dl, dp, {dp.x + width, dp.y + box_h}, abgr(232, 224, 200, 155), 3.0f, 0);
         ui.add_rect(dl, dp, {dp.x + width, dp.y + box_h}, abgr(132, 118, 96, 150), 3.0f, 1.0f, 0);
         float ty = dp.y + unit * 0.28f;
-        layout_wrapped_text(ui, dl, dp.x + pad, ty, inner_w, step, abgr(36, 30, 24, 255), st.detail_line1, unit, 2u);
+        const size_t l1 = layout_wrapped_text(ui, dl, dp.x + pad, ty, inner_w, step,
+            abgr(36, 30, 24, 255), st.detail_line1, unit, max_lines);
         ty += static_cast<float>(l1) * step;
-        layout_wrapped_text(ui, dl, dp.x + pad, ty, inner_w, step, abgr(92, 82, 68, 255), st.detail_line2, unit, 2u);
+        layout_wrapped_text(ui, dl, dp.x + pad, ty, inner_w, step,
+            abgr(92, 82, 68, 255), st.detail_line2, unit, max_lines);
     } else if (ui.draw_label) {
         ui.draw_label(0, {dp.x, dp.y + unit * 0.2f}, st.detail_line1, width, 0);
         ui.draw_label(0, {dp.x, dp.y + unit * 1.4f}, st.detail_line2, width, 0);

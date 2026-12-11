@@ -1029,11 +1029,10 @@ inline bool is_known_build_id(const char* build_id) {
             || cstr_eq(build_id, "27140130"));
 }
 
-/* Staging 27267753 added a stock "mods" button on the title screen right before "quit",
- * so use "NATIVE MODS" on builds with the stock button. */
+/* Staging's title screen also has a stock Mods button for official packages. */
 inline const char* title_mods_button_label(const char* build_id) {
     return (build_id && (cstr_eq(build_id, "27290801") || cstr_eq(build_id, "27267753")))
-        ? "NATIVE MODS" : "MODS";
+        ? "UNIVERSAL MODS" : "MODS";
 }
 
 /* Classify the 3-byte instruction immediately preceding the Settings -> Graphics tail call

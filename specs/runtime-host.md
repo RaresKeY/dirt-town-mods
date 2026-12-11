@@ -78,23 +78,19 @@ startup, so saved checkbox changes take effect on the next launch.
 
 ### Mod Settings usability
 
-- [ ] **Fix overlapping controls and footer in Mod Settings.** On the page
-  with Vehicle Framework and QH-400 Helicopter, the layout and audio controls
-  overlap their values, and the helicopter auto-spawn row overlaps the pager
-  and Close button. Reflow crowded rows and reserve space for the footer.
-  Verify every control and the footer are readable and clickable at small
-  window sizes from both the main menu and the pause menu.
-- [ ] **Match the in-game Mods panel layout in Mod Settings.** Use the same
-  paper-card header, row spacing, aligned controls and status values, and
-  distinct footer navigation. Group and label each mod's controls so the
-  sections are easy to find when several mods are enabled.
-- [ ] **Keep the Mods panel stationary on hover.** Give the mod detail box a
-  fixed height so switching between short and long dependency or multiplayer
-  notes cannot resize or recenter the panel. Hover across rows with different
-  amounts of detail and verify the card, pager, and Close button stay in place.
-- [ ] **Rename the bottom main-menu button to Universal Mods.** Replace the
-  `NATIVE MODS` label on builds that also show Dirt Town's built-in Mods button.
-  Verify the new label fits and opens the mod loader's in-game panel.
+Mod Settings groups each mod under a paper header and keeps section content
+above the pager and Close button. Pagination uses the available display
+height. Vehicle Framework presents controls and audio in distinct rows, and
+the QH-400 auto-spawn explanation has its own line.
+
+The Mods and Chainload detail boxes reserve a fixed height for wrapped text
+so hovering entries does not move their controls. The Staging title screen
+uses **Universal Mods** for the loader button alongside the game's built-in
+Mods button.
+
+- [ ] Verify the controls and footer at small game window sizes from both the
+  main menu and pause menu. Check that the label fits and opens Universal Mods,
+  and that the pager and Close button stay in place when hovering varied notes.
 
 ## Platform Notes
 
@@ -138,6 +134,10 @@ launching with a replacement. Vendor DLLs are supplied locally.
     Staging builds. Public and Legacy use the height-only call.
 
 ## Verification
+
+Run automated in-game UI and Proton tests in a headless compositor with a
+private game profile. Use its private display for input and capture. [Desktop
+loader verification](mod-loader.md#verification)
 
 - `tests/test_host_and_verify.py` compiles and runs [host/tests/test_host_core.cpp](../host/tests/test_host_core.cpp) under ASan+UBSan and builds `version.dll` from source via `host/build.py` (`-Wframe-larger-than=3072`), asserting `kernel32.dll`-only static imports and all 21 exports (`17` Windows `version.dll` exports `@1..@17` plus `ModLoaderApi @18`, `ModLoaderNoticeBottom @19`, `ModLoaderVersion @20`, `ModLoaderMachineDisplay @21`).
 - Live offscreen Steam Proton RTX 2080 Ti full-modded verification confirmed `version.dll` v0.4.2 loading all 9 active plugins simultaneously (`core-optimizations`, `materials`, `multiplayer-optimizations`, `dlss`, `ingame-control`, `resolution-picker`, `outlines`, `tow-optimization`, `qh400-helicopter`: `call=129/512`, `jump=49/512`, `sdl=17/512`, `gfx_rows=4/64`, `mod_settings=3`) with zero errors against unmodified Build `27184849` `dirttown.exe`.

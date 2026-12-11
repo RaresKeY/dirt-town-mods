@@ -3358,33 +3358,36 @@ void on_mod_settings_ui(float row_height, void*) {
     const qh_hud::Vec2 origin = g_ui.cursor();
     bool dirty = false;
 
-    if (g_ui.paper_button("Vol -10%###qh_vdown", 0u, 0u, 0.85f, nullptr)) {
+    const uint32_t game_pct = static_cast<uint32_t>(read_game_master_volume() * 100.0f + 0.5f);
+    qh::detail::StrCursor sc{g_audio_ui_label, static_cast<int>(sizeof(g_audio_ui_label))};
+    sc.puts("Audio ");
+    sc.put_u32(g_bindings.audio_volume_pct);
+    sc.puts("% (game ");
+    sc.put_u32(game_pct);
+    sc.puts("%)");
+    if (g_bindings.audio_muted) sc.puts(" / muted");
+    g_ui.draw_label(0, {origin.x, origin.y + unit * 0.25f}, g_audio_ui_label, 0.0f, 0);
+    if (g_ui.dummy) {
+        g_ui.dummy({unit * 17.0f, unit * 1.40f});
+        g_ui.same_line(0.0f, unit * 0.35f);
+    } else if (g_ui.set_cursor) {
+        g_ui.set_cursor({origin.x + unit * 17.0f, origin.y});
+    }
+    if (g_ui.paper_button("-10%###qh_vdown", 0u, 0u, 0.85f, nullptr)) {
         g_bindings.audio_volume_pct = (g_bindings.audio_volume_pct > 10u) ? (g_bindings.audio_volume_pct - 10u) : 0u;
         dirty = true;
     }
     g_ui.same_line(0.0f, unit * 0.35f);
-    if (g_ui.paper_button("Vol +10%###qh_vup", 0u, 0u, 0.85f, nullptr)) {
+    if (g_ui.paper_button("+10%###qh_vup", 0u, 0u, 0.85f, nullptr)) {
         g_bindings.audio_volume_pct = (g_bindings.audio_volume_pct + 10u <= 150u) ? (g_bindings.audio_volume_pct + 10u) : 150u;
         dirty = true;
     }
     g_ui.same_line(0.0f, unit * 0.45f);
-    const char* mute_txt = g_bindings.audio_muted ? "Audio: MUTED###qh_mute" : "Audio: ACTIVE###qh_mute";
+    const char* mute_txt = g_bindings.audio_muted ? "Unmute###qh_mute" : "Mute###qh_mute";
     if (g_ui.paper_button(mute_txt, 0u, g_bindings.audio_muted ? 1u : 0u, 0.85f, nullptr)) {
         g_bindings.audio_muted = !g_bindings.audio_muted;
         dirty = true;
     }
-    g_ui.same_line(0.0f, unit * 0.65f);
-
-    const uint32_t game_pct = static_cast<uint32_t>(read_game_master_volume() * 100.0f + 0.5f);
-    qh::detail::StrCursor sc{g_audio_ui_label, static_cast<int>(sizeof(g_audio_ui_label))};
-    sc.puts("Heli ");
-    sc.put_u32(g_bindings.audio_volume_pct > 150u ? 150u : g_bindings.audio_volume_pct);
-    sc.puts("% (x Game ");
-    sc.put_u32(game_pct);
-    sc.puts("%)");
-
-    const qh_hud::Vec2 lbl_pos = g_ui.cursor();
-    g_ui.draw_label(0, {lbl_pos.x, lbl_pos.y + unit * 0.25f}, g_audio_ui_label, 0.0f, 0);
 
     float next_y = origin.y + line_h;
     if (g_ui.set_cursor && g_ui.available && g_ui.set_item_width && g_ui.begin_combo && g_ui.end_combo && g_ui.selectable) {
@@ -3420,13 +3423,12 @@ void on_mod_settings_ui(float row_height, void*) {
             g_bindings.auto_spawn = !g_bindings.auto_spawn;
             dirty = true;
         }
-        g_ui.same_line(0.0f, unit * 0.55f);
-        const qh_hud::Vec2 apos = g_ui.cursor();
         const char* auto_hint = g_vf_api
-            ? "Standalone only (use Trailer Dispatch or [F7])"
-            : (eff_auto ? "Auto-spawns parked QH-400 on world load" : "Lazy load on [F7] Summon or save restore");
-        g_ui.draw_label(0, {apos.x, apos.y + unit * 0.25f}, auto_hint, 0.0f, 0);
-        next_y += line_h;
+            ? "Standalone only. Use Trailer Dispatch or F7."
+            : (eff_auto ? "Parks the QH-400 when a site loads." : "Loads on F7 or when restoring a save.");
+        const float hint_y = next_y + line_h;
+        g_ui.draw_label(0, {origin.x, hint_y}, auto_hint, 0.0f, 0);
+        next_y = hint_y + unit * 1.30f;
     }
 
     // Live Ground Refuel button for the active/nearest QH-400
@@ -3454,6 +3456,7 @@ void on_mod_settings_ui(float row_height, void*) {
         const qh_hud::Vec2 rpos = g_ui.cursor();
         const char* hint = can_ref ? "Ready on ground (idle/off)" : (fpct >= 100u ? "Tank full" : "Land & cut turbine to refuel");
         g_ui.draw_label(0, {rpos.x, rpos.y + unit * 0.25f}, hint, 0.0f, 0);
+        if (g_ui.dummy) g_ui.dummy({0.0f, 0.0f});
         next_y += line_h;
     }
 

@@ -1738,10 +1738,18 @@ void draw_mod_settings_menu() {
     const uint32_t flags = ui.modal_setup();
     const float unit = ui.font_size();
     const float safe_unit = (unit > 1.0f) ? unit : 16.0f;
-    if (ui.set_size_constraints) {
-        const float w = safe_unit * 37.0f;
-        ui.set_size_constraints({w, 0.0f}, {w, safe_unit * 46.0f}, nullptr, nullptr);
+    float max_width = safe_unit * 37.0f;
+    float max_height = safe_unit * 46.0f;
+    if (const auto* io = ui.get_io ? static_cast<const uint8_t*>(ui.get_io()) : nullptr) {
+        const float viewport_width = *reinterpret_cast<const float*>(io + 0x08u);
+        const float viewport_height = *reinterpret_cast<const float*>(io + 0x0Cu);
+        if (viewport_width >= 320.0f && viewport_width - 2.0f * safe_unit < max_width)
+            max_width = viewport_width - 2.0f * safe_unit;
+        if (viewport_height >= 240.0f && viewport_height - 2.0f * safe_unit < max_height)
+            max_height = viewport_height - 2.0f * safe_unit;
     }
+    if (ui.set_size_constraints)
+        ui.set_size_constraints({max_width, 0.0f}, {max_width, max_height}, nullptr, nullptr);
     if (!ui.begin_window("dt_mod_settings", nullptr, flags)) {
         ui.end_window();
         return;
@@ -1760,11 +1768,10 @@ void draw_mod_settings_menu() {
     }
     ui.set_cursor(first_row);
 
-    // Reserve header, card/window padding, and pager+Close footer inside the 46-unit max height.
+    // Keep the paper-card padding and footer out of the section budget.
     const float header_units = (first_row.y > top.y) ? ((first_row.y - top.y) / safe_unit) : 5.0f;
-    float body_budget_units = 46.0f - (header_units + 9.0f);
-    if (body_budget_units < 10.0f)
-        body_budget_units = 10.0f;
+    const float body_budget_units = max_height / safe_unit - header_units - 9.0f;
+    void* dl = ui.get_window_drawlist ? ui.get_window_drawlist() : nullptr;
 
     const ModSettingsPagination layout = pack_mod_settings_pages(
         g_mod_settings_section_heights, g_mod_settings_count, body_budget_units
@@ -1788,8 +1795,11 @@ void draw_mod_settings_menu() {
             const float sec_start_y = cur.y;
             const auto& sec = g_mod_settings_sections[i];
             if (sec.title[0] != '\0') {
-                ui.draw_label(1, {cur.x, cur.y + row_height * 0.12f}, sec.title, 0.0f, 0);
-                ui.set_cursor({cur.x, cur.y + row_height * 0.85f});
+                using dt_host_ui::abgr;
+                dt_host_ui::draw_tinted_banner(
+                    ui, dl, width, safe_unit,
+                    abgr(232, 224, 200, 155), abgr(132, 118, 96, 150), abgr(36, 30, 24, 255),
+                    sec.title, 1u);
             }
             sec.fn(row_height, sec.user_data);
 
@@ -1808,31 +1818,46 @@ void draw_mod_settings_menu() {
         }
     }
 
-    UiPoint footer = ui.cursor();
-    ui.set_cursor({first_row.x, footer.y + safe_unit * 0.35f});
+    const UiPoint footer{first_row.x, ui.cursor().y + safe_unit * 0.45f};
+    if (dl && ui.add_rect_filled) {
+        ui.add_rect_filled(dl, footer, {footer.x + width, footer.y + 1.0f},
+            dt_host_ui::abgr(132, 118, 96, 150), 0.0f, 0);
+    }
+    ui.set_cursor({footer.x, footer.y + safe_unit * 0.55f});
     if (layout.page_count > 1u) {
-        if (ui.paper_button("Prev###dt_ms_prev", 0u, 0u, 0.7f, nullptr) && g_mod_settings_page > 0u)
-            --g_mod_settings_page;
-        if (ui.same_line)
-            ui.same_line(0.0f, safe_unit * 0.35f);
-
+        const size_t visible_page = g_mod_settings_page;
+        if (visible_page > 0u) {
+            if (ui.paper_button("Prev###dt_ms_prev", 0u, 0u, 0.7f, nullptr))
+                --g_mod_settings_page;
+            if (ui.same_line)
+                ui.same_line(0.0f, safe_unit * 0.35f);
+        }
         char page_buf[32]{};
         cstr_copy(page_buf, sizeof(page_buf), "Page ");
-        cstr_append_u32(page_buf, sizeof(page_buf), static_cast<uint32_t>(g_mod_settings_page + 1u));
+        cstr_append_u32(page_buf, sizeof(page_buf), static_cast<uint32_t>(visible_page + 1u));
         cstr_append(page_buf, sizeof(page_buf), " / ");
         cstr_append_u32(page_buf, sizeof(page_buf), static_cast<uint32_t>(layout.page_count));
         const UiPoint page_pos = ui.cursor();
         ui.draw_label(0, {page_pos.x, page_pos.y + safe_unit * 0.25f}, page_buf, 0.0f, 0);
-        const float page_lbl_w = safe_unit * 0.56f * static_cast<float>(cstr_len(page_buf)) + safe_unit * 0.5f;
-        ui.set_cursor({page_pos.x + page_lbl_w, page_pos.y});
-
-        if (ui.paper_button("Next###dt_ms_next", 0u, 0u, 0.7f, nullptr)
-            && g_mod_settings_page + 1u < layout.page_count) {
-            ++g_mod_settings_page;
+        const float page_lbl_w = dt_host_ui::measure_text(ui, page_buf, safe_unit).x;
+        if (ui.dummy) {
+            ui.dummy({page_lbl_w, safe_unit * 1.45f});
+            if (ui.same_line)
+                ui.same_line(0.0f, safe_unit * 0.50f);
+        } else {
+            ui.set_cursor({page_pos.x + page_lbl_w + safe_unit * 0.5f, page_pos.y});
         }
-        if (ui.same_line)
-            ui.same_line(0.0f, safe_unit * 0.75f);
+        if (visible_page + 1u < layout.page_count) {
+            if (ui.paper_button("Next###dt_ms_next", 0u, 0u, 0.7f, nullptr))
+                ++g_mod_settings_page;
+            if (ui.same_line)
+                ui.same_line(0.0f, safe_unit * 0.75f);
+        }
     }
+    const UiPoint close_pos = ui.cursor();
+    const float right_close_x = footer.x + width - safe_unit * 5.0f;
+    if (right_close_x > close_pos.x)
+        ui.set_cursor({right_close_x, close_pos.y});
     if (ui.paper_button("Close", 0u, 1u, 0.9f, nullptr))
         set_mod_settings_open_state(false);
 

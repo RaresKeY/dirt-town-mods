@@ -1,6 +1,7 @@
 /* ASan+UBSan deterministic C++20 unit test suite for host/host_core.h. */
 
 #include "../host_core.h"
+#include "../host_mods_menu.h"
 #include "../sha256.h"
 
 #include <cassert>
@@ -487,8 +488,8 @@ static void test_unknown_build_survival() {
     assert(is_known_build_id("27140130"));
     assert(!is_known_build_id("unknown"));
     assert(!is_known_build_id(nullptr));
-    assert(cstr_eq(title_mods_button_label("27290801"), "NATIVE MODS"));
-    assert(cstr_eq(title_mods_button_label("27267753"), "NATIVE MODS"));
+    assert(cstr_eq(title_mods_button_label("27290801"), "UNIVERSAL MODS"));
+    assert(cstr_eq(title_mods_button_label("27267753"), "UNIVERSAL MODS"));
     assert(cstr_eq(title_mods_button_label("27184849"), "MODS"));
     assert(cstr_eq(title_mods_button_label("27140130"), "MODS"));
     {
@@ -784,6 +785,51 @@ static void test_validate_mod_choices_ex_and_patch_overlap() {
     assert(!has_hook_overlap(0x7006u, 4u, calls, 1, sdls, 1, jumps, 1, 0xFFFFFFFFu, 0xFFFFFFFFu, patches, 2, false));
 
     std::printf("[PASS] test_validate_mod_choices_ex_and_patch_overlap\n");
+}
+
+static void test_mod_hover_keeps_pager_position() {
+    using namespace dt_host_ui;
+    static UiPoint cursor{};
+    static UiPoint rows[2]{};
+    static size_t checkbox_index;
+    static float pager_y;
+    UiFuncs ui{};
+    ui.cursor = [] { return cursor; };
+    ui.set_cursor = [](const UiPoint& p) { cursor = p; };
+    ui.checkbox = [](const char*, bool*) {
+        assert(checkbox_index < 2u);
+        rows[checkbox_index++] = cursor;
+        return false;
+    };
+    ui.dummy = [](const UiPoint& size) { cursor.y += size.y; };
+    ui.add_rect_filled = [](void*, const UiPoint&, const UiPoint&, uint32_t, float, int) {};
+    ui.add_rect = [](void*, const UiPoint&, const UiPoint&, uint32_t, float, float, int) {};
+    ui.add_text = [](void*, const UiPoint& p, uint32_t, const char* text, const char*) {
+        if (std::strncmp(text, "Page ", 5) == 0) pager_y = p.y;
+    };
+    ModsMenuState state{};
+    DiscoveredPlugin mods[2]{};
+    cstr_copy(mods[0].id, sizeof(mods[0].id), "short");
+    cstr_copy(mods[1].id, sizeof(mods[1].id), "long");
+    cstr_copy(mods[1].mp_note, sizeof(mods[1].mp_note),
+        "Install this package on every peer to use the additional co-op features together.");
+    cstr_copy(mods[1].requires_csv, sizeof(mods[1].requires_csv), "one-long-dependency,two");
+    state.draft[1] = 1u;
+
+    const auto draw_pager = [&](float hover_y) {
+        cursor = {};
+        checkbox_index = 0;
+        pager_y = -1.0f;
+        draw_mods_tab_content(state, ui, &state, 220.0f, 16.0f, 12.0f, hover_y, mods, 2);
+        assert(checkbox_index == 2u);
+        assert(pager_y > 0.0f);
+        return pager_y;
+    };
+    draw_pager(-1.0f);
+    const float short_y = draw_pager(rows[0].y);
+    const float long_y = draw_pager(rows[1].y);
+    assert(short_y == long_y);
+    std::printf("[PASS] test_mod_hover_keeps_pager_position\n");
 }
 
 static void test_mod_settings_pagination() {
@@ -2069,6 +2115,7 @@ int main() {
     test_chainload_forwarding_resolution();
     test_mod_status_provider_checks_and_large_manifest();
     test_validate_mod_choices_ex_and_patch_overlap();
+    test_mod_hover_keeps_pager_position();
     test_mod_settings_pagination();
     test_exe_hash_cache_and_pe_invalidation();
     test_own_host_signature_and_instance_event_name();
