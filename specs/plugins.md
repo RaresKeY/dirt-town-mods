@@ -98,6 +98,13 @@ Every mod under `mods/<slug>/` is an independent Win64 freestanding PE DLL (`ker
 - The offset verifier checked 20 plugins on each supported executable with
   zero hook, byte, or layout mismatches. It checked 480 operations on
   `27290801`, 481 on `27267753`, 516 on `27184849`, and 507 on `27140130`.
+- The native startup test exercises the production `dt_mod_init` and Tow
+  preflight for all four supported build identities. It uses an in-memory host
+  with simulated GPU, CPU, and PSO writes, the host's transaction records, and
+  its dependency check. A Tow-only skip keeps Core and Multiplayer eligible,
+  while failure on the third Tow write attempt returns the original status,
+  restores the original bytes, and blocks Multiplayer.
+  [Core and Tow startup test](../mods/core-optimizations/tests/test_core_tow_partial_skip.cpp)
 - The Wine graphics default passed a headless Public Flower Hill check before
   the Tow consolidation. [Public playtest](runtime-host.md#verification)
 - Two headless Public launches with the combined DLL stopped at a Proton
