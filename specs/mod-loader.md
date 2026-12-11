@@ -433,6 +433,19 @@ behind our host. The reported DTML version and startup log are unknown.
   versions, and the game mod log. Add our native plugins one at a time
   if a coexistence failure appears.
   [Host verification](runtime-host.md#third-party-startup-verification)
+- [ ] **Check the TX240 and F10 catalogs in a copied Staging site.** On
+  `27290801` (`5c25db8fe242`), DTML `2.4.0` builds its F10 machine list
+  from the game's station catalog, which includes the game's own machine
+  mods. The TX240 native pack registers its blueprint with
+  `dt.vehicle_framework`. That registration supplies the Vehicle Framework
+  Forward Station card, whose deploy action uses the framework's safe spawn
+  pad search. The framework's registered blueprints are outside the F10
+  catalog. Standalone and chainloaded checks reached F10 initialization
+  before loading a site. Load a copied site with DTML, Vehicle Framework and
+  TX240 to verify the F10 list and the Forward Station card separately.
+  [DTML F10 catalog](https://github.com/veilednet/DirtTownModLoader/blob/0cd00ad4c743b1c1ecc7c41c7f66dbe2a8ee676e/src/kit_spawner.cpp#L358-L387)
+  · [TX240 pack registration](../mods/tx240-trencher/src/plugin_main.cpp)
+  · [Forward Station follow-up](tx240-trencher.md#forward-station-crash-on-build-27290801)
 - [ ] **Diagnose absent MJ-Series and VT-55 machines.** Test exact
   package revisions from the report where available. Use MJ DT10 and
   MJ DA45 as named DTML fixtures. Check the ZIP layout, DTML's mod
