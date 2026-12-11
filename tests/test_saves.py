@@ -441,6 +441,110 @@ class SaveBackupRestoreAndUninstallTests(unittest.TestCase):
                 )
             self.assertEqual(state2.get("stashed_modded_backup_id"), un_res["save_backup_id"])
 
+    def test_save_set_switch_resumes_latest_progress_and_edited_map(self) -> None:
+        import save_sets
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            game, loader, exe_sha = make_fake_stock_game(root)
+            prof = make_fake_profile(root)
+            kit, data = root / "kit", root / "data"
+            original = prof / "saves/flower_hill.save"
+            vanilla_v1 = original.read_bytes()
+            cloud = prof / "saves/steam_autocloud.vdf"
+            original_cloud = cloud.read_bytes() if cloud.exists() else b"Steam Cloud fixture"
+            cloud.write_bytes(original_cloud)
+            sidecar = prof / "dt_vf_1dd16324.vfsave"
+            sidecar.unlink()
+            src = root / "custom-map"
+            (src / "sites/quarry").mkdir(parents=True)
+            (src / "sites/quarry/quarry.toml").write_text("[site]\nname='Quarry'\n")
+            (src / "sites/quarry/base.txt").write_bytes(b"map base")
+            custom_map = core.ModPackage(
+                id="map-demo", name="Map Demo", version="1.0", summary="Save set test",
+                steam_app_id="5275590", steam_build_id=BUILD_ID, stock_exe_sha256=exe_sha,
+                plugin_dll=None, plugin_dll_name="", abi_version=0, default_priority=10,
+                conflicts=(), providers=(), root_dir=src, kind="map",
+                deploy_meta={"layout": "sites_dir", "site_names": ["quarry"]},
+            )
+            map_save = prof / "saves/quarry.save"
+            vanilla_extra = prof / "saves/new-vanilla.save"
+            managed_site = prof / "sites/quarry"
+            other_site = prof / "sites/personal"
+            other_site.mkdir(parents=True)
+            other_file = other_site / "personal.toml"
+            other_file.write_bytes(b"personal")
+            vanilla_v2 = make_digsaveg("sites/flower_hill/flower_hill.toml", 0xF0E0F392D45F2D94, payload=b"LATER")
+            modded = make_digsaveg("sites/quarry/quarry.toml", 0x12345678, payload=b"QUARRY_PROGRESS")
+
+            def apply():
+                return core.deploy_to_steam(
+                    game, [custom_map], kit, data, loader, profile_dir=prof, switch_saves=True,
+                )
+
+            def uninstall():
+                return core.uninstall_from_steam(game, data, profile_dir=prof, switch_saves=True)
+
+            with patch.object(core, "KNOWN_STOCK_BUILDS", {exe_sha: (BUILD_ID, "stock-files.sha256")}), \
+                 patch.object(saves, "is_dirt_town_running", return_value=False):
+                first = apply()
+                self.assertEqual(original.read_bytes(), vanilla_v1)
+                self.assertTrue(first["save_switch"]["switched"])
+                map_save.write_bytes(modded)
+                sidecar.write_bytes(b"mode-only sidecar")
+                (managed_site / "base.txt").unlink()
+                (managed_site / "quarry.toml").write_bytes(b"edited")
+                (managed_site / "notes.toml").write_bytes(b"added")
+
+                self.assertTrue(uninstall()["save_switch"]["restored_snapshot"])
+                self.assertFalse(map_save.exists())
+                self.assertFalse(sidecar.exists())
+                self.assertFalse(managed_site.exists())
+                original.write_bytes(vanilla_v2)
+                vanilla_extra.write_bytes(vanilla_v2)
+
+                with patch.object(save_sets, "finish_save_switch", side_effect=OSError("interrupted after deploy")):
+                    with self.assertRaisesRegex(OSError, "interrupted after deploy"):
+                        apply()
+                self.assertEqual(original.read_bytes(), vanilla_v2)
+                self.assertEqual(vanilla_extra.read_bytes(), vanilla_v2)
+                with self.assertRaisesRegex(ValueError, "pending save-set switch"):
+                    core.uninstall_from_steam(game, data, profile_dir=prof)
+                self.assertTrue(apply()["save_switch"]["restored_snapshot"])
+
+                self.assertEqual(original.read_bytes(), vanilla_v1)
+                self.assertFalse(vanilla_extra.exists())
+                self.assertEqual(map_save.read_bytes(), modded)
+                self.assertEqual(sidecar.read_bytes(), b"mode-only sidecar")
+                self.assertEqual((managed_site / "quarry.toml").read_bytes(), b"edited")
+                self.assertEqual((managed_site / "notes.toml").read_bytes(), b"added")
+                self.assertFalse((managed_site / "base.txt").exists())
+
+                config = game / core.CONFIG_FILENAME
+                original_config = config.read_bytes()
+                config.write_bytes(original_config + b"\n# edited")
+                with self.assertRaisesRegex(ValueError, "no matching save-set identity"):
+                    uninstall()
+                self.assertEqual(map_save.read_bytes(), modded)
+                config.write_bytes(original_config)
+                with patch.object(save_sets, "finish_save_switch", side_effect=OSError("interrupted after uninstall")):
+                    with self.assertRaisesRegex(OSError, "interrupted after uninstall"):
+                        uninstall()
+                self.assertEqual(map_save.read_bytes(), modded)
+                self.assertFalse(managed_site.exists())
+                self.assertTrue(uninstall()["save_switch"]["restored_snapshot"])
+                self.assertEqual(original.read_bytes(), vanilla_v2)
+                self.assertEqual(vanilla_extra.read_bytes(), vanilla_v2)
+                self.assertFalse(map_save.exists())
+
+                # Same declared version with different map bytes must get a different save set.
+                (src / "sites/quarry/base.txt").write_bytes(b"changed package")
+                self.assertIsNone(apply()["save_switch"]["restored_snapshot"])
+                self.assertFalse(map_save.exists())
+                self.assertEqual((managed_site / "base.txt").read_bytes(), b"changed package")
+            self.assertEqual(other_file.read_bytes(), b"personal")
+            self.assertEqual(cloud.read_bytes(), original_cloud)
+
     def test_inspect_game_reports_refused_saves_and_diagnostics_scrubs_pii(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

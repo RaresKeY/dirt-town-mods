@@ -6,7 +6,7 @@ plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on d
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -4845,6 +4845,115 @@ def inspect_uninstall_plan(
     return inspect_uninstall_save_plan(target_profile, state_meta)
 
 
+def _save_set_digest(value: Any) -> str:
+    return sha256_bytes(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+
+def _save_set_vanilla_key(stock: dict[str, str]) -> str:
+    return _save_set_digest(["vanilla-v1", stock])
+
+
+def _deployed_save_set_digest(
+    game: Path, profile: Path, state: dict[str, Any], stock: dict[str, str],
+) -> str:
+    """Bind save sets to the observed managed inputs. Editable map trees belong to the save set."""
+    if any(state.get(key) for key in (
+        "survival_mode", "data_pack_modified", "chainload_dlls", "managed_community_mods",
+        "managed_proxy_version_dlls", "managed_winmm_files", "preserved_foreign_host", "preserved_foreign_winmm",
+    )):
+        raise ValueError("Separate save sets require a stock game and loader-managed mods without chainloads.")
+    for name in (INGAME_CONFIG_FILENAME, INGAME_CONFIG_FILENAME + ".tmp", "modloader_dt.exe", "DirtTownLauncher.exe"):
+        path = game / name
+        if path.exists() or path.is_symlink():
+            raise ValueError(f"Resolve {name} before switching save sets.")
+
+    files: dict[str, str] = {}
+
+    def add_file(path: Path, key: str) -> None:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Save set verification requires a regular file ({path.name}).")
+        if key == f"game/{CONFIG_FILENAME}":
+            # The deployment nonce invalidates stale in-game choices and does not change the loadout.
+            config = re.sub(rb"(?m)^# Deployment: [0-9a-f]{32}\r?\n", b"", path.read_bytes())
+            files[key] = sha256_bytes(config)
+        else:
+            files[key] = sha256_file(path)
+
+    def add_tree(root: Path, prefix: str, allowed: set[str] | None) -> None:
+        if root.is_symlink():
+            raise ValueError(f"Save set verification rejects symlinked folders ({root.name}).")
+        if not root.exists():
+            return
+        for child in sorted(root.iterdir()):
+            if allowed is not None and child.name not in allowed:
+                raise ValueError(f"Unmanaged entry prevents save set switching ({root.name}/{child.name}).")
+            if child.is_dir() and not child.is_symlink():
+                add_tree(child, f"{prefix}/{child.name}", None)
+            else:
+                add_file(child, f"{prefix}/{child.name}")
+
+    native_dir = state.get("native_mods_dir", "mods")
+    for name in ("mods", NATIVE_ISOLATED_MODS_DIR):
+        owned = set(state.get("managed_native_mods", ())) if native_dir == name else set()
+        add_tree(game / name, f"game/{name}", owned)
+    overlays = set(state.get("managed_overlays", ()))
+    add_tree(game / OVERLAYS_DIR_NAME, f"game/{OVERLAYS_DIR_NAME}",
+             overlays | {"order.toml", "site_edits.toml"} if overlays else set())
+    add_tree(profile / "mods", "profile/mods", set(state.get("managed_official_mods", ())))
+
+    stock_names = {name.lower() for name in stock}
+    dlls = {name.lower() for name in state.get("managed_providers", ())}
+    if state.get("host_dll") == HOST_DLL_NAME:
+        dlls.add(HOST_DLL_NAME)
+    for path in game.iterdir():
+        name = path.name.lower()
+        if name.endswith(".dll") and name not in stock_names:
+            if name not in dlls:
+                raise ValueError(f"Unmanaged DLL prevents save set switching ({path.name}).")
+            add_file(path, f"game/{path.name}")
+        elif name.endswith(".toml") and name.startswith(("dt_", "settings.")):
+            if not state:
+                raise ValueError(f"Unmanaged config prevents save set switching ({path.name}).")
+            add_file(path, f"game/{path.name}")
+    if not {f"game/{name}" for name in dlls}.issubset(key.lower() for key in files):
+        raise ValueError("A runtime DLL recorded in the deployment is missing.")
+    if state.get("host_dll") and f"game/{CONFIG_FILENAME}" not in files:
+        raise ValueError("The recorded deployment is missing its runtime configuration.")
+    add_tree(game / "mod_configs", "game/mod_configs", None if state else set())
+    return _save_set_digest([stock, state.get("enabled_mods", []), state.get("overlay_order", []), files])
+
+
+def _save_set_source(
+    game: Path, profile: Path, state: dict[str, Any], stock: dict[str, str], pending: bool,
+) -> tuple[str | None, str | None]:
+    if pending:
+        return None, None
+    actual = _deployed_save_set_digest(game, profile, state, stock)
+    vanilla = _save_set_vanilla_key(stock)
+    if not state:
+        return vanilla, vanilla
+    recorded = state.get("save_set_context")
+    if (not isinstance(recorded, dict) or recorded.get("stock") != stock
+            or not isinstance(recorded.get("key"), str) or recorded.get("deployed") != actual):
+        raise ValueError("This deployment has no matching save-set identity. Start from vanilla or resume its verified loadout.")
+    key = recorded["key"]
+    return key, vanilla if key == vanilla else actual
+
+
+def _verify_save_set_stock(game: Path, stock: Any) -> dict[str, str]:
+    if not isinstance(stock, dict) or not stock or "dirttown.exe" not in stock:
+        raise ValueError("The save-set deployment is missing its stock verification record.")
+    for name, expected in stock.items():
+        path = game
+        for part in _safe_relpath(name).parts:
+            path = path / part
+            if path.is_symlink():
+                raise ValueError(f"Stock verification rejected a symlink ({name}).")
+        if not path.is_file() or sha256_file(path) != expected:
+            raise ValueError(f"Stock verification failed before save set switching ({name}).")
+    return stock
+
+
 def deploy_to_steam(
     game_dir: Path,
     enabled_mods: list[ModPackage],
@@ -4863,6 +4972,7 @@ def deploy_to_steam(
     backup_saves: bool = True,
     chainload_mods_dirs: dict[str, str] | Sequence[str] | None = None,
     omitted_mod_ids: Collection[str] = (),
+    switch_saves: bool = False,
 ) -> dict:
     """Atomically deploy host, native plugins, overlays, proxies, community/official mods & maps."""
     game_dir = game_dir.expanduser().resolve()
@@ -4872,13 +4982,19 @@ def deploy_to_steam(
     requested_iso_dirs = parse_chainload_mods_dir_specs(chainload_mods_dirs)
     warnings: list[str] = []
     skipped_mods: list[str] = []
+    if switch_saves:
+        if not verify_depot:
+            raise ValueError("Separate save sets require full stock verification.")
+        if profile_dir is not None and profile_dir.expanduser().is_symlink():
+            raise ValueError("Choose a regular Dirt Town profile folder for save set switching.")
+        full_verify = True
 
     if data_dir.is_relative_to(game_dir) or game_dir.is_relative_to(data_dir):
         raise ValueError("Choose loader storage outside the Steam game directory")
 
     check_mod_requirements(enabled_mods)
 
-    with operation_lock(data_dir):
+    with operation_lock(data_dir), ExitStack() as locks:
         now_ns = time.time_ns()
 
         # Read previous deployment state up front so stock/provider/file fingerprints and stale cleanup carry forward.
@@ -4901,6 +5017,9 @@ def deploy_to_steam(
         prev_provider_fps: dict[str, Any] = {}
         prev_deployed_fps: dict[str, Any] = {}
         state_path = game_dir / STATE_FILENAME
+        old: dict[str, Any] = {}
+        if switch_saves and state_path.is_symlink():
+            raise ValueError("Save set switching rejects a symlinked deployment receipt.")
         if state_path.is_file() and not state_path.is_symlink():
             try:
                 old = json.loads(state_path.read_text(encoding="utf-8"))
@@ -4934,8 +5053,9 @@ def deploy_to_steam(
                     prev_provider_fps = old["provider_fingerprints"]
                 if isinstance(old.get("deployed_fingerprints"), dict):
                     prev_deployed_fps = old["deployed_fingerprints"]
-            except (OSError, json.JSONDecodeError):
-                pass
+            except (OSError, ValueError, AttributeError):
+                if switch_saves:
+                    raise ValueError("The previous deployment receipt cannot verify the outgoing save set.")
 
         exe = game_dir / "dirttown.exe"
         if not exe.is_file() or exe.is_symlink():
@@ -4955,6 +5075,7 @@ def deploy_to_steam(
         steam_branch, steam_manifest_build = steam.detect_steam_branch(game_dir)
         data_pack_modified = False
         survival_mode = False
+        stock_manifest: dict[str, str] = {}
 
         # Determine whether update-safe survival mode applies on an unrecognized build.
         candidate_surviving = [mod for mod in enabled_mods if mod.supports_exe(exe_hash)]
@@ -4989,9 +5110,10 @@ def deploy_to_steam(
         else:
             if verify_depot:
                 manifest_to_use = manifest_name or STOCK_MANIFEST
+                stock_manifest = load_stock_manifest(loader_dir, manifest_to_use)
                 bad = _check_stock_files(
                     game_dir,
-                    load_stock_manifest(loader_dir, manifest_to_use),
+                    stock_manifest,
                     prev_stock_fps=prev_stock_fps,
                     out_stock_fps=stock_fps_out,
                     known_hashes={"dirttown.exe": exe_hash},
@@ -5046,6 +5168,8 @@ def deploy_to_steam(
             effective_profile_dir = cand
         else:
             discovered_profiles = steam.discover_profile_dirs(game_dir)
+            if switch_saves and len(discovered_profiles) != 1:
+                raise ValueError("Choose the exact Dirt Town profile folder before switching save sets.")
             if discovered_profiles:
                 effective_profile_dir = discovered_profiles[0]
 
@@ -5426,6 +5550,66 @@ def deploy_to_steam(
                     if target.is_symlink() or (target.exists() and (not same_profile or name not in owned)):
                         raise ValueError(f"An unmanaged profile directory already exists at {target}")
 
+        site_altering_active = saves.mods_have_site_or_runtime_save_impact(effective_enabled, effective_chainloads)
+        save_switch = None
+        save_set_key = None
+        vanilla_key = None
+        if switch_saves:
+            import save_sets
+            from packs import compute_mod_content_sha256
+
+            if saves.is_dirt_town_running():
+                raise ValueError("Close Dirt Town before switching save sets.")
+            if effective_profile_dir is None or (old and prev_profile_dir != effective_profile_dir):
+                raise ValueError("Switch save sets from the profile that owns the current deployment.")
+            backup_root = effective_profile_dir / saves.SAVE_BACKUP_DIR_NAME
+            if backup_root.is_symlink():
+                raise ValueError("Save set switching rejects a symlinked backup folder.")
+            locks.enter_context(operation_lock(backup_root))
+            if survival_mode or data_pack_modified or not stock_manifest or not manifest_name:
+                raise ValueError("Separate save sets require an unmodified, recognized stock build.")
+            if effective_chainloads or proxy_version_mods or proxy_winmm_mods or community_mods or has_external_mods_scanner:
+                raise ValueError("Separate save sets require loader-managed mods without third-party loaders or chainloads.")
+            if official_mods and any(
+                official_mod_format(mod) != expected_official_format_for_build(active_build, steam_branch)
+                for mod in official_mods
+            ):
+                raise ValueError("Use official packages compatible with this build before switching save sets.")
+            _verify_save_set_stock(game_dir, stock_manifest)
+            vanilla_key = _save_set_vanilla_key(stock_manifest)
+            pending = save_sets.has_pending_save_switch(effective_profile_dir)
+            source_key, source_deployment = _save_set_source(game_dir, effective_profile_dir, old, stock_manifest, pending)
+            save_set_key = vanilla_key
+            if site_altering_active or map_mods:
+                contents = [
+                    (mod.id, mod.kind, mod.deploy_meta, priorities.get(mod.id, mod.default_priority),
+                     compute_mod_content_sha256(mod.root_dir))
+                    for mod in sorted(effective_enabled, key=lambda mod: mod.id)
+                ]
+                save_set_key = _save_set_digest([
+                    "modded-v1", vanilla_key, host_sha, contents, [mod.id for mod in overlay_mods],
+                    sorted((name, plan.expected_sha256) for name, plan in providers.items()),
+                ])
+            save_switch = save_sets.prepare_save_switch(
+                effective_profile_dir, game_dir, source_key, save_set_key,
+                source_sites=tuple(sorted(prev_maps)), target_sites=tuple(sorted(requested_maps)),
+                keep_if_new=not site_altering_active and source_key == vanilla_key,
+                source_deployment=source_deployment,
+            )
+            recorded = old.get("save_set_context")
+            if pending and save_switch is not None and isinstance(recorded, dict) and recorded.get("key") == save_set_key:
+                deployed = _deployed_save_set_digest(game_dir, effective_profile_dir, old, stock_manifest)
+                if recorded.get("stock") != stock_manifest or recorded.get("deployed") != deployed:
+                    raise ValueError("The pending deployment changed. Restore its loadout before retrying the save switch.")
+                save_deployment = vanilla_key if save_set_key == vanilla_key else deployed
+                old["save_switch"] = save_sets.finish_save_switch(save_switch, target_deployment=save_deployment)
+                return old
+        elif effective_profile_dir is not None:
+            from save_sets import has_pending_save_switch
+
+            if has_pending_save_switch(effective_profile_dir):
+                raise ValueError("Retry the pending save-set switch before applying another loadout.")
+
         stale_maps = prev_maps - (requested_maps if same_profile else set())
         if cleanup_profile is not None:
             for name in sorted(stale_maps):
@@ -5438,11 +5622,10 @@ def deploy_to_steam(
                     warnings.append(f"Backed up {len(kept)} edited file(s) from map '{name}'.")
 
         # 0. Automatic save safety snapshot BEFORE mutating game_dir or profile_dir.
-        site_altering_active = saves.mods_have_site_or_runtime_save_impact(effective_enabled, effective_chainloads)
         vanilla_baseline_id: str | None = None
         save_backup_id: str | None = None
         stashed_modded_backup_id: str | None = None
-        if backup_saves and effective_profile_dir is not None:
+        if backup_saves and not switch_saves and effective_profile_dir is not None:
             try:
                 base_rec = saves.ensure_vanilla_baseline_backup(effective_profile_dir)
                 if base_rec is not None:
@@ -6078,6 +6261,12 @@ def deploy_to_steam(
                 state["preserved_foreign_host_sha256"] = preserved_foreign_sha
         if preserved_foreign_winmm is not None:
             state["preserved_foreign_winmm"] = preserved_foreign_winmm
+        save_deployment = None
+        if save_set_key is not None and effective_profile_dir is not None:
+            _verify_save_set_stock(game_dir, stock_manifest)
+            deployed = _deployed_save_set_digest(game_dir, effective_profile_dir, state, stock_manifest)
+            state["save_set_context"] = {"key": save_set_key, "stock": stock_manifest, "deployed": deployed}
+            save_deployment = vanilla_key if save_set_key == vanilla_key else deployed
         atomic_write(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"))
 
         # 10. On Linux/Proton, configure Dirt Town's prefix DllOverrides so Steam loads local version.dll automatically.
@@ -6088,6 +6277,12 @@ def deploy_to_steam(
             except (OSError, ValueError):
                 proton_reg = None
         state["proton_override"] = proton_reg is not None
+        if save_switch is not None:
+            if saves.is_dirt_town_running():
+                raise ValueError("Dirt Town started during deployment. Close it and retry the pending save-set switch.")
+            state["save_switch"] = save_sets.finish_save_switch(save_switch, target_deployment=save_deployment)
+        elif switch_saves:
+            state["save_switch"] = {"switched": False, "restored_snapshot": None}
         return state
 
 
@@ -6099,6 +6294,7 @@ def uninstall_from_steam(
     backup_saves: bool = True,
     restore_vanilla_saves: bool = False,
     check_game_running: bool = True,
+    switch_saves: bool = False,
 ) -> dict:
     """Remove runtime host and ALL loader-managed files across game_dir and profile_dir cleanly.
 
@@ -6107,6 +6303,10 @@ def uninstall_from_steam(
     pinned pre-mod vanilla save baseline (`restore_vanilla_saves=True`) while stashing
     modded saves cleanly for future re-installs.
     """
+    if switch_saves and restore_vanilla_saves:
+        raise ValueError("Choose separate save sets or the legacy vanilla backup restore.")
+    if switch_saves and profile_dir is not None and profile_dir.expanduser().is_symlink():
+        raise ValueError("Choose a regular Dirt Town profile folder for save set switching.")
     game_dir = game_dir.expanduser().resolve()
     data_dir = data_dir.expanduser().resolve()
     restored_foreign_host = False
@@ -6117,7 +6317,8 @@ def uninstall_from_steam(
     preserved_site_edits: list[str] = []
     vf_sidecar_count = 0
     mismatched_saves: list[str] = []
-    with operation_lock(data_dir):
+    save_switch_result: dict[str, Any] | None = None
+    with operation_lock(data_dir), ExitStack() as locks:
         state_path = game_dir / STATE_FILENAME
         saved_meta: dict[str, Any] = {}
         saved_deployed_fps: dict[str, Any] = {}
@@ -6170,12 +6371,58 @@ def uninstall_from_steam(
             cand = profile_dir.expanduser().resolve()
             if cand.is_dir() and not cand.is_symlink():
                 target_profile = cand
+            elif switch_saves:
+                raise ValueError(f"Profile directory not found or invalid: {profile_dir}")
         if target_profile is None and saved_profile_dir is not None:
             target_profile = saved_profile_dir
         if target_profile is None:
             discovered = steam.discover_profile_dirs(game_dir)
+            if switch_saves and len(discovered) != 1:
+                raise ValueError("Choose the exact Dirt Town profile folder before switching save sets.")
             if discovered:
                 target_profile = discovered[0]
+
+        save_switch = None
+        stock_manifest: dict[str, str] = {}
+        if switch_saves:
+            import save_sets
+
+            if saves.is_dirt_town_running():
+                raise ValueError("Close Dirt Town before switching save sets.")
+            if target_profile is None or saved_profile_dir != target_profile or not saved_meta:
+                raise ValueError("Switch save sets from the profile that owns the current deployment.")
+            backup_root = target_profile / saves.SAVE_BACKUP_DIR_NAME
+            if backup_root.is_symlink():
+                raise ValueError("Save set switching rejects a symlinked backup folder.")
+            locks.enter_context(operation_lock(backup_root))
+            recorded = saved_meta.get("save_set_context")
+            if not isinstance(recorded, dict):
+                raise ValueError("This deployment has no verified save-set identity.")
+            stock_manifest = _verify_save_set_stock(game_dir, recorded.get("stock"))
+            vanilla_key = _save_set_vanilla_key(stock_manifest)
+            pending = save_sets.has_pending_save_switch(target_profile)
+            if saved_meta.get("save_set_uninstalled") is True:
+                _deployed_save_set_digest(game_dir, target_profile, {}, stock_manifest)
+                save_switch = save_sets.prepare_save_switch(
+                    target_profile, game_dir, None if pending else vanilla_key, vanilla_key,
+                    source_deployment=None if pending else vanilla_key,
+                )
+                result = (
+                    save_sets.finish_save_switch(save_switch, target_deployment=vanilla_key)
+                    if save_switch is not None else {"switched": False, "restored_snapshot": None}
+                )
+                state_path.unlink()
+                return {"save_switch": result}
+            source_key, source_deployment = _save_set_source(game_dir, target_profile, saved_meta, stock_manifest, pending)
+            save_switch = save_sets.prepare_save_switch(
+                target_profile, game_dir, source_key, vanilla_key,
+                source_sites=tuple(sorted(managed_maps)), source_deployment=source_deployment,
+            )
+        elif target_profile is not None:
+            from save_sets import has_pending_save_switch
+
+            if has_pending_save_switch(target_profile):
+                raise ValueError("Retry the pending save-set switch before uninstalling.")
 
         save_plan = saves.inspect_uninstall_save_plan(target_profile, saved_meta)
         vf_sidecar_count = save_plan.vf_sidecar_count
@@ -6201,7 +6448,7 @@ def uninstall_from_steam(
             save_backup_id = swap_res.get("pre_restore_backup_id")
             restored_vanilla_saves = True
             restored_vanilla_backup_id = save_plan.vanilla_baseline_id
-        elif backup_saves and target_profile is not None:
+        elif backup_saves and not switch_saves and target_profile is not None:
             try:
                 active_ids = [m for m in saved_meta.get("enabled_mods", []) if isinstance(m, str)]
                 rec = saves.create_save_backup(
@@ -6369,6 +6616,17 @@ def uninstall_from_steam(
                 remove_proton_dll_override(game_dir)
             except (OSError, ValueError):
                 pass
+        if switch_saves and target_profile is not None:
+            _verify_save_set_stock(game_dir, stock_manifest)
+            _deployed_save_set_digest(game_dir, target_profile, {}, stock_manifest)
+            if save_switch is not None:
+                saved_meta["save_set_uninstalled"] = True
+                atomic_write(state_path, (json.dumps(saved_meta, indent=2) + "\n").encode("utf-8"))
+                if saves.is_dirt_town_running():
+                    raise ValueError("Dirt Town started during uninstall. Close it and retry the pending save-set switch.")
+                save_switch_result = save_sets.finish_save_switch(save_switch, target_deployment=vanilla_key)
+            else:
+                save_switch_result = {"switched": False, "restored_snapshot": None}
         if state_path.is_file() and not state_path.is_symlink():
             state_path.unlink()
     return {
@@ -6381,6 +6639,7 @@ def uninstall_from_steam(
         "preserved_site_edits": preserved_site_edits,
         "vf_sidecar_count": vf_sidecar_count,
         "mismatched_saves": mismatched_saves,
+        **({"save_switch": save_switch_result} if save_switch_result is not None else {}),
     }
 
 

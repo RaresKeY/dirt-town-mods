@@ -71,9 +71,10 @@
 - [x] **Preview local loader and mod updates.** Open the official downloads
   on request or inspect a ZIP, extracted bundle, or Downloads folder before
   installing. [Update workflow](specs/mod-loader.md#update-from-a-bundle-or-local-downloads)
-- [ ] **Look into seamless vanilla → modded → vanilla save switching.** Keep
-  playing the same save where compatible and resume the latest progress on
-  either side when a mod needs separate saves. [Save switching](specs/mod-loader.md#vanilla-and-modded-save-switching)
+- [ ] **Playtest vanilla and modded save switching.** The opt-in switch resumes
+  matching progress and keeps the active save when the loadout can share it.
+  Verify repeated in-game transitions and live Steam Cloud sync.
+  [Save switching](specs/mod-loader.md#vanilla-and-modded-save-switching)
 - [ ] **Look into broader mod loader support.** Cover more package formats,
   existing installs, and third-party loader setups. [Investigation list](specs/mod-loader.md#more-universal-loader-support)
 - **Two-lane strategy toward official supported modding ([design/official-modding-strategy.md](design/official-modding-strategy.md)).**

@@ -473,6 +473,18 @@ def _print_cli_trust_warnings(entries: Sequence[UntrustedDllEntry], action_label
         print(f"  {line}")
 
 
+def _print_save_switch(state: dict[str, Any]) -> None:
+    result = state.get("save_switch")
+    if not result:
+        return
+    if result.get("restored_snapshot"):
+        print(f"Resumed save set {result['restored_snapshot']}.")
+    elif result.get("save_set_status") == "parked":
+        print("Previous progress is archived. The new loadout has its own save set.")
+    else:
+        print("The active saves were retained.")
+
+
 def _handle_pack_import(args: argparse.Namespace, kit_dir: Path, data_dir: Path) -> int:
     _require_packs()
     if args.apply and not args.game:
@@ -668,7 +680,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--no-preserve-foreign-host", action="store_true", help="Overwrite an existing third-party version.dll instead of preserving and chainloading it")
     p_inst.add_argument("--no-survival", action="store_true", help="Fail instead of using update-safe survival mode on unrecognized builds")
     p_inst.add_argument("--skip-depot-verify", action="store_true", help="Check only dirttown.exe hash")
-    p_inst.add_argument("--no-save-backup", action="store_true", help="Skip automatic save backup before deploying")
+    apply_saves = p_inst.add_mutually_exclusive_group()
+    apply_saves.add_argument("--no-save-backup", action="store_true", help="Skip automatic save backup before deploying")
+    apply_saves.add_argument("--switch-saves", action="store_true", help="Resume the matching save set after deployment")
     apply_mode = p_inst.add_mutually_exclusive_group()
     apply_mode.add_argument("--preview", action="store_true", help="Report build compatibility without deploying")
     apply_mode.add_argument("--compatible-only", action="store_true", help="Omit incompatible mods and their dependents from this Apply")
@@ -676,8 +690,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_un = sub.add_parser("uninstall", aliases=["restore"], help="Remove runtime host and all managed mods (vanilla)")
     p_un.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_un.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (<AppData>/Dirt Town/<account_id>)")
-    p_un.add_argument("--no-save-backup", action="store_true", help="Skip automatic save backup before uninstalling")
-    p_un.add_argument(
+    uninstall_saves = p_un.add_mutually_exclusive_group()
+    uninstall_saves.add_argument("--no-save-backup", action="store_true", help="Skip automatic save backup before uninstalling")
+    uninstall_saves.add_argument("--switch-saves", action="store_true", help="Resume the latest tracked vanilla save set")
+    uninstall_saves.add_argument(
         "--restore-vanilla-saves",
         action="store_true",
         help="Stash current modded saves and swap back to the pre-mod vanilla save baseline (game must be closed)",
@@ -727,6 +743,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pload.add_argument("--fsr", type=Path, help="Shortcut for --provider fsr=PATH (amd_fidelityfx_upscaler_dx12.dll)")
     p_pload.add_argument("--provider", action="append", help="Provider DLL mapping id=PATH")
     p_pload.add_argument("--skip-depot-verify", action="store_true", help="Check only dirttown.exe hash")
+    p_pload.add_argument("--switch-saves", action="store_true", help="Resume the matching save set with --game")
 
     p_pdel = prof_sub.add_parser("delete", help="Delete a saved mod profile")
     p_pdel.add_argument("name", help="Profile name")
@@ -920,6 +937,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             print(preview_updates(args.source or default_downloads_dir(), kit_dir, data_dir, LOADER_DIR, args.game))
         elif args.command in ("apply", "install"):
+            if args.preview and args.switch_saves:
+                raise ValueError("Use --preview or --switch-saves.")
             mods = discover_mods(kit_dir, data_dir)
             if args.mod:
                 chosen = select_mods(mods, args.mod)
@@ -962,6 +981,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_unknown_build_survival=not args.no_survival,
                 backup_saves=not args.no_save_backup,
                 omitted_mod_ids=omitted,
+                switch_saves=args.switch_saves,
             )
             host_label = "version.dll host + " if state.get("host_dll") else ""
             print(f"Deployed {host_label}{len(state['enabled_mods'])} mod(s) into {args.game.expanduser().resolve()}")
@@ -970,6 +990,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Save backup: {state['save_backup_id']} (saves untouched)")
             if state.get("stashed_modded_backup_id"):
                 print(f"Modded save: {state['stashed_modded_backup_id']} available via 'saves restore --backup ...'")
+            _print_save_switch(state)
             if state.get("skipped_mods"):
                 print(f"Skipped    : {', '.join(state['skipped_mods'])}")
             if state.get("chainload_dlls"):
@@ -991,6 +1012,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 profile_dir=args.profile_dir,
                 backup_saves=not args.no_save_backup,
                 restore_vanilla_saves=args.restore_vanilla_saves,
+                switch_saves=args.switch_saves,
             )
             if res.get("restored_foreign_host"):
                 print(f"Removed our runtime host and managed mods from {args.game.expanduser().resolve()} and restored previous third-party version.dll.")
@@ -1003,6 +1025,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             elif res.get("save_backup_id"):
                 print(f"Saves untouched (safety backup saved as {res['save_backup_id']}).")
+            _print_save_switch(res)
             if res.get("preserved_site_edits"):
                 print(f"Backed up {len(res['preserved_site_edits'])} player-modified map file(s) before map removal.")
             if res.get("vf_sidecar_count"):
@@ -1124,9 +1147,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                         chainload_mods_dirs=rec.get("chainload_mods_dirs") or None,
                         overlay_order=rec["overlay_order"] or None,
                         profile_dir=args.profile_dir,
+                        switch_saves=args.switch_saves,
                     )
                     print(f"Loaded and applied profile '{args.name}' ({len(state['enabled_mods'])} mod(s) active).")
+                    _print_save_switch(state)
                 else:
+                    if args.switch_saves:
+                        raise ValueError("Profile load requires --game when switching save sets.")
                     print(f"Profile     : {args.name}")
                     print(f"Enabled mods: {', '.join(rec['enabled_ids']) or 'none'}")
                     print(f"Overlay ord : {', '.join(rec['overlay_order']) or '(default)'}")

@@ -269,13 +269,32 @@ refusing a loadout with no surviving mod or chainload.
   against an actual Flower Hill backup and preserved distinct current
   progress. Native Windows game load, a real refusal, live Steam Cloud,
   and the next extracted bundle remain open.
-- [ ] Look into using the existing save checks and snapshots to switch both the
-  mod loadout and its saves together. Keep the active save when it is compatible
-  with both modes. For mods that change sites or require their own save data,
-  preserve the latest vanilla and modded progress separately and offer to resume
-  the matching save set when switching back. Include mod sidecars and edited map
-  files. Check repeated round trips, a missing or changed mod, and Steam Cloud
-  syncing before calling the switch seamless.
+
+Use **Advanced → Save sets** in either desktop loader or pass
+`--switch-saves` to `apply`, `profile load --game GAME`, or `uninstall`.
+Start from a verified vanilla install and keep using the switch actions for that
+profile. Close the game before switching. The loader archives the departing
+mode before installing or removing mods. After verifying the deployment, it
+resumes the latest matching vanilla or modded progress, including exact save
+slots, Vehicle Framework sidecars, player progression, and files in managed map
+directories. Unrelated sites, player controls, and the Steam Cloud marker stay
+in place.
+
+Presentation-only mods can share the active vanilla saves. A new map-only
+loadout can start with a copy of vanilla progress. A new site-changing
+loadout archives mismatched save slots and starts with separate saves. Package
+bytes, load order, game build, and the verified deployed inputs determine
+whether a previous save set can be resumed. The switch requires the same
+profile and game installation and defers when stock files have changed, a
+foreign loader is present, or pending in-game choices would change the loadout.
+
+Retry the same action after a failed switch. The pending journal retains the
+departing snapshot and records any unfinished save replacement. Standard
+Apply, Uninstall, and manual backup recovery retain their existing behavior
+outside a pending switch. Isolated tests cover two round trips, changed
+package bytes, edited map additions and deletions, exact sidecars, and recovery
+after interrupted Apply and Uninstall. In-game behavior and live Steam Cloud
+sync still need verification.
 
 ### Update from a bundle or local downloads
 

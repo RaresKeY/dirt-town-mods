@@ -289,6 +289,7 @@ def build_portable_zip(
         "library.py",
         "main.py",
         "packs.py",
+        "save_sets.py",
         "saves.py",
         "steam.py",
         "theme.py",
