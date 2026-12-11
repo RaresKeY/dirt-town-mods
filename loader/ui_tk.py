@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import queue
 import struct
 import subprocess
 import sys
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 import zlib
@@ -65,9 +67,12 @@ from core import (
     is_our_runtime_host_dll,
     load_loader_media,
     load_overlay_order,
+    load_persistent_hash_cache,
     load_profiles,
     load_trust_prefs,
     mod_matches_mp_filter,
+    mod_matches_search_query,
+    mod_matches_sidebar_filters,
     normalize_chainload_name,
     parse_chainload_csv,
     parse_chainload_mods_dir_csv,
@@ -347,19 +352,88 @@ def _decode_png_rgb_stdlib(data: bytes) -> tuple[int, int, bytes]:
     return width, height, b"".join(rows)
 
 
-def _resize_rgb_to_ppm(src_w: int, src_h: int, rgb: bytes, dst_w: int, dst_h: int) -> bytes:
-    """Fast stdlib RGB resize into binary PPM (P6) bytes accepted natively by Tk PhotoImage."""
+def _parse_ppm_p6(data: bytes) -> tuple[int, int, bytes]:
+    """Parse binary PPM (P6) bytes emitted by Tk PhotoImage `data -format ppm` into (w, h, rgb_bytes)."""
+    n = len(data)
+    if n < 11 or data[:2] != b"P6":
+        raise ValueError("Not a binary P6 PPM stream")
+    pos = 2
+    tokens: list[bytes] = []
+    while len(tokens) < 3 and pos < n:
+        ch = data[pos]
+        if ch in (9, 10, 11, 12, 13, 32):
+            pos += 1
+        elif ch == 35:  # '#' comment line
+            nl = data.find(b"\n", pos)
+            pos = n if nl < 0 else nl + 1
+        else:
+            start = pos
+            while pos < n and data[pos] not in (9, 10, 11, 12, 13, 32, 35):
+                pos += 1
+            tokens.append(data[start:pos])
+    if len(tokens) != 3 or pos >= n:
+        raise ValueError("Truncated PPM header")
+    w = int(tokens[0])
+    h = int(tokens[1])
+    maxval = int(tokens[2])
+    if w <= 0 or h <= 0 or maxval != 255:
+        raise ValueError(f"Unsupported PPM geometry ({w}x{h} maxval={maxval})")
+    payload = data[pos + 1:]
+    expected = w * h * 3
+    if len(payload) < expected:
+        raise ValueError("Truncated PPM pixel payload")
+    return w, h, payload[:expected]
+
+
+def _decode_image_rgb_via_tk(master: tk.Misc, path: Path) -> tuple[int, int, bytes]:
+    """Decode PNG/GIF/PPM via Tk 8.6+ native C loader and extract raw RGB bytes (~20-50x faster than stdlib Paeth)."""
+    photo = tk.PhotoImage(master=master, file=str(path))
+    if photo.width() <= 0 or photo.height() <= 0:
+        raise tk.TclError("Empty native PhotoImage")
+    raw_ppm = photo.tk.call(photo.name, "data", "-format", "ppm")
+    if isinstance(raw_ppm, str):
+        raw_ppm = raw_ppm.encode("latin-1")
+    elif not isinstance(raw_ppm, (bytes, bytearray)):
+        raise ValueError("Unexpected PhotoImage PPM payload type")
+    return _parse_ppm_p6(bytes(raw_ppm))
+
+
+def _resize_rgb_to_ppm(
+    src_w: int,
+    src_h: int,
+    rgb: bytes,
+    dst_w: int,
+    dst_h: int,
+    *,
+    cover: bool = False,
+) -> bytes:
+    """Fast stdlib RGB resize (with optional aspect-preserving center crop) into binary PPM (P6) bytes."""
     dst_w = max(1, int(dst_w))
     dst_h = max(1, int(dst_h))
     header = f"P6\n{dst_w} {dst_h}\n255\n".encode("ascii")
-    if dst_w == src_w and dst_h == src_h:
+    if not cover and dst_w == src_w and dst_h == src_h:
+        return header + rgb
+    if cover:
+        target_ratio = dst_w / float(dst_h)
+        src_ratio = src_w / float(src_h)
+        if src_ratio > target_ratio:
+            cw = max(1, min(src_w, int(round(src_h * target_ratio))))
+            x0 = (src_w - cw) // 2
+            y0, ch = 0, src_h
+        else:
+            ch = max(1, min(src_h, int(round(src_w / target_ratio))))
+            y0 = (src_h - ch) // 2
+            x0, cw = 0, src_w
+    else:
+        x0, y0, cw, ch = 0, 0, src_w, src_h
+    if x0 == 0 and y0 == 0 and cw == src_w and ch == src_h and dst_w == src_w and dst_h == src_h:
         return header + rgb
     row_stride = src_w * 3
-    x_offs = [((x * src_w) // dst_w) * 3 for x in range(dst_w)]
+    x_offs = [(x0 + (x * cw) // dst_w) * 3 for x in range(dst_w)]
     out = bytearray(dst_w * dst_h * 3)
     oi = 0
     for y in range(dst_h):
-        sy = (y * src_h) // dst_h
+        sy = y0 + (y * ch) // dst_h
         row = rgb[sy * row_stride:(sy + 1) * row_stride]
         for xo in x_offs:
             out[oi] = row[xo]
@@ -370,7 +444,7 @@ def _resize_rgb_to_ppm(src_w: int, src_h: int, rgb: bytes, dst_w: int, dst_h: in
 
 
 class _TkImageCache:
-    """Offline image loader/scaler returning native tk.PhotoImage (uses Pillow when available, stdlib PNG fallback otherwise)."""
+    """Offline image loader/scaler returning native tk.PhotoImage (Pillow -> native Tk C PNG -> stdlib PNG fallback)."""
 
     def __init__(self, master: tk.Misc, *, max_raw: int = 48, max_scaled: int = 96, force_stdlib: bool = False) -> None:
         self._master = master
@@ -393,6 +467,13 @@ class _TkImageCache:
             if _PILImage is not None and not self.force_stdlib:
                 im = _PILImage.open(path).convert("RGB")
                 val: tuple[str, object] = ("pil", im)
+            elif not self.force_stdlib:
+                # Tk 8.6+ decodes PNG/GIF/PPM natively in C (~20-50x faster than pure-Python Paeth).
+                try:
+                    val = ("rgb", _decode_image_rgb_via_tk(self._master, path))
+                except (tk.TclError, ValueError):
+                    raw = path.read_bytes()
+                    val = ("rgb", _decode_png_rgb_stdlib(raw))
             else:
                 raw = path.read_bytes()
                 val = ("rgb", _decode_png_rgb_stdlib(raw))
@@ -445,19 +526,17 @@ class _TkImageCache:
                     resized = im.resize((rw, rh), _PILImage.Resampling.LANCZOS)  # type: ignore[attr-defined]
                 tw, th = resized.size
                 ppm = f"P6\n{tw} {th}\n255\n".encode("ascii") + resized.tobytes()
+                photo = tk.PhotoImage(master=self._master, data=ppm)
             else:
                 sw, sh, rgb = payload  # type: ignore[misc]
                 if cover:
-                    scale = max(max_w / float(sw), max_h / float(sh))
-                    tw = max(1, min(max_w, int(round(sw * scale))))
-                    th = max(1, min(max_h, int(round(sh * scale))))
-                    ppm = _resize_rgb_to_ppm(sw, sh, rgb, max_w, max_h)
+                    ppm = _resize_rgb_to_ppm(sw, sh, rgb, max_w, max_h, cover=True)
                 else:
                     scale = min(max_w / float(sw), max_h / float(sh))
                     tw = max(1, int(round(sw * scale)))
                     th = max(1, int(round(sh * scale)))
-                    ppm = _resize_rgb_to_ppm(sw, sh, rgb, tw, th)
-            photo = tk.PhotoImage(master=self._master, data=ppm)
+                    ppm = _resize_rgb_to_ppm(sw, sh, rgb, tw, th, cover=False)
+                photo = tk.PhotoImage(master=self._master, data=ppm)
         except Exception:
             return None
 
@@ -782,6 +861,9 @@ class _TkMediaShowcase(tk.Frame):
         self._thumb_widgets: list[tk.Label] = []
         self._pair_buttons: list[tk.Button] = []
         self._hero_photo: tk.PhotoImage | None = None
+        self._last_hero_render_key: tuple[Path, int, int] | None = None
+        self._hero_resize_after_id: str | None = None
+        self.bind("<Destroy>", self._on_destroy, add="+")
         self._mode = "gallery"
         self._selected_index = 0
         self._selected_cmp = 0
@@ -831,7 +913,7 @@ class _TkMediaShowcase(tk.Frame):
             self.stage_frame, bg=SURFACE, height=176, highlightthickness=1, highlightbackground="#2d2d2d",
             bd=0, cursor="hand2",
         )
-        self.hero_canvas.bind("<Configure>", lambda _e: self._render_hero())
+        self.hero_canvas.bind("<Configure>", lambda _e: self._schedule_hero_render())
         self.hero_canvas.bind("<Button-1>", lambda _e: self.open_lightbox())
 
         self.comparison_slider = _TkComparisonSlider(self.stage_frame, cache, height=176)
@@ -865,6 +947,7 @@ class _TkMediaShowcase(tk.Frame):
         self._comparisons = list(media.comparisons) if media is not None else []
         self._selected_index = 0
         self._selected_cmp = 0
+        self._last_hero_render_key = None
 
         for child in self.thumb_inner.winfo_children():
             child.destroy()
@@ -961,13 +1044,46 @@ class _TkMediaShowcase(tk.Frame):
             self._mode = "compare"
             self._sync_stage()
 
-    def _render_hero(self) -> None:
+    def _on_destroy(self, event) -> None:
+        if getattr(event, "widget", None) is self:
+            self.cancel_pending_renders()
+
+    def cancel_pending_renders(self) -> None:
+        if self._hero_resize_after_id is not None:
+            try:
+                self.after_cancel(self._hero_resize_after_id)
+            except tk.TclError:
+                pass
+            self._hero_resize_after_id = None
+
+    def _schedule_hero_render(self) -> None:
         if self._mode != "gallery" or not self._gallery_items:
             return
         w = max(200, self.hero_canvas.winfo_width() if self.hero_canvas.winfo_width() > 20 else 312)
         h = max(120, self.hero_canvas.winfo_height() if self.hero_canvas.winfo_height() > 20 else 176)
         img = self._gallery_items[self._selected_index]
+        if (img.path, w, h) == self._last_hero_render_key and self._hero_photo is not None:
+            return
+        self.cancel_pending_renders()
+        self._hero_resize_after_id = self.after(20, self._render_hero)
+
+    def _render_hero(self) -> None:
+        self._hero_resize_after_id = None
+        if self._mode != "gallery" or not self._gallery_items:
+            return
+        try:
+            if not self.hero_canvas.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        w = max(200, self.hero_canvas.winfo_width() if self.hero_canvas.winfo_width() > 20 else 312)
+        h = max(120, self.hero_canvas.winfo_height() if self.hero_canvas.winfo_height() > 20 else 176)
+        img = self._gallery_items[self._selected_index]
+        render_key = (img.path, w, h)
+        if render_key == self._last_hero_render_key and self._hero_photo is not None:
+            return
         self._hero_photo = self._cache.get_fitted(img.path, w - 2, h - 2)
+        self._last_hero_render_key = render_key if self._hero_photo is not None else None
         self.hero_canvas.delete("all")
         if self._hero_photo is not None:
             self.hero_canvas.create_image(w // 2, h // 2, anchor="center", image=self._hero_photo)
@@ -1693,6 +1809,8 @@ class TkLoaderApp:
         data_dir: Path,
         loader_dir: Path,
         initial_paths: list[Path] | None = None,
+        *,
+        defer_initial_refresh: bool = False,
     ):
         self.root = root
         self.kit_dir = kit_dir
@@ -1700,6 +1818,17 @@ class TkLoaderApp:
         self.loader_dir = loader_dir
         self._initial_paths: list[Path] = [Path(p) for p in (initial_paths or ())]
         self._dnd_uninstall = None
+        self._initializing = True
+        self._updating_profile_var = False
+        self._closing = False
+        self._refresh_generation = 0
+        self._inspect_in_flight = False
+        self._initial_refresh_pending = bool(defer_initial_refresh)
+        self._deferred_media_pending = bool(defer_initial_refresh)
+        self._deferred_media_after_id: str | None = None
+        self._inspect_poll_after_id: str | None = None
+        self._inspect_queue: queue.SimpleQueue[tuple[int, GameStatus | None, Exception | None]] = queue.SimpleQueue()
+        load_persistent_hash_cache(self.data_dir)
         self.prefs_path = data_dir / "loader-prefs.json"
         self.prefs = self._load_prefs()
         self.mods: list[ModPackage] = []
@@ -1712,6 +1841,7 @@ class TkLoaderApp:
         self._row_widgets: dict[str, tuple[tk.Frame, tk.Checkbutton, tk.Label, tk.Label]] = {}
         self._row_mp_widgets: dict[str, tuple[tk.Frame, tk.Frame, tk.Label]] = {}
         self._mp_filter: str = "all"
+        self._search_query: str = ""
         self._mp_filter_label_to_key: dict[str, str] = {}
         self._mp_filter_key_to_label: dict[str, str] = {}
         self._mp_summary_tooltip_text: str = ""
@@ -1721,6 +1851,8 @@ class TkLoaderApp:
         self._loader_media: ModMedia | None = load_loader_media(self.loader_dir)
         self._active_banner_path: Path | None = None
         self._banner_photo: tk.PhotoImage | None = None
+        self._last_banner_render_key: tuple[Path, int, int] | None = None
+        self._banner_resize_after_id: str | None = None
         self._active_media_key: tuple[str, int] | None = None
 
         root.title("Dirt Town Native Mod Loader")
@@ -1805,6 +1937,60 @@ class TkLoaderApp:
         self.mp_filter_menu["menu"].configure(bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG)
         self.mp_filter_menu.pack(fill="x")
 
+        # Compact Live Search Bar directly above the mod list
+        search_bar = tk.Frame(left, bg=BG)
+        search_bar.pack(fill="x", pady=(0, 6))
+        self._search_box = tk.Frame(
+            search_bar, bg=FIELD, highlightbackground=BORDER, highlightcolor=GOOD, highlightthickness=1,
+        )
+        self._search_box.pack(fill="x")
+        self.search_var = tk.StringVar(value="")
+        search_inner = tk.Frame(self._search_box, bg=FIELD)
+        search_inner.pack(side="left", fill="both", expand=True, padx=(6, 2), pady=2)
+        self.search_entry = tk.Entry(
+            search_inner,
+            textvariable=self.search_var,
+            bg=FIELD,
+            fg=FG,
+            insertbackground=FG,
+            font=(UI_FONT, 8),
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+        )
+        self.search_entry.pack(fill="x", expand=True, ipady=1)
+        self._search_placeholder_lbl = tk.Label(
+            search_inner,
+            text="Search mods…",
+            bg=FIELD,
+            fg=MUTED,
+            font=(UI_FONT, 8),
+            anchor="w",
+            cursor="xterm",
+        )
+        self._search_placeholder_lbl.place(x=1, rely=0.5, anchor="w")
+        self._search_placeholder_lbl.bind("<Button-1>", lambda _e: self.search_entry.focus_set())
+        self.search_entry.bind("<FocusIn>", lambda _e: self._search_box.configure(highlightbackground=GOOD))
+        self.search_entry.bind("<FocusOut>", lambda _e: self._search_box.configure(highlightbackground=BORDER))
+        self.search_entry.bind("<Escape>", lambda _e: (self.clear_search(), "break")[1])
+        self.search_clear_btn = tk.Button(
+            self._search_box,
+            text="×",
+            bg=FIELD,
+            fg=MUTED,
+            activebackground=BTN_ACTIVE,
+            activeforeground=FG,
+            font=(UI_FONT, 9, "bold"),
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            padx=5,
+            pady=0,
+            cursor="hand2",
+            command=self.clear_search,
+        )
+        self.search_var.trace_add("write", lambda *_: self._on_search_changed())
+
         list_wrap = tk.Frame(left, bg=BG)
         list_wrap.pack(fill="both", expand=True)
         self._mods_canvas = tk.Canvas(list_wrap, bg=BG, highlightthickness=0, bd=0)
@@ -1820,6 +2006,37 @@ class TkLoaderApp:
         self.mods_box.bind("<Configure>", lambda _e: self._mods_canvas.configure(scrollregion=self._mods_canvas.bbox("all")))
         self._mods_canvas.bind("<Configure>", lambda e: self._mods_canvas.itemconfigure(self._mods_window, width=e.width))
         self._bind_mods_mousewheel(self._mods_canvas, self.mods_box)
+
+        self._empty_filter_frame = tk.Frame(list_wrap, bg=BG, padx=6, pady=10)
+        self._empty_filter_var = tk.StringVar(value="")
+        self._empty_filter_lbl = tk.Label(
+            self._empty_filter_frame,
+            textvariable=self._empty_filter_var,
+            bg=BG,
+            fg=MUTED,
+            font=(UI_FONT, 9),
+            justify="left",
+            anchor="w",
+            wraplength=280,
+        )
+        self._empty_filter_lbl.pack(fill="x", pady=(0, 6))
+        self._clear_filters_btn = tk.Button(
+            self._empty_filter_frame,
+            text="Clear search",
+            bg=BTN,
+            fg=FG,
+            activebackground=BTN_ACTIVE,
+            activeforeground=FG,
+            font=(UI_FONT, 8),
+            relief="flat",
+            highlightbackground=BORDER,
+            highlightthickness=1,
+            padx=8,
+            pady=2,
+            cursor="hand2",
+            command=self.clear_sidebar_filters,
+        )
+        self._clear_filters_btn.pack(anchor="w")
 
         # Quiet Active-Selection Co-op Readiness Line (packed below _sb_rule when mods exist)
         self._sb_rule = tk.Frame(left, bg=BORDER, height=1)
@@ -1883,7 +2100,7 @@ class TkLoaderApp:
             self._info_col, bg=SURFACE, height=104, highlightthickness=1, highlightbackground="#2d2d2d",
             bd=0, cursor="hand2",
         )
-        self.banner_canvas.bind("<Configure>", lambda _e: self._render_banner())
+        self.banner_canvas.bind("<Configure>", lambda _e: self._schedule_banner_render())
         self.banner_canvas.bind("<Button-1>", lambda _e: self._on_banner_clicked())
 
         # Mod Title Header + Edit Config (shown only when editable configs exist)
@@ -2009,7 +2226,7 @@ class TkLoaderApp:
         games = steam.discover()
         default_game = self.prefs.get("game") or (str(games[0]) if games else "")
         self.game_var = tk.StringVar(value=default_game)
-        self.game_var.trace_add("write", lambda *_: self.refresh_state())
+        self.game_var.trace_add("write", lambda *_: self._on_game_dir_changed())
 
         game_row = tk.Frame(self._form_frame, bg=INSTALL_BG)
         game_row.pack(fill="x", pady=(0, 5))
@@ -2158,7 +2375,7 @@ class TkLoaderApp:
 
         self.refresh_profiles()
         self.reload_mods(restore_ingame=True)
-        self.refresh_state()
+        self._initializing = False
 
         dnd_mod = win_dnd
         if dnd_mod is None:
@@ -2171,8 +2388,14 @@ class TkLoaderApp:
             if dnd_mod is not None
             else None
         )
-        if self._dnd_uninstall is not None:
-            self.root.bind("<Destroy>", self._on_root_destroy, add="+")
+        self.root.bind("<Destroy>", self._on_root_destroy, add="+")
+
+        if defer_initial_refresh:
+            self.refresh_state(async_inspect=True)
+            self._deferred_media_after_id = self.root.after(1, self._run_deferred_media_panel)
+        else:
+            self.refresh_state()
+
         if self._initial_paths:
             self.root.after(0, lambda paths=list(self._initial_paths): self.on_dropped_files(paths))
 
@@ -2279,9 +2502,18 @@ class TkLoaderApp:
             return self._last_status.profile_dir
         return None
 
+    def _on_game_dir_changed(self) -> None:
+        if self._initializing:
+            return
+        self.refresh_state()
+
     def _on_profile_dir_changed(self) -> None:
-        self.prefs["profile_dir"] = self.profile_dir_var.get().strip()
-        self._save_prefs()
+        if self._initializing or self._updating_profile_var:
+            return
+        val = self.profile_dir_var.get().strip()
+        if self.prefs.get("profile_dir") != val:
+            self.prefs["profile_dir"] = val
+            self._save_prefs()
         self.refresh_state()
 
     def _selected_mod(self) -> ModPackage | None:
@@ -2306,12 +2538,43 @@ class TkLoaderApp:
         return ordered
 
     def select_mod(self, mod_id: str | None) -> None:
+        if not self._initializing and self._deferred_media_pending:
+            self._deferred_media_pending = False
         changed = mod_id != self._selected_mod_id
         self._selected_mod_id = mod_id
         self._refresh_selected_mod_ui()
         self._refresh_row_styles()
         if changed:
             self._right_canvas.yview_moveto(0.0)
+
+    def _on_search_changed(self) -> None:
+        raw = self.search_var.get()
+        self._search_query = raw.strip()
+        if raw:
+            self._search_placeholder_lbl.place_forget()
+            if not self.search_clear_btn.winfo_manager():
+                self.search_clear_btn.pack(side="right", padx=(0, 2), pady=1)
+        else:
+            self._search_placeholder_lbl.place(x=1, rely=0.5, anchor="w")
+            self.search_clear_btn.pack_forget()
+        if not self._initializing:
+            self._apply_sidebar_filters()
+
+    def set_search_query(self, query: str) -> None:
+        """Set the sidebar search bar query and immediately filter visible mod rows."""
+        self.search_var.set(query or "")
+
+    def clear_search(self) -> None:
+        """Clear the sidebar search query without affecting enabled mod checkboxes."""
+        if self.search_var.get():
+            self.search_var.set("")
+
+    def clear_sidebar_filters(self) -> None:
+        """Clear both the search query and active multiplayer scope filter."""
+        if self.search_var.get():
+            self.search_var.set("")
+        if self._mp_filter != "all":
+            self.set_mp_filter("all")
 
     def _refresh_mp_filter_choices(self) -> None:
         choices = build_mp_filter_choices(self.mods)
@@ -2338,10 +2601,13 @@ class TkLoaderApp:
             return False
         self._mp_filter = filter_key
         self.mp_filter_var.set(self._mp_filter_key_to_label[filter_key])
-        self._apply_mp_filter()
+        self._apply_sidebar_filters()
         return True
 
     def _apply_mp_filter(self) -> None:
+        self._apply_sidebar_filters()
+
+    def _apply_sidebar_filters(self) -> None:
         visible_ids: list[str] = []
         for mod in self.mods:
             widgets = self._row_widgets.get(mod.id)
@@ -2349,9 +2615,31 @@ class TkLoaderApp:
                 continue
             row = widgets[0]
             row.pack_forget()
-            if mod_matches_mp_filter(mod, self._mp_filter):
+            if mod_matches_sidebar_filters(mod, self._mp_filter, self._search_query):
                 row.pack(fill="x", pady=1)
                 visible_ids.append(mod.id)
+
+        if self.mods and not visible_ids:
+            self._mods_canvas.pack_forget()
+            self._mods_scroll.pack_forget()
+            mp_lbl = MULTIPLAYER_SHORT_LABELS.get(self._mp_filter, self._mp_filter)
+            if self._search_query and self._mp_filter != "all":
+                self._empty_filter_var.set(f"No mods match '{self._search_query}' in {mp_lbl}.")
+                self._clear_filters_btn.configure(text="Reset filters")
+            elif self._search_query:
+                self._empty_filter_var.set(f"No mods match '{self._search_query}'.")
+                self._clear_filters_btn.configure(text="Clear search")
+            else:
+                self._empty_filter_var.set(f"No {mp_lbl} mods found.")
+                self._clear_filters_btn.configure(text="Show all mods")
+            if not self._empty_filter_frame.winfo_manager():
+                self._empty_filter_frame.pack(fill="both", expand=True)
+        else:
+            self._empty_filter_frame.pack_forget()
+            if not self._mods_canvas.winfo_manager():
+                self._mods_canvas.pack(side="left", fill="both", expand=True)
+                self._mods_scroll.pack(side="right", fill="y")
+
         if visible_ids and (self._selected_mod_id not in visible_ids):
             self._selected_mod_id = visible_ids[0]
         self._mods_canvas.configure(scrollregion=self._mods_canvas.bbox("all"))
@@ -2363,9 +2651,12 @@ class TkLoaderApp:
         total = len(self.mods)
         enabled = self.enabled_mods()
         enabled_cnt = len(enabled)
-        visible_cnt = sum(1 for m in self.mods if mod_matches_mp_filter(m, self._mp_filter))
-        if self._mp_filter != "all" and total > 0:
-            self.count_var.set(f"{visible_cnt} shown · {enabled_cnt}/{total}")
+        visible_cnt = sum(
+            1 for m in self.mods if mod_matches_sidebar_filters(m, self._mp_filter, self._search_query)
+        )
+        is_filtered = self._mp_filter != "all" or bool(self._search_query)
+        if is_filtered and total > 0:
+            self.count_var.set(f"{visible_cnt} shown · {enabled_cnt} / {total} enabled")
         else:
             self.count_var.set(f"{enabled_cnt} / {total} enabled")
 
@@ -2553,14 +2844,35 @@ class TkLoaderApp:
         self._refresh_overlay_panel()
         return True
 
-    def _render_banner(self) -> None:
-        if self._active_banner_path is None:
+    def _schedule_banner_render(self) -> None:
+        if self._active_banner_path is None or self._closing or self._deferred_media_pending:
             return
-        w = max(240, self.banner_canvas.winfo_width() if self.banner_canvas.winfo_width() > 20 else 380)
+        cur_w = self.banner_canvas.winfo_width()
+        w = max(240, cur_w if cur_w > 20 else 380)
         target_h = max(76, min(114, int(round(w * 372.0 / 1300.0))))
+        if (self._active_banner_path, w, target_h) == self._last_banner_render_key and self._banner_photo is not None:
+            return
+        if self._banner_resize_after_id is not None:
+            try:
+                self.root.after_cancel(self._banner_resize_after_id)
+            except tk.TclError:
+                pass
+        self._banner_resize_after_id = self.root.after(20, self._render_banner)
+
+    def _render_banner(self) -> None:
+        self._banner_resize_after_id = None
+        if self._active_banner_path is None or self._closing:
+            return
+        cur_w = self.banner_canvas.winfo_width()
+        w = max(240, cur_w if cur_w > 20 else 380)
+        target_h = max(76, min(114, int(round(w * 372.0 / 1300.0))))
+        render_key = (self._active_banner_path, w, target_h)
+        if render_key == self._last_banner_render_key and self._banner_photo is not None:
+            return
         if int(self.banner_canvas.cget("height")) != target_h:
             self.banner_canvas.configure(height=target_h)
         self._banner_photo = self._img_cache.get_fitted(self._active_banner_path, w - 2, target_h - 2, cover=False)
+        self._last_banner_render_key = render_key if self._banner_photo is not None else None
         self.banner_canvas.delete("all")
         if self._banner_photo is not None:
             self.banner_canvas.create_image(1, target_h // 2, anchor="w", image=self._banner_photo)
@@ -2573,7 +2885,22 @@ class TkLoaderApp:
             dlg.win.grab_set()
             self.root.wait_window(dlg.win)
 
+    def _run_deferred_media_panel(self) -> None:
+        self._deferred_media_after_id = None
+        self._deferred_media_pending = False
+        if self._closing:
+            return
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self._refresh_media_panel()
+        self._sync_right_scrollregion()
+
     def _refresh_media_panel(self) -> None:
+        if self._deferred_media_pending:
+            return
         mod = self._selected_mod()
         if mod is not None:
             title = mod.name
@@ -2588,19 +2915,26 @@ class TkLoaderApp:
             return
         self._active_media_key = key
 
-        banner_path = media.banner if media is not None else None
-        self._active_banner_path = banner_path
-        self.banner_canvas.pack_forget()
-        if banner_path is not None:
-            self.banner_canvas.pack(fill="x", pady=(0, 6), before=self._mod_hdr_row)
-            self._render_banner()
-
         self._hero_vrule.pack_forget()
         self.media_showcase.pack_forget()
         if self.media_showcase.set_media(title, media):
             self._hero_vrule.pack(side="left", fill="y", padx=(12, 12))
             self.media_showcase.configure(width=310)
             self.media_showcase.pack(side="left", fill="y", anchor="n")
+
+        banner_path = media.banner if media is not None else None
+        self._active_banner_path = banner_path
+        self._last_banner_render_key = None
+        if self._banner_resize_after_id is not None:
+            try:
+                self.root.after_cancel(self._banner_resize_after_id)
+            except tk.TclError:
+                pass
+            self._banner_resize_after_id = None
+        self.banner_canvas.pack_forget()
+        if banner_path is not None:
+            self.banner_canvas.pack(fill="x", pady=(0, 6), before=self._mod_hdr_row)
+            self._render_banner()
 
     def _refresh_selected_mod_ui(self) -> None:
         mod = self._selected_mod()
@@ -2973,6 +3307,10 @@ class TkLoaderApp:
         self._row_mp_widgets.clear()
 
         if not self.mods:
+            self._empty_filter_frame.pack_forget()
+            if not self._mods_canvas.winfo_manager():
+                self._mods_canvas.pack(side="left", fill="both", expand=True)
+                self._mods_scroll.pack(side="right", fill="y")
             empty_lbl = tk.Label(
                 self.mods_box, text="No mods imported yet.\nClick 'Import Mod ZIP…'.",
                 bg=BG, fg=MUTED, font=(UI_FONT, 9), justify="left", anchor="w",
@@ -3105,7 +3443,8 @@ class TkLoaderApp:
                 command=make_pick(var, spec.id, spec.filename),
             ).pack(side="left")
             self.provider_vars[spec.id] = var
-        self.refresh_state()
+        if not self._initializing:
+            self.refresh_state()
 
     def create_config_dialog(self) -> TkConfigEditorDialog | None:
         mod = self._selected_mod()
@@ -3200,15 +3539,106 @@ class TkLoaderApp:
         if visible:
             self.profile_row.pack(fill="x", pady=(0, 5), before=self._status_row)
 
-    def refresh_state(self) -> None:
+    def _apply_game_status(self, st: GameStatus | None, err: Exception | None = None) -> None:
+        needs_profile = any(m.kind in ("official", "map") for m in self.mods)
+        if err is not None or st is None:
+            self._last_status = None
+            self.header_meta_var.set(_format_header_meta(None))
+            self.badge_var.set(str(err) if err is not None else "Select folder containing dirttown.exe")
+            self.badge_lbl.configure(fg=ERR if err is not None else WARN)
+            self._rebuild_health_banner(None)
+            self.uninstall_btn.configure(state="disabled")
+            self._refresh_config_button()
+            return
+
+        self._last_status = st
+        self.header_meta_var.set(_format_header_meta(st))
+        self.badge_var.set(_format_ui_status_line(st))
+        has_err = any(i.severity == "error" for i in st.health_issues)
+        has_warn = any(i.severity == "warn" for i in st.health_issues)
+        if has_err:
+            badge_fg = ERR
+        elif has_warn or not st.exe_is_stock:
+            badge_fg = WARN
+        elif st.host_installed or st.active_non_native:
+            badge_fg = GOOD
+        else:
+            badge_fg = MUTED
+        self.badge_lbl.configure(fg=badge_fg)
+
+        if st.profile_dir is not None and not self.profile_dir_var.get().strip():
+            self._updating_profile_var = True
+            try:
+                self.profile_dir_var.set(str(st.profile_dir))
+                if self.prefs.get("profile_dir") != str(st.profile_dir):
+                    self.prefs["profile_dir"] = str(st.profile_dir)
+                    self._save_prefs()
+            finally:
+                self._updating_profile_var = False
+        self._set_profile_row_visible(needs_profile or self._advanced_expanded)
+
+        if st.chainload_dlls and not self.chainload_var.get().strip():
+            self.chainload_var.set(", ".join(st.chainload_dlls))
+            if not self._advanced_expanded:
+                self._toggle_advanced_section()
+        if st.chainload_mods_dirs and not self.chainload_iso_var.get().strip():
+            self.chainload_iso_var.set(format_chainload_mods_dir_csv(st.chainload_mods_dirs))
+            if not self._advanced_expanded:
+                self._toggle_advanced_section()
+        self._rebuild_health_banner(st)
+        self.uninstall_btn.configure(
+            state="normal" if (st.host_installed or st.active_mods or st.active_non_native) else "disabled"
+        )
+        self._refresh_config_button()
+
+    def _poll_async_inspect(self) -> None:
+        self._inspect_poll_after_id = None
+        if self._closing:
+            self._inspect_in_flight = False
+            self._initial_refresh_pending = False
+            return
+        try:
+            if not self.root.winfo_exists():
+                self._inspect_in_flight = False
+                self._initial_refresh_pending = False
+                return
+        except tk.TclError:
+            self._inspect_in_flight = False
+            self._initial_refresh_pending = False
+            return
+
+        latest: tuple[int, GameStatus | None, Exception | None] | None = None
+        while True:
+            try:
+                item = self._inspect_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item[0] == self._refresh_generation:
+                latest = item
+
+        if latest is not None:
+            self._inspect_in_flight = False
+            self._initial_refresh_pending = False
+            self._apply_game_status(latest[1], latest[2])
+            return
+
+        if self._inspect_in_flight:
+            self._inspect_poll_after_id = self.root.after(15, self._poll_async_inspect)
+
+    def refresh_state(self, *, async_inspect: bool = False) -> None:
+        self._refresh_generation += 1
+        gen = self._refresh_generation
         raw = self.game_var.get().strip()
-        self.prefs["game"] = raw
-        self._save_prefs()
+        if self.prefs.get("game") != raw:
+            self.prefs["game"] = raw
+            self._save_prefs()
         has_game = bool(raw and (Path(raw).expanduser() / "dirttown.exe").is_file())
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         self.apply_btn.configure(state="normal" if has_game else "disabled")
         self.diag_btn.configure(state="normal" if has_game else "disabled")
         if not has_game:
+            self._inspect_in_flight = False
+            self._initial_refresh_pending = False
             self._last_status = None
             self.header_meta_var.set(_format_header_meta(None))
             self.badge_var.set("Select folder containing dirttown.exe")
@@ -3218,52 +3648,54 @@ class TkLoaderApp:
             self.uninstall_btn.configure(state="disabled")
             self._refresh_config_button()
             return
+
+        if async_inspect:
+            self._inspect_in_flight = True
+            self.badge_var.set("Checking Dirt Town install…")
+            self.badge_lbl.configure(fg=MUTED)
+            self.uninstall_btn.configure(state="disabled")
+            self._set_profile_row_visible(needs_profile or self._advanced_expanded)
+            game_path = Path(raw)
+            kit_dir = self.kit_dir
+            loader_dir = self.loader_dir
+            data_dir = self.data_dir
+            explicit_profile = self._explicit_profile_dir()
+
+            def _worker() -> None:
+                try:
+                    st = inspect_game(
+                        game_path,
+                        kit_dir,
+                        loader_dir,
+                        profile_dir=explicit_profile,
+                        data_dir=data_dir,
+                    )
+                    self._inspect_queue.put((gen, st, None))
+                except Exception as err:
+                    self._inspect_queue.put((gen, None, err))
+
+            threading.Thread(target=_worker, name="dt-inspect-game-tk", daemon=True).start()
+            if self._inspect_poll_after_id is not None:
+                try:
+                    self.root.after_cancel(self._inspect_poll_after_id)
+                except tk.TclError:
+                    pass
+            self._inspect_poll_after_id = self.root.after(15, self._poll_async_inspect)
+            return
+
+        self._inspect_in_flight = False
+        self._initial_refresh_pending = False
         try:
             st = inspect_game(
                 Path(raw),
                 self.kit_dir,
                 self.loader_dir,
                 profile_dir=self._explicit_profile_dir(),
+                data_dir=self.data_dir,
             )
-            self._last_status = st
-            self.header_meta_var.set(_format_header_meta(st))
-            self.badge_var.set(_format_ui_status_line(st))
-            has_err = any(i.severity == "error" for i in st.health_issues)
-            has_warn = any(i.severity == "warn" for i in st.health_issues)
-            if has_err:
-                badge_fg = ERR
-            elif has_warn or not st.exe_is_stock:
-                badge_fg = WARN
-            elif st.host_installed or st.active_non_native:
-                badge_fg = GOOD
-            else:
-                badge_fg = MUTED
-            self.badge_lbl.configure(fg=badge_fg)
-
-            if st.profile_dir is not None and not self.profile_dir_var.get().strip():
-                self.profile_dir_var.set(str(st.profile_dir))
-            self._set_profile_row_visible(needs_profile or self._advanced_expanded)
-
-            if st.chainload_dlls and not self.chainload_var.get().strip():
-                self.chainload_var.set(", ".join(st.chainload_dlls))
-                if not self._advanced_expanded:
-                    self._toggle_advanced_section()
-            if st.chainload_mods_dirs and not self.chainload_iso_var.get().strip():
-                self.chainload_iso_var.set(format_chainload_mods_dir_csv(st.chainload_mods_dirs))
-                if not self._advanced_expanded:
-                    self._toggle_advanced_section()
-            self._rebuild_health_banner(st)
-            self.uninstall_btn.configure(
-                state="normal" if (st.host_installed or st.active_mods or st.active_non_native) else "disabled"
-            )
+            self._apply_game_status(st, None)
         except Exception as err:
-            self._last_status = None
-            self.header_meta_var.set(_format_header_meta(None))
-            self.badge_var.set(str(err))
-            self.badge_lbl.configure(fg=ERR)
-            self._rebuild_health_banner(None)
-            self.uninstall_btn.configure(state="disabled")
-        self._refresh_config_button()
+            self._apply_game_status(None, err)
 
     def _provider_map(self) -> dict[str, Path | None]:
         out: dict[str, Path | None] = {}
@@ -3372,13 +3804,28 @@ class TkLoaderApp:
         return imported, errors
 
     def _on_root_destroy(self, event) -> None:
-        if getattr(event, "widget", None) is self.root and self._dnd_uninstall is not None:
-            uninstall = self._dnd_uninstall
-            self._dnd_uninstall = None
-            try:
-                uninstall()
-            except Exception:
-                pass
+        if getattr(event, "widget", None) is self.root:
+            self._closing = True
+            self._inspect_in_flight = False
+            self._initial_refresh_pending = False
+            self._deferred_media_pending = False
+            for attr in ("_banner_resize_after_id", "_deferred_media_after_id", "_inspect_poll_after_id"):
+                aid = getattr(self, attr, None)
+                if aid is not None:
+                    setattr(self, attr, None)
+                    try:
+                        self.root.after_cancel(aid)
+                    except tk.TclError:
+                        pass
+            if hasattr(self, "media_showcase"):
+                self.media_showcase.cancel_pending_renders()
+            if self._dnd_uninstall is not None:
+                uninstall = self._dnd_uninstall
+                self._dnd_uninstall = None
+                try:
+                    uninstall()
+                except Exception:
+                    pass
 
     @staticmethod
     def _packs_module():
@@ -4063,6 +4510,13 @@ def run(
 ) -> int:
     _enable_windows_dpi()
     root = tk.Tk()
-    TkLoaderApp(root, kit_dir, data_dir, loader_dir, initial_paths=initial_paths)
+    TkLoaderApp(
+        root,
+        kit_dir,
+        data_dir,
+        loader_dir,
+        initial_paths=initial_paths,
+        defer_initial_refresh=True,
+    )
     root.mainloop()
     return 0

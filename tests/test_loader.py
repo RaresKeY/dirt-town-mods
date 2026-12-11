@@ -3799,6 +3799,180 @@ class TestLoader(unittest.TestCase):
                     backup_saves=False,
                 )
 
+    def test_persistent_sha256_disk_cache_racily_clean_and_full_verify(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            target = root / "data.pack"
+            payload_v1 = b"STOCK_DATA_PACK_V1" + b"\x11" * 1024
+            target.write_bytes(payload_v1)
+
+            # Set mtime 10s in the past so the file is strictly outside the 2s racily-clean window.
+            settled_t = time.time() - 10.0
+            os.utime(target, (settled_t, settled_t))
+
+            with core._HASH_CACHE_LOCK:
+                core._HASH_CACHE.clear()
+                core._HASH_CACHE_FILE_SIGS.clear()
+                core._HASH_CACHE_DIRTY = False
+
+            # 1. Cold hash reads disk once and saves to sha256-cache.json.
+            with patch.object(core, "sha256_file", wraps=core.sha256_file) as spy_sha:
+                d1 = core.cached_sha256_file(target)
+                self.assertEqual(d1, sha256_bytes(payload_v1))
+                self.assertEqual(spy_sha.call_count, 1)
+                self.assertTrue(core.save_persistent_hash_cache(data_dir))
+                self.assertTrue((data_dir / core.HASH_CACHE_FILENAME).is_file())
+                # Second save without changes is a no-op unless force=True.
+                self.assertFalse(core.save_persistent_hash_cache(data_dir))
+
+            # 2. Simulate a fresh process: wipe in-memory cache, reload from disk, verify zero file reads.
+            with core._HASH_CACHE_LOCK:
+                core._HASH_CACHE.clear()
+                core._HASH_CACHE_FILE_SIGS.clear()
+                core._HASH_CACHE_DIRTY = False
+            loaded = core.load_persistent_hash_cache(data_dir)
+            self.assertGreaterEqual(loaded, 1)
+
+            with patch.object(core, "sha256_file", wraps=core.sha256_file) as spy_sha:
+                d2 = core.cached_sha256_file(target)
+                self.assertEqual(d2, d1)
+                self.assertEqual(spy_sha.call_count, 0)
+
+                # 3. full_verify=True bypasses both in-memory and disk cache unconditionally.
+                d_full = core.cached_sha256_file(target, full_verify=True)
+                self.assertEqual(d_full, d1)
+                self.assertEqual(spy_sha.call_count, 1)
+
+            # 4. Racily-clean guard: file modified within 2s of now MUST re-hash and never trust cache.
+            fresh_t = time.time()
+            os.utime(target, (fresh_t, fresh_t))
+            with patch.object(core, "sha256_file", wraps=core.sha256_file) as spy_sha:
+                d_racy = core.cached_sha256_file(target, now_ns=int(fresh_t * 1e9) + 500_000_000)
+                self.assertEqual(d_racy, d1)
+                self.assertEqual(spy_sha.call_count, 1)
+                # Calling again within 2s still re-hashes (never populated cache while unsettled).
+                d_racy2 = core.cached_sha256_file(target, now_ns=int(fresh_t * 1e9) + 1_000_000_000)
+                self.assertEqual(d_racy2, d1)
+                self.assertEqual(spy_sha.call_count, 2)
+
+            # 5. Modifying content/size invalidates immediately even when settled.
+            payload_v2 = b"MODIFIED_DATA_PACK_V2" + b"\x22" * 2048
+            target.write_bytes(payload_v2)
+            settled_t2 = time.time() - 20.0
+            os.utime(target, (settled_t2, settled_t2))
+            with patch.object(core, "sha256_file", wraps=core.sha256_file) as spy_sha:
+                d3 = core.cached_sha256_file(target)
+                self.assertEqual(d3, sha256_bytes(payload_v2))
+                self.assertNotEqual(d3, d1)
+                self.assertEqual(spy_sha.call_count, 1)
+
+            # 6. inspect_game(..., data_dir=data_dir) persists and reuses stock hashes across process restarts,
+            #    while full_verify=True forces re-hashing.
+            game_dir = root / "game"
+            kit_dir = root / "kit"
+            game_dir.mkdir()
+            (kit_dir / "runtime").mkdir(parents=True)
+            exe_bytes = b"SYNTH_STOCK_EXE_DISK_CACHE" + b"\x33" * 512
+            exe_sha = sha256_bytes(exe_bytes)
+            dp_bytes = b"SYNTH_DATA_PACK_DISK_CACHE" + b"\x44" * 1024
+            dp_sha = sha256_bytes(dp_bytes)
+            (game_dir / "dirttown.exe").write_bytes(exe_bytes)
+            (game_dir / "data.pack").write_bytes(dp_bytes)
+            os.utime(game_dir / "dirttown.exe", (settled_t, settled_t))
+            os.utime(game_dir / "data.pack", (settled_t, settled_t))
+
+            custom_manifest = root / "loader_dir"
+            custom_manifest.mkdir()
+            (custom_manifest / "stock-files.sha256").write_text(
+                f"{exe_sha}  dirttown.exe\n{dp_sha}  data.pack\n",
+                encoding="utf-8",
+            )
+            with patch.dict(core.KNOWN_STOCK_BUILDS, {exe_sha: ("27184849", "stock-files.sha256")}):
+                with core._HASH_CACHE_LOCK:
+                    core._HASH_CACHE.clear()
+                    core._HASH_CACHE_FILE_SIGS.clear()
+                    core._HASH_CACHE_DIRTY = False
+                data_dir2 = root / "data2"
+                with patch.object(core, "sha256_file", wraps=core.sha256_file) as spy_sha:
+                    st1 = core.inspect_game(game_dir, kit_dir, custom_manifest, data_dir=data_dir2)
+                    self.assertTrue(st1.exe_is_stock)
+                    self.assertFalse(st1.data_pack_modified)
+                    self.assertEqual(spy_sha.call_count, 2)  # dirttown.exe + data.pack
+
+                # Wipe in-memory cache and re-inspect with data_dir2 -> 0 disk hashes!
+                with core._HASH_CACHE_LOCK:
+                    core._HASH_CACHE.clear()
+                    core._HASH_CACHE_FILE_SIGS.clear()
+                    core._HASH_CACHE_DIRTY = False
+                with patch.object(core, "sha256_file", wraps=core.sha256_file) as spy_sha:
+                    st2 = core.inspect_game(game_dir, kit_dir, custom_manifest, data_dir=data_dir2)
+                    self.assertTrue(st2.exe_is_stock)
+                    self.assertFalse(st2.data_pack_modified)
+                    self.assertEqual(spy_sha.call_count, 0)
+
+                    # full_verify=True bypasses disk + memory cache unconditionally!
+                    st3 = core.inspect_game(
+                        game_dir, kit_dir, custom_manifest, data_dir=data_dir2, full_verify=True,
+                    )
+                    self.assertTrue(st3.exe_is_stock)
+                    self.assertEqual(spy_sha.call_count, 2)
+
+            # 7. Corrupt cache JSON is ignored safely; symlink cache path fails closed on save.
+            bad_dir = root / "bad_cache"
+            bad_dir.mkdir()
+            (bad_dir / core.HASH_CACHE_FILENAME).write_text("{not-json", encoding="utf-8")
+            self.assertEqual(core.load_persistent_hash_cache(bad_dir), 0)
+
+            sym_dir = root / "sym_cache"
+            sym_dir.mkdir()
+            outside_file = root / "outside.json"
+            outside_file.write_text("{}", encoding="utf-8")
+            (sym_dir / core.HASH_CACHE_FILENAME).symlink_to(outside_file)
+            self.assertEqual(core.load_persistent_hash_cache(sym_dir), 0)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                core.save_persistent_hash_cache(sym_dir, force=True)
+
+    def test_mod_matches_search_query_and_sidebar_filters(self) -> None:
+        def fake_mod(mid: str, name: str, author: str, summary: str, scope: str) -> core.ModPackage:
+            return core.ModPackage(
+                id=mid, name=name, version="1.0.0", summary=summary, steam_app_id="5275590",
+                steam_build_id="27184849", stock_exe_sha256="", plugin_dll=None,
+                plugin_dll_name="", abi_version=1, default_priority=50,
+                conflicts=(), providers=(), root_dir=ROOT, author=author,
+                multiplayer=core.MultiplayerCompat(scope=scope, note="", declared=True),
+            )
+
+        m_skid = fake_mod("s70-skidsteer", "S70 Compact Skid-Steer", "RaresKeY", "Tracked loader for tight sites", "all_players")
+        m_water = fake_mod("flowing-water", "Flowing Water Shaders", "AquaDev", "Procedural wave normals and refraction", "client_only")
+        m_glider = fake_mod("ridge10-glider", "RIDGE 10 Hang Glider", "SkyWorks", "Mid-air jump deploy soaring wing", "solo_only")
+
+        # Empty / whitespace query matches everything.
+        for mod in (m_skid, m_water, m_glider):
+            self.assertTrue(core.mod_matches_search_query(mod, ""))
+            self.assertTrue(core.mod_matches_search_query(mod, "   "))
+
+        # Matches name, id, author, summary case-insensitively.
+        self.assertTrue(core.mod_matches_search_query(m_skid, "SKID"))
+        self.assertTrue(core.mod_matches_search_query(m_skid, "s70-skidsteer"))
+        self.assertTrue(core.mod_matches_search_query(m_skid, "rareskey"))
+        self.assertTrue(core.mod_matches_search_query(m_skid, "tight sites"))
+        self.assertFalse(core.mod_matches_search_query(m_water, "skid"))
+
+        # Multi-word queries require ALL terms across any combination of fields.
+        self.assertTrue(core.mod_matches_search_query(m_skid, "  s70   rareskey  tracked "))
+        self.assertFalse(core.mod_matches_search_query(m_skid, "s70 wave"))
+        self.assertTrue(core.mod_matches_search_query(m_water, "aquadev refraction"))
+
+        # Composition with multiplayer scope filter.
+        self.assertTrue(core.mod_matches_sidebar_filters(m_water, "client_only", "water"))
+        self.assertFalse(core.mod_matches_sidebar_filters(m_water, "all_players", "water"))
+        self.assertTrue(core.mod_matches_sidebar_filters(m_glider, "solo_only", "soaring"))
+        self.assertFalse(core.mod_matches_sidebar_filters(m_glider, "solo_only", "skid"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

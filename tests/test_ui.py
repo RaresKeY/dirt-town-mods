@@ -55,6 +55,8 @@ def _make_native_zip(
     conflicts: list[str] | None = None,
     requires: list[str] | None = None,
     allow_unknown_build: bool = False,
+    author: str = "",
+    summary: str | None = None,
     media: dict | None = None,
     multiplayer: dict | str | None = None,
     extra_files: dict[str, bytes] | None = None,
@@ -66,7 +68,7 @@ def _make_native_zip(
         "id": mod_id,
         "name": name,
         "version": "1.0.0",
-        "summary": f"Synthetic native mod {name}",
+        "summary": summary if summary is not None else f"Synthetic native mod {name}",
         "steam_app_id": "5275590",
         "steam_build_id": "27184849",
         "stock_exe_sha256": stock_sha,
@@ -76,6 +78,8 @@ def _make_native_zip(
         "requires": requires or [],
         "providers": [],
     }
+    if author:
+        manifest["author"] = author
     if media is not None:
         manifest["media"] = media
     if multiplayer is not None:
@@ -1104,6 +1108,184 @@ class TestQtUI(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_qt_search_bar_filtering_mp_composition_and_checked_preservation(self):
+        import ui
+
+        stock_bytes = b"SYNTH_STOCK_SEARCH_QT" + b"\xd1" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, stock_bytes, with_profile=False)
+            data_dir = root / "data"
+
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "s70.zip", "s70-skidsteer", "S70 Compact Skid-Steer", stock_sha,
+                    priority=80, author="RaresKeY", summary="Tracked bucket loader for tight job sites",
+                    multiplayer={"scope": "all_players", "note": "All players need S70."},
+                ),
+                data_dir,
+            )
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "water.zip", "flowing-water", "Flowing Water Shaders", stock_sha,
+                    priority=70, author="AquaDev", summary="Procedural ripples and wave normals",
+                    multiplayer={"scope": "client_only", "note": "Client-side water visual upgrade."},
+                ),
+                data_dir,
+            )
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "glider.zip", "ridge10-glider", "RIDGE 10 Hang Glider", stock_sha,
+                    priority=60, author="SkyWorks", summary="Mid-air jump deploy soaring wing",
+                    multiplayer={"scope": "solo_only", "note": "Local solo flight."},
+                ),
+                data_dir,
+            )
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "trencher.zip", "tx240-trencher", "STRATA TX240 Rock Trencher", stock_sha,
+                    priority=50, author="RaresKeY", summary="Tracked chain excavator for rock trenches",
+                    multiplayer={"scope": "all_players", "note": "All players need TX240."},
+                ),
+                data_dir,
+            )
+
+            with patch("steam.discover", return_value=[game_dir]):
+                win = ui.Window(kit_dir, data_dir, LOADER_DIR)
+            try:
+                win.show()
+                self.app.processEvents()
+                self.assertEqual(win.search_edit.placeholderText(), "Search mods…")
+                self.assertFalse(win.search_clear_btn.isVisible())
+                self.assertFalse(win.empty_filter_box.isVisible())
+                enabled_before = {m.id for m in win.enabled_mods()}
+                self.assertEqual(len(enabled_before), 4)
+                self.assertEqual(win.mod_count_lbl.text(), "4 / 4 enabled")
+
+                def visible_ids() -> list[str]:
+                    return [win.mods[i].id for i in range(len(win.mods)) if not win.mod_list.item(i).isHidden()]
+
+                # Filter by name (case-insensitive)
+                win.set_search_query("SKID")
+                self.app.processEvents()
+                self.assertTrue(win.search_clear_btn.isVisible())
+                self.assertEqual(visible_ids(), ["s70-skidsteer"])
+                self.assertEqual({m.id for m in win.enabled_mods()}, enabled_before)
+                self.assertEqual(win.mod_count_lbl.text(), "1 shown · 4 / 4 enabled")
+
+                # Filter by id
+                win.set_search_query("tx240-trencher")
+                self.app.processEvents()
+                self.assertEqual(visible_ids(), ["tx240-trencher"])
+
+                # Filter by author (matches two mods)
+                win.set_search_query("rareskey")
+                self.app.processEvents()
+                self.assertEqual(set(visible_ids()), {"s70-skidsteer", "tx240-trencher"})
+
+                # Multi-word query across name + summary + author
+                win.set_search_query("  tracked   excavator  rareskey ")
+                self.app.processEvents()
+                self.assertEqual(visible_ids(), ["tx240-trencher"])
+
+                # Compose search + MP filter cleanly
+                win.set_search_query("rareskey")
+                self.assertTrue(win.set_mp_filter("client_only"))
+                self.app.processEvents()
+                self.assertEqual(visible_ids(), [])
+                self.assertTrue(win.empty_filter_box.isVisible())
+                self.assertTrue(win.mod_list.isHidden())
+                self.assertIn("No mods match 'rareskey'", win.empty_filter_lbl.text())
+                self.assertEqual({m.id for m in win.enabled_mods()}, enabled_before)
+
+                # Reset MP filter to all_players -> both RaresKeY mods reappear
+                self.assertTrue(win.set_mp_filter("all_players"))
+                self.app.processEvents()
+                self.assertFalse(win.empty_filter_box.isVisible())
+                self.assertEqual(set(visible_ids()), {"s70-skidsteer", "tx240-trencher"})
+
+                # Empty-match search only -> clear button resets cleanly and preserves checked mods
+                self.assertTrue(win.set_mp_filter("all"))
+                win.set_search_query("nonexistent-xyz")
+                self.app.processEvents()
+                self.assertEqual(visible_ids(), [])
+                self.assertTrue(win.empty_filter_box.isVisible())
+                self.assertEqual(win.empty_filter_lbl.text(), "No mods match 'nonexistent-xyz'.")
+                self.assertEqual({m.id for m in win.enabled_mods()}, enabled_before)
+
+                win.search_clear_btn.click()
+                self.app.processEvents()
+                self.assertEqual(win.search_edit.text(), "")
+                self.assertFalse(win.search_clear_btn.isVisible())
+                self.assertFalse(win.empty_filter_box.isVisible())
+                self.assertEqual(len(visible_ids()), 4)
+                self.assertEqual({m.id for m in win.enabled_mods()}, enabled_before)
+                self.assertEqual(win.mod_count_lbl.text(), "4 / 4 enabled")
+            finally:
+                win.close()
+
+    def test_qt_startup_deduplication_and_deferred_async_refresh(self):
+        import threading
+        import time
+        import ui
+
+        stock_bytes = b"SYNTH_STOCK_STARTUP_QT" + b"\xd2" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, stock_bytes, with_profile=True)
+            data_dir = root / "data"
+            core.import_mod_zip(
+                _make_native_zip(root / "sample.zip", "sample-mod", "Sample Mod", stock_sha, priority=60),
+                data_dir,
+            )
+
+            # 1. Synchronous init calls inspect_game at most once (deduplicated).
+            with patch("steam.discover", return_value=[game_dir]), \
+                 patch.object(ui, "inspect_game", wraps=core.inspect_game) as spy_inspect:
+                win_sync = ui.Window(kit_dir, data_dir, LOADER_DIR)
+                try:
+                    self.assertEqual(spy_inspect.call_count, 1)
+                    self.assertIsNotNone(win_sync._last_status)
+                    self.assertTrue(win_sync._last_status.exe_is_stock)
+                finally:
+                    win_sync.close()
+
+            # 2. defer_initial_refresh=True opens non-blocking and completes safely via QueuedConnection.
+            gate = threading.Event()
+            worker_threads: list[int] = []
+            orig_inspect = core.inspect_game
+
+            def gated_inspect(*args, **kwargs):
+                worker_threads.append(threading.get_ident())
+                gate.wait(timeout=5.0)
+                return orig_inspect(*args, **kwargs)
+
+            main_tid = threading.get_ident()
+            with patch("steam.discover", return_value=[game_dir]), \
+                 patch.object(ui, "inspect_game", side_effect=gated_inspect):
+                win_def = ui.Window(kit_dir, data_dir, LOADER_DIR, defer_initial_refresh=True)
+                try:
+                    self.assertTrue(win_def._inspect_in_flight)
+                    self.assertIsNone(win_def._last_status)
+                    self.assertIn("Checking Dirt Town", win_def.game_badge.text())
+                    gate.set()
+                    deadline = time.monotonic() + 5.0
+                    while (win_def._inspect_in_flight or win_def._deferred_media_pending) and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    self.app.processEvents()
+                    self.assertFalse(win_def._inspect_in_flight)
+                    self.assertFalse(win_def._deferred_media_pending)
+                    self.assertIsNotNone(win_def._last_status)
+                    self.assertTrue(win_def._last_status.exe_is_stock)
+                    self.assertEqual(len(worker_threads), 1)
+                    self.assertNotEqual(worker_threads[0], main_tid)
+                finally:
+                    gate.set()
+                    win_def.close()
+
 
 class TestTkUI(unittest.TestCase):
     def test_tk_dll_confirmation_actions_stay_visible_at_high_dpi(self):
@@ -1803,6 +1985,249 @@ class TestTkUI(unittest.TestCase):
                 self.assertIn("Staging 27267753", app.header_meta_var.get())
             finally:
                 root_tk.destroy()
+
+    def test_tk_native_png_fast_path_and_stdlib_fallback_parity(self):
+        import tkinter as tk
+        import ui_tk
+
+        try:
+            root_tk = tk.Tk()
+            root_tk.withdraw()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_banner = LOADER_DIR / "media" / "banner.png"
+            rgb_png = root / "rgb.png"
+            rgb_png.write_bytes(_make_test_png(180, 90, 45, 64, 36))
+
+            try:
+                # Native Tk C PNG fast path with Pillow absent (_PILImage=None) & force_stdlib=False:
+                # MUST NOT invoke pure-Python _decode_png_rgb_stdlib!
+                with patch.object(ui_tk, "_PILImage", None), \
+                     patch.object(ui_tk, "_decode_png_rgb_stdlib", side_effect=AssertionError("stdlib decoder should not run")):
+                    native_cache = ui_tk._TkImageCache(root_tk, force_stdlib=False)
+                    ph_cover = native_cache.get_fitted(real_banner, 320, 92, cover=True)
+                    self.assertIsNotNone(ph_cover)
+                    assert ph_cover is not None
+                    self.assertEqual((ph_cover.width(), ph_cover.height()), (320, 92))
+
+                    ph_thumb = native_cache.get_fitted(real_banner, 72, 40, cover=True)
+                    self.assertIsNotNone(ph_thumb)
+                    assert ph_thumb is not None
+                    self.assertEqual((ph_thumb.width(), ph_thumb.height()), (72, 40))
+
+                    ph_contain = native_cache.get_fitted(real_banner, 378, 108, cover=False)
+                    self.assertIsNotNone(ph_contain)
+                    assert ph_contain is not None
+                    self.assertLessEqual(ph_contain.width(), 378)
+                    self.assertLessEqual(ph_contain.height(), 108)
+                    self.assertGreaterEqual(ph_contain.width(), 375)
+
+                    ph_rgb = native_cache.get_fitted(rgb_png, 32, 18, cover=False)
+                    self.assertIsNotNone(ph_rgb)
+                    assert ph_rgb is not None
+                    self.assertEqual((ph_rgb.width(), ph_rgb.height()), (32, 18))
+
+                # force_stdlib=True keeps exercising pure-Python fallback cleanly.
+                with patch.object(ui_tk, "_PILImage", None), \
+                     patch.object(ui_tk, "_decode_png_rgb_stdlib", wraps=ui_tk._decode_png_rgb_stdlib) as spy_stdlib:
+                    stdlib_cache = ui_tk._TkImageCache(root_tk, force_stdlib=True)
+                    ph_fb = stdlib_cache.get_fitted(rgb_png, 32, 18, cover=False)
+                    self.assertIsNotNone(ph_fb)
+                    assert ph_fb is not None
+                    self.assertEqual((ph_fb.width(), ph_fb.height()), (32, 18))
+                    self.assertEqual(spy_stdlib.call_count, 1)
+            finally:
+                root_tk.destroy()
+
+    def test_tk_search_bar_filtering_mp_composition_and_checked_preservation(self):
+        import tkinter as tk
+        import ui_tk
+
+        try:
+            root_tk = tk.Tk()
+            root_tk.withdraw()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+
+        stock_bytes = b"SYNTH_STOCK_SEARCH_TK" + b"\xd3" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, stock_bytes, with_profile=False)
+            data_dir = root / "data"
+
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "s70.zip", "s70-skidsteer", "S70 Compact Skid-Steer", stock_sha,
+                    priority=80, author="RaresKeY", summary="Tracked bucket loader for tight job sites",
+                    multiplayer={"scope": "all_players", "note": "All players need S70."},
+                ),
+                data_dir,
+            )
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "water.zip", "flowing-water", "Flowing Water Shaders", stock_sha,
+                    priority=70, author="AquaDev", summary="Procedural ripples and wave normals",
+                    multiplayer={"scope": "client_only", "note": "Client-side water visual upgrade."},
+                ),
+                data_dir,
+            )
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "glider.zip", "ridge10-glider", "RIDGE 10 Hang Glider", stock_sha,
+                    priority=60, author="SkyWorks", summary="Mid-air jump deploy soaring wing",
+                    multiplayer={"scope": "solo_only", "note": "Local solo flight."},
+                ),
+                data_dir,
+            )
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "trencher.zip", "tx240-trencher", "STRATA TX240 Rock Trencher", stock_sha,
+                    priority=50, author="RaresKeY", summary="Tracked chain excavator for rock trenches",
+                    multiplayer={"scope": "all_players", "note": "All players need TX240."},
+                ),
+                data_dir,
+            )
+
+            with patch("steam.discover", return_value=[game_dir]):
+                app = ui_tk.TkLoaderApp(root_tk, kit_dir, data_dir, LOADER_DIR)
+            try:
+                root_tk.update_idletasks()
+                self.assertEqual(app.search_var.get(), "")
+                self.assertEqual(app._search_placeholder_lbl.cget("text"), "Search mods…")
+                self.assertFalse(bool(app.search_clear_btn.winfo_manager()))
+                self.assertFalse(bool(app._empty_filter_frame.winfo_manager()))
+                enabled_before = {m.id for m in app.enabled_mods()}
+                self.assertEqual(len(enabled_before), 4)
+                self.assertEqual(app.count_var.get(), "4 / 4 enabled")
+
+                def visible_ids() -> list[str]:
+                    return [m.id for m in app.mods if bool(app._row_widgets[m.id][0].winfo_manager())]
+
+                # Filter by name (case-insensitive)
+                app.set_search_query("SKID")
+                root_tk.update_idletasks()
+                self.assertTrue(bool(app.search_clear_btn.winfo_manager()))
+                self.assertEqual(visible_ids(), ["s70-skidsteer"])
+                self.assertEqual({m.id for m in app.enabled_mods()}, enabled_before)
+                self.assertEqual(app.count_var.get(), "1 shown · 4 / 4 enabled")
+
+                # Filter by id
+                app.set_search_query("tx240-trencher")
+                root_tk.update_idletasks()
+                self.assertEqual(visible_ids(), ["tx240-trencher"])
+
+                # Filter by author + multi-word summary
+                app.set_search_query("rareskey")
+                root_tk.update_idletasks()
+                self.assertEqual(set(visible_ids()), {"s70-skidsteer", "tx240-trencher"})
+
+                app.set_search_query("  tracked   excavator  rareskey ")
+                root_tk.update_idletasks()
+                self.assertEqual(visible_ids(), ["tx240-trencher"])
+
+                # Compose search + MP filter cleanly
+                app.set_search_query("rareskey")
+                self.assertTrue(app.set_mp_filter("client_only"))
+                root_tk.update_idletasks()
+                self.assertEqual(visible_ids(), [])
+                self.assertTrue(bool(app._empty_filter_frame.winfo_manager()))
+                self.assertIn("No mods match 'rareskey'", app._empty_filter_var.get())
+                self.assertEqual({m.id for m in app.enabled_mods()}, enabled_before)
+
+                # Reset MP filter to all -> empty search check -> clear button resets
+                self.assertTrue(app.set_mp_filter("all"))
+                app.set_search_query("nonexistent-xyz")
+                root_tk.update_idletasks()
+                self.assertEqual(visible_ids(), [])
+                self.assertEqual(app._empty_filter_var.get(), "No mods match 'nonexistent-xyz'.")
+                self.assertEqual({m.id for m in app.enabled_mods()}, enabled_before)
+
+                app.search_clear_btn.invoke()
+                root_tk.update_idletasks()
+                self.assertEqual(app.search_var.get(), "")
+                self.assertFalse(bool(app.search_clear_btn.winfo_manager()))
+                self.assertFalse(bool(app._empty_filter_frame.winfo_manager()))
+                self.assertEqual(len(visible_ids()), 4)
+                self.assertEqual({m.id for m in app.enabled_mods()}, enabled_before)
+                self.assertEqual(app.count_var.get(), "4 / 4 enabled")
+            finally:
+                root_tk.destroy()
+
+    def test_tk_startup_deduplication_and_deferred_async_refresh(self):
+        import threading
+        import time
+        import tkinter as tk
+        import ui_tk
+
+        try:
+            root_tk = tk.Tk()
+            root_tk.withdraw()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+
+        stock_bytes = b"SYNTH_STOCK_STARTUP_TK" + b"\xd4" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, stock_bytes, with_profile=True)
+            data_dir = root / "data"
+            core.import_mod_zip(
+                _make_native_zip(root / "sample.zip", "sample-mod", "Sample Mod", stock_sha, priority=60),
+                data_dir,
+            )
+
+            # 1. Synchronous init calls inspect_game at most once (even when profile_dir is auto-populated!).
+            try:
+                with patch("steam.discover", return_value=[game_dir]), \
+                     patch.object(ui_tk, "inspect_game", wraps=core.inspect_game) as spy_inspect:
+                    app_sync = ui_tk.TkLoaderApp(root_tk, kit_dir, data_dir, LOADER_DIR)
+                    self.assertEqual(spy_inspect.call_count, 1)
+                    self.assertIsNotNone(app_sync._last_status)
+                    self.assertTrue(app_sync._last_status.exe_is_stock)
+            finally:
+                root_tk.destroy()
+
+            # 2. defer_initial_refresh=True opens non-blocking and drains worker queue safely on main thread.
+            root_tk2 = tk.Tk()
+            root_tk2.withdraw()
+            gate = threading.Event()
+            worker_threads: list[int] = []
+            orig_inspect = core.inspect_game
+
+            def gated_inspect(*args, **kwargs):
+                worker_threads.append(threading.get_ident())
+                gate.wait(timeout=5.0)
+                return orig_inspect(*args, **kwargs)
+
+            main_tid = threading.get_ident()
+            try:
+                with patch("steam.discover", return_value=[game_dir]), \
+                     patch.object(ui_tk, "inspect_game", side_effect=gated_inspect):
+                    app_def = ui_tk.TkLoaderApp(
+                        root_tk2, kit_dir, data_dir, LOADER_DIR, defer_initial_refresh=True,
+                    )
+                    self.assertTrue(app_def._inspect_in_flight)
+                    self.assertIsNone(app_def._last_status)
+                    self.assertIn("Checking Dirt Town", app_def.badge_var.get())
+                    gate.set()
+                    deadline = time.monotonic() + 5.0
+                    while (app_def._inspect_in_flight or app_def._deferred_media_pending) and time.monotonic() < deadline:
+                        root_tk2.update()
+                        time.sleep(0.01)
+                    root_tk2.update_idletasks()
+                    self.assertFalse(app_def._inspect_in_flight)
+                    self.assertFalse(app_def._deferred_media_pending)
+                    self.assertIsNotNone(app_def._last_status)
+                    self.assertTrue(app_def._last_status.exe_is_stock)
+                    self.assertEqual(len(worker_threads), 1)
+                    self.assertNotEqual(worker_threads[0], main_tid)
+            finally:
+                gate.set()
+                root_tk2.destroy()
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+import threading
 
 try:
     import tomllib  # Python 3.11+
@@ -26,6 +27,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPainterPath,
+    QPalette,
     QPen,
     QPixmap,
 )
@@ -107,9 +109,12 @@ from core import (
     is_our_runtime_host_dll,
     load_loader_media,
     load_overlay_order,
+    load_persistent_hash_cache,
     load_profiles,
     load_trust_prefs,
     mod_matches_mp_filter,
+    mod_matches_search_query,
+    mod_matches_sidebar_filters,
     normalize_chainload_name,
     parse_chainload_csv,
     parse_chainload_mods_dir_csv,
@@ -2177,13 +2182,28 @@ class TrustWarningDialog(QDialog):
         self.reject()
 
 
+class _SearchLineEdit(QLineEdit):
+    """Compact sidebar search field that clears on Escape when non-empty."""
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape and self.text():
+            self.clear()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class Window(QMainWindow):
+    _inspectFinished = Signal(int, object, object)
+
     def __init__(
         self,
         kit_dir: Path,
         data_dir: Path,
         loader_dir: Path,
         initial_paths: list[Path] | None = None,
+        *,
+        defer_initial_refresh: bool = False,
     ):
         super().__init__()
         app = QApplication.instance()
@@ -2193,6 +2213,13 @@ class Window(QMainWindow):
         self.kit_dir = kit_dir
         self.data_dir = data_dir
         self.loader_dir = loader_dir
+        self._initializing = True
+        self._closing = False
+        self._refresh_generation = 0
+        self._inspect_in_flight = False
+        self._initial_refresh_pending = bool(defer_initial_refresh)
+        self._deferred_media_pending = bool(defer_initial_refresh)
+        load_persistent_hash_cache(self.data_dir)
         self.prefs = QSettings(str(data_dir / "loader.ini"), QSettings.Format.IniFormat)
         self.mods: list[ModPackage] = []
         self.provider_inputs: dict[str, QLineEdit] = {}
@@ -2208,6 +2235,11 @@ class Window(QMainWindow):
         self._active_media_key: tuple[str, int] | None = None
         self._last_selected_mod_id: str | None = None
         self._mp_filter: str = "all"
+        self._search_query: str = ""
+        self._inspectFinished.connect(
+            self._on_async_inspect_finished,
+            Qt.ConnectionType.QueuedConnection,
+        )
 
         self.setWindowTitle("Dirt Town Native Mod Loader")
         self.resize(1120, 780)
@@ -2307,6 +2339,49 @@ class Window(QMainWindow):
         mfl.addWidget(self.mp_filter_combo, 1)
         sl.addWidget(mp_filter_bar)
 
+        # Compact Live Search Bar directly above the mod list
+        search_bar = QWidget(objectName="transparent")
+        sbl = QHBoxLayout(search_bar)
+        sbl.setContentsMargins(2, 0, 2, 0)
+        sbl.setSpacing(4)
+        self.search_edit = _SearchLineEdit(objectName="modSearchEdit")
+        self.search_edit.setPlaceholderText("Search mods…")
+        self.search_edit.setAccessibleName("Search mods")
+        self.search_edit.setToolTip(
+            "Filter the mod list by name, ID, author, or summary (does not disable hidden mods)"
+        )
+        self.search_edit.setFixedHeight(24)
+        self.search_edit.setStyleSheet(
+            "QLineEdit#modSearchEdit {"
+            " background: #141414; border: 1px solid #2c2c2c; border-radius: 4px;"
+            " padding: 2px 8px; min-height: 18px; font-size: 11.5px; color: #ececec;"
+            " selection-background-color: #2f4237; selection-color: #f4f4f4;"
+            "}"
+            "QLineEdit#modSearchEdit:hover { border-color: #3d3d3d; }"
+            "QLineEdit#modSearchEdit:focus { border: 1px solid #8fc29d; background: #121212; }"
+        )
+        spal = self.search_edit.palette()
+        spal.setColor(QPalette.ColorRole.PlaceholderText, QColor("#9a9a9a"))
+        self.search_edit.setPalette(spal)
+        self.search_edit.textChanged.connect(self._on_search_changed)
+        sbl.addWidget(self.search_edit, 1)
+
+        self.search_clear_btn = QPushButton("×", objectName="compactBtn")
+        self.search_clear_btn.setFixedSize(24, 24)
+        self.search_clear_btn.setToolTip("Clear search")
+        self.search_clear_btn.setAccessibleName("Clear search")
+        self.search_clear_btn.setStyleSheet(
+            "QPushButton#compactBtn {"
+            " background: #1d1d1d; border: 1px solid #2c2c2c; border-radius: 4px;"
+            " padding: 0px; min-height: 18px; font-size: 13px; font-weight: 600; color: #9a9a9a;"
+            "}"
+            "QPushButton#compactBtn:hover { background: #292929; border-color: #3d3d3d; color: #ececec; }"
+        )
+        self.search_clear_btn.setVisible(False)
+        self.search_clear_btn.clicked.connect(self.clear_search)
+        sbl.addWidget(self.search_clear_btn)
+        sl.addWidget(search_bar)
+
         self.mod_list = QListWidget()
         self.mod_list.setAccessibleName("Imported mods")
         self.mod_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -2315,6 +2390,29 @@ class Window(QMainWindow):
         self.mod_list.setItemDelegate(_ModItemDelegate(self.mod_list))
         self._scroll_filters.append(_QuietScrollFilter(self.mod_list, self.mod_list.verticalScrollBar()))
         sl.addWidget(self.mod_list, 1)
+
+        self.empty_filter_box = QWidget(objectName="transparent")
+        efl = QVBoxLayout(self.empty_filter_box)
+        efl.setContentsMargins(6, 10, 6, 10)
+        efl.setSpacing(6)
+        self.empty_filter_lbl = QLabel("", objectName="muted")
+        self.empty_filter_lbl.setWordWrap(True)
+        efl.addWidget(self.empty_filter_lbl)
+        self.clear_filters_btn = QPushButton("Clear search", objectName="compactBtn")
+        self.clear_filters_btn.setFixedHeight(24)
+        self.clear_filters_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.clear_filters_btn.setStyleSheet(
+            "QPushButton#compactBtn {"
+            " background: #222222; border: 1px solid #353535; border-radius: 4px;"
+            " padding: 2px 9px; min-height: 18px; font-size: 11.5px; color: #dcdcdc;"
+            "}"
+            "QPushButton#compactBtn:hover { background: #2d2d2d; border-color: #4a4a4a; color: #f2f2f2; }"
+        )
+        self.clear_filters_btn.clicked.connect(self.clear_sidebar_filters)
+        efl.addWidget(self.clear_filters_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        efl.addStretch(1)
+        self.empty_filter_box.setVisible(False)
+        sl.addWidget(self.empty_filter_box, 1)
 
         # Live Active-Selection Co-op Readiness Strip (quiet borderless line; hover for per-mod breakdown)
         sb_rule = QFrame(objectName="subRule")
@@ -2753,11 +2851,24 @@ class Window(QMainWindow):
 
         self.refresh_profiles()
         self.reload_mods(restore_ingame=True)
-        self.refresh_state()
+        self._initializing = False
+
+        if defer_initial_refresh:
+            self.refresh_state(async_inspect=True)
+            QTimer.singleShot(0, self._run_deferred_media_panel)
+        else:
+            self.refresh_state()
 
         self._initial_paths: list[Path] = [Path(p) for p in initial_paths] if initial_paths else []
         if self._initial_paths:
             QTimer.singleShot(0, self._process_initial_paths)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._closing = True
+        self._inspect_in_flight = False
+        self._initial_refresh_pending = False
+        self._deferred_media_pending = False
+        super().closeEvent(event)
 
     def _apply_advanced_visibility(self) -> None:
         self.advanced_box.setVisible(self._advanced_expanded)
@@ -3222,6 +3333,28 @@ class Window(QMainWindow):
             self._set_status_msg(f"Failed to import {dll_name}: {err}", "error")
             return None
 
+    def _on_search_changed(self, text: str) -> None:
+        self._search_query = (text or "").strip()
+        self.search_clear_btn.setVisible(bool(text))
+        if not self._initializing:
+            self._apply_sidebar_filters()
+
+    def set_search_query(self, query: str) -> None:
+        """Set the sidebar search bar query and filter visible mod rows immediately."""
+        self.search_edit.setText(query or "")
+
+    def clear_search(self) -> None:
+        """Clear the sidebar search query without affecting enabled mod checkboxes."""
+        if self.search_edit.text():
+            self.search_edit.clear()
+
+    def clear_sidebar_filters(self) -> None:
+        """Clear both the search query and active multiplayer scope filter."""
+        if self.search_edit.text():
+            self.search_edit.clear()
+        if self._mp_filter != "all":
+            self.set_mp_filter("all")
+
     def _refresh_mp_filter_choices(self) -> None:
         choices = build_mp_filter_choices(self.mods)
         prev = self._mp_filter
@@ -3240,7 +3373,7 @@ class Window(QMainWindow):
         if idx < 0:
             return
         self._mp_filter = str(self.mp_filter_combo.itemData(idx) or "all")
-        self._apply_mp_filter()
+        self._apply_sidebar_filters()
 
     def set_mp_filter(self, filter_key: str) -> bool:
         """Select a sidebar multiplayer filter by key (e.g. 'all', 'client_only', 'all_players', 'solo_only')."""
@@ -3251,15 +3384,37 @@ class Window(QMainWindow):
         return False
 
     def _apply_mp_filter(self) -> None:
+        self._apply_sidebar_filters()
+
+    def _apply_sidebar_filters(self) -> None:
         first_visible: int | None = None
+        visible_cnt = 0
         for i, mod in enumerate(self.mods):
             item = self.mod_list.item(i)
             if not item:
                 continue
-            visible = mod_matches_mp_filter(mod, self._mp_filter)
+            visible = mod_matches_sidebar_filters(mod, self._mp_filter, self._search_query)
             item.setHidden(not visible)
-            if visible and first_visible is None:
-                first_visible = i
+            if visible:
+                visible_cnt += 1
+                if first_visible is None:
+                    first_visible = i
+        if self.mods and visible_cnt == 0:
+            mp_lbl = MULTIPLAYER_SHORT_LABELS.get(self._mp_filter, self._mp_filter)
+            if self._search_query and self._mp_filter != "all":
+                self.empty_filter_lbl.setText(f"No mods match '{self._search_query}' in {mp_lbl}.")
+                self.clear_filters_btn.setText("Reset filters")
+            elif self._search_query:
+                self.empty_filter_lbl.setText(f"No mods match '{self._search_query}'.")
+                self.clear_filters_btn.setText("Clear search")
+            else:
+                self.empty_filter_lbl.setText(f"No {mp_lbl} mods found.")
+                self.clear_filters_btn.setText("Show all mods")
+            self.mod_list.setVisible(False)
+            self.empty_filter_box.setVisible(True)
+        else:
+            self.empty_filter_box.setVisible(False)
+            self.mod_list.setVisible(True)
         cur_row = self.mod_list.currentRow()
         cur_item = self.mod_list.item(cur_row) if 0 <= cur_row < len(self.mods) else None
         if cur_item is not None and cur_item.isHidden() and first_visible is not None:
@@ -3274,8 +3429,9 @@ class Window(QMainWindow):
             1 for i in range(total)
             if (it := self.mod_list.item(i)) is not None and not it.isHidden()
         )
-        if self._mp_filter != "all" and total > 0:
-            self.mod_count_lbl.setText(f"{visible_cnt} shown · {enabled_cnt}/{total}")
+        is_filtered = self._mp_filter != "all" or bool(self._search_query)
+        if is_filtered and total > 0:
+            self.mod_count_lbl.setText(f"{visible_cnt} shown · {enabled_cnt} / {total} enabled")
         else:
             self.mod_count_lbl.setText(f"{enabled_cnt} / {total} enabled")
         is_empty = enabled_cnt == 0
@@ -3577,7 +3733,15 @@ class Window(QMainWindow):
         if dlg is not None:
             dlg.exec()
 
+    def _run_deferred_media_panel(self) -> None:
+        self._deferred_media_pending = False
+        if self._closing:
+            return
+        self._refresh_media_panel()
+
     def _refresh_media_panel(self) -> None:
+        if self._deferred_media_pending:
+            return
         mod = self._selected_mod()
         if mod is not None:
             title = mod.name
@@ -3602,6 +3766,8 @@ class Window(QMainWindow):
         self._sync_hero_layout()
 
     def on_select_mod(self, row: int) -> None:
+        if not self._initializing and self._deferred_media_pending:
+            self._deferred_media_pending = False
         if 0 <= row < len(self.mods):
             enabled_ids = {m.id for m in self.enabled_mods()}
             full = format_mod_summary(self.mods[row], mods=self.mods, enabled_ids=enabled_ids)
@@ -3694,7 +3860,8 @@ class Window(QMainWindow):
             self.provider_form.addRow(self._make_form_label(spec.filename), row)
             self.provider_inputs[spec.id] = entry
         self.provider_box.setVisible(bool(seen))
-        self.refresh_state()
+        if not self._initializing:
+            self.refresh_state()
 
     def create_config_dialog(self) -> ConfigEditorDialog | None:
         mod = self._selected_mod()
@@ -3788,16 +3955,76 @@ class Window(QMainWindow):
             return
         self.add_chainload_dll(Path(chosen))
 
-    def refresh_state(self) -> None:
+    def _apply_game_status(self, st: GameStatus | None, err: Exception | None = None) -> None:
+        needs_profile = any(m.kind in ("official", "map") for m in self.mods)
+        if err is not None or st is None:
+            self._last_status = None
+            self.header_meta_lbl.setText(_format_header_meta(None))
+            self._set_badge(str(err) if err is not None else "Select folder containing dirttown.exe", "error" if err is not None else "warn")
+            self._rebuild_health_banner(None)
+            self.uninstall_btn.setEnabled(False)
+            self.open_log_btn.setEnabled(False)
+            self._refresh_config_button()
+            return
+
+        self._last_status = st
+        self.header_meta_lbl.setText(_format_header_meta(st))
+        has_error = any(i.severity == "error" for i in st.health_issues)
+        has_warn = any(i.severity == "warn" for i in st.health_issues)
+        if has_error:
+            badge_state = "error"
+        elif has_warn or not st.exe_is_stock:
+            badge_state = "warn"
+        elif st.host_installed or st.active_non_native:
+            badge_state = "active"
+        else:
+            badge_state = "neutral"
+        self._set_badge(_format_ui_status_line(st), badge_state)
+
+        if st.profile_dir is not None and not self.profile_edit.text().strip():
+            self.profile_edit.blockSignals(True)
+            self.profile_edit.setText(str(st.profile_dir))
+            self.profile_edit.setToolTip(str(st.profile_dir))
+            self.profile_edit.setCursorPosition(0)
+            self.profile_edit.blockSignals(False)
+        # Only show Profile folder row when official/map mods need it or user expanded Advanced.
+        self._set_profile_row_visible(needs_profile or self._advanced_expanded)
+
+        if st.chainload_dlls and not self.chainload_edit.text().strip():
+            self.chainload_edit.setText(", ".join(st.chainload_dlls))
+            self._advanced_expanded = True
+            self._apply_advanced_visibility()
+        if st.chainload_mods_dirs and not self.chainload_iso_edit.text().strip():
+            self.chainload_iso_edit.setText(format_chainload_mods_dir_csv(st.chainload_mods_dirs))
+            self._advanced_expanded = True
+            self._apply_advanced_visibility()
+        self._rebuild_health_banner(st)
+        self.uninstall_btn.setEnabled(st.host_installed or bool(st.active_mods) or bool(st.active_non_native))
+        self.open_log_btn.setEnabled(st.has_log)
+        self._refresh_config_button()
+
+    def _on_async_inspect_finished(self, gen: int, st: GameStatus | None, err: Exception | None) -> None:
+        if self._closing or gen != self._refresh_generation:
+            return
+        self._inspect_in_flight = False
+        self._initial_refresh_pending = False
+        self._apply_game_status(st, err)
+
+    def refresh_state(self, *, async_inspect: bool = False) -> None:
+        self._refresh_generation += 1
+        gen = self._refresh_generation
         raw = self.game_edit.text().strip()
         self.game_edit.setToolTip(raw or "Steamapps/common/Dirt Town")
-        self.prefs.setValue("game", raw)
+        if str(self.prefs.value("game", "")) != raw:
+            self.prefs.setValue("game", raw)
         has_game = bool(raw and (Path(raw).expanduser() / "dirttown.exe").is_file())
         self.open_game_btn.setEnabled(has_game)
         self.diag_btn.setEnabled(has_game)
         self.apply_btn.setEnabled(has_game)
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         if not has_game:
+            self._inspect_in_flight = False
+            self._initial_refresh_pending = False
             self._last_status = None
             self.header_meta_lbl.setText(_format_header_meta(None))
             self._set_badge("Select folder containing dirttown.exe", "warn")
@@ -3807,55 +4034,53 @@ class Window(QMainWindow):
             self.open_log_btn.setEnabled(False)
             self._refresh_config_button()
             return
+
+        if async_inspect:
+            self._inspect_in_flight = True
+            self._set_badge("Checking Dirt Town install…", "neutral")
+            self.uninstall_btn.setEnabled(False)
+            self.open_log_btn.setEnabled(False)
+            self._set_profile_row_visible(needs_profile or self._advanced_expanded)
+            game_path = Path(raw)
+            kit_dir = self.kit_dir
+            loader_dir = self.loader_dir
+            data_dir = self.data_dir
+            explicit_profile = self._explicit_profile_dir()
+
+            def _worker() -> None:
+                try:
+                    st = inspect_game(
+                        game_path,
+                        kit_dir,
+                        loader_dir,
+                        profile_dir=explicit_profile,
+                        data_dir=data_dir,
+                    )
+                    res_st, res_err = st, None
+                except Exception as err:
+                    res_st, res_err = None, err
+                if not self._closing:
+                    try:
+                        self._inspectFinished.emit(gen, res_st, res_err)
+                    except RuntimeError:
+                        pass
+
+            threading.Thread(target=_worker, name="dt-inspect-game-qt", daemon=True).start()
+            return
+
+        self._inspect_in_flight = False
+        self._initial_refresh_pending = False
         try:
             st = inspect_game(
                 Path(raw),
                 self.kit_dir,
                 self.loader_dir,
                 profile_dir=self._explicit_profile_dir(),
+                data_dir=self.data_dir,
             )
-            self._last_status = st
-            self.header_meta_lbl.setText(_format_header_meta(st))
-            has_error = any(i.severity == "error" for i in st.health_issues)
-            has_warn = any(i.severity == "warn" for i in st.health_issues)
-            if has_error:
-                badge_state = "error"
-            elif has_warn or not st.exe_is_stock:
-                badge_state = "warn"
-            elif st.host_installed or st.active_non_native:
-                badge_state = "active"
-            else:
-                badge_state = "neutral"
-            self._set_badge(_format_ui_status_line(st), badge_state)
-
-            if st.profile_dir is not None and not self.profile_edit.text().strip():
-                self.profile_edit.blockSignals(True)
-                self.profile_edit.setText(str(st.profile_dir))
-                self.profile_edit.setToolTip(str(st.profile_dir))
-                self.profile_edit.setCursorPosition(0)
-                self.profile_edit.blockSignals(False)
-            # Only show Profile folder row when official/map mods need it or user expanded Advanced.
-            self._set_profile_row_visible(needs_profile or self._advanced_expanded)
-
-            if st.chainload_dlls and not self.chainload_edit.text().strip():
-                self.chainload_edit.setText(", ".join(st.chainload_dlls))
-                self._advanced_expanded = True
-                self._apply_advanced_visibility()
-            if st.chainload_mods_dirs and not self.chainload_iso_edit.text().strip():
-                self.chainload_iso_edit.setText(format_chainload_mods_dir_csv(st.chainload_mods_dirs))
-                self._advanced_expanded = True
-                self._apply_advanced_visibility()
-            self._rebuild_health_banner(st)
-            self.uninstall_btn.setEnabled(st.host_installed or bool(st.active_mods) or bool(st.active_non_native))
-            self.open_log_btn.setEnabled(st.has_log)
+            self._apply_game_status(st, None)
         except Exception as err:
-            self._last_status = None
-            self.header_meta_lbl.setText(_format_header_meta(None))
-            self._set_badge(str(err), "error")
-            self._rebuild_health_banner(None)
-            self.uninstall_btn.setEnabled(False)
-            self.open_log_btn.setEnabled(False)
-        self._refresh_config_button()
+            self._apply_game_status(None, err)
 
     def _provider_map(self) -> dict[str, Path | None]:
         out: dict[str, Path | None] = {}
@@ -4635,6 +4860,12 @@ def run(
     app = QApplication([])
     app.setStyle(_LoaderStyle())
     app.setApplicationName("Dirt Town Native Mod Loader")
-    win = Window(kit_dir, data_dir, loader_dir, initial_paths=initial_paths)
+    win = Window(
+        kit_dir,
+        data_dir,
+        loader_dir,
+        initial_paths=initial_paths,
+        defer_initial_refresh=True,
+    )
     win.show()
     return app.exec()

@@ -19,6 +19,7 @@ import stat
 import struct
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Sequence
 import zipfile
@@ -70,7 +71,9 @@ PKG_META_FILENAME = ".dt-pkg.json"
 PROFILES_FILENAME = "profiles.json"
 OVERLAY_ORDER_FILENAME = "overlay-order.json"
 TRUST_PREFS_FILENAME = "trust-prefs.json"
+HASH_CACHE_FILENAME = "sha256-cache.json"
 MAX_TRUST_HASHES = 512
+MAX_HASH_CACHE_ENTRIES = 512
 OFFICIAL_MOD_FORMATS: tuple[int, ...] = (1, 2)
 CONFIG_FILENAME = "dt_mods.toml"
 MATERIALS_CONFIG_FILENAME = "dt_materials.toml"
@@ -104,6 +107,10 @@ RACILY_CLEAN_WINDOW_NS = 2_000_000_000  # Classic git/make 2s racily-clean guard
 SOFT_STOCK_FILES = frozenset({"data.pack"})
 CHAINLOAD_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,122}\.dll$", re.IGNORECASE)
 _HASH_CACHE: dict[tuple[str, int, int, int], str] = {}
+_HASH_CACHE_LOCK = threading.Lock()
+_HASH_CACHE_DIRTY: bool = False
+_HASH_CACHE_VERSION: int = 0
+_HASH_CACHE_FILE_SIGS: dict[Path, tuple[int, int]] = {}
 PROTON_DLL_OVERRIDES_RE = re.compile(r"^\[Software\\\\Wine\\\\DllOverrides\](?:\s+\d+)?\s*$", re.IGNORECASE)
 PROTON_VERSION_KEY_RE = re.compile(r'^"version"\s*=\s*"([^"]*)"\s*$', re.IGNORECASE)
 PROTON_VERSION_OVERRIDE_VALUE = "native,builtin"
@@ -473,22 +480,158 @@ def _stat_is_settled(st: os.stat_result, now_ns: int) -> bool:
     return st.st_mtime_ns <= (now_ns - RACILY_CLEAN_WINDOW_NS)
 
 
-def cached_sha256_file(path: Path, *, now_ns: int | None = None) -> str:
-    """Stat-keyed SHA-256 helper with a racily-clean guard so repeated UI refreshes don't re-hash 300 MiB data.pack."""
+def _atomic_write_unique(path: Path, data: bytes | bytearray) -> None:
+    """Atomic file write safe for concurrent threads/processes using a unique sibling temp name."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.dt-tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def load_persistent_hash_cache(data_dir: Path | None) -> int:
+    """Load persisted stat-keyed SHA-256 digests from `<data_dir>/sha256-cache.json` into `_HASH_CACHE`."""
+    if data_dir is None:
+        return 0
+    resolved_dir = data_dir.expanduser().resolve()
+    cache_path = resolved_dir / HASH_CACHE_FILENAME
+    try:
+        st = os.lstat(cache_path)
+    except OSError:
+        return 0
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return 0
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    if not isinstance(raw, dict) or raw.get("schema") != 1:
+        return 0
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        return 0
+
+    parsed: list[tuple[tuple[str, int, int, int], str]] = []
+    for raw_path, rec in entries.items():
+        if not isinstance(raw_path, str) or not raw_path:
+            continue
+        if not isinstance(rec, list) or len(rec) != 4:
+            continue
+        size, mtime_ns, ino, digest = rec
+        if (
+            isinstance(size, bool)
+            or not isinstance(size, int)
+            or size < 0
+            or isinstance(mtime_ns, bool)
+            or not isinstance(mtime_ns, int)
+            or isinstance(ino, bool)
+            or not isinstance(ino, int)
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            continue
+        parsed.append(((raw_path, mtime_ns, size, ino), digest))
+
+    if len(parsed) > MAX_HASH_CACHE_ENTRIES:
+        parsed = parsed[-MAX_HASH_CACHE_ENTRIES:]
+
+    with _HASH_CACHE_LOCK:
+        for key, digest in parsed:
+            if key not in _HASH_CACHE:
+                if len(_HASH_CACHE) >= MAX_HASH_CACHE_ENTRIES:
+                    evict_n = max(1, MAX_HASH_CACHE_ENTRIES // 2)
+                    for old_k in list(_HASH_CACHE)[:evict_n]:
+                        _HASH_CACHE.pop(old_k, None)
+                _HASH_CACHE[key] = digest
+        _HASH_CACHE_FILE_SIGS[resolved_dir] = (st.st_mtime_ns, st.st_size)
+    return len(parsed)
+
+
+def _ensure_persistent_hash_cache_loaded(data_dir: Path | None) -> None:
+    if data_dir is None:
+        return
+    resolved_dir = data_dir.expanduser().resolve()
+    cache_path = resolved_dir / HASH_CACHE_FILENAME
+    try:
+        st = os.lstat(cache_path)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return
+    with _HASH_CACHE_LOCK:
+        if _HASH_CACHE and _HASH_CACHE_FILE_SIGS.get(resolved_dir) == (st.st_mtime_ns, st.st_size):
+            return
+    load_persistent_hash_cache(resolved_dir)
+
+
+def save_persistent_hash_cache(data_dir: Path | None, *, force: bool = False) -> bool:
+    """Atomically persist stat-keyed SHA-256 digests to `<data_dir>/sha256-cache.json`."""
+    global _HASH_CACHE_DIRTY
+    if data_dir is None:
+        return False
+    resolved_dir = data_dir.expanduser().resolve()
+    cache_path = resolved_dir / HASH_CACHE_FILENAME
+    if cache_path.is_symlink():
+        raise ValueError(f"Hash cache file must not be a symlink: {cache_path}")
+    with _HASH_CACHE_LOCK:
+        if not force and not _HASH_CACHE_DIRTY:
+            return False
+        version_snapshot = _HASH_CACHE_VERSION
+        by_path: dict[str, list[Any]] = {}
+        for (p_str, mtime_ns, size, ino), digest in _HASH_CACHE.items():
+            if p_str in by_path:
+                del by_path[p_str]
+            by_path[p_str] = [size, mtime_ns, ino, digest]
+        if len(by_path) > MAX_HASH_CACHE_ENTRIES:
+            overflow = len(by_path) - MAX_HASH_CACHE_ENTRIES
+            for old_p in list(by_path)[:overflow]:
+                del by_path[old_p]
+        payload = {"schema": 1, "entries": by_path}
+    encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    _atomic_write_unique(cache_path, encoded)
+    try:
+        st = os.lstat(cache_path)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    with _HASH_CACHE_LOCK:
+        if sig is not None:
+            _HASH_CACHE_FILE_SIGS[resolved_dir] = sig
+        if _HASH_CACHE_VERSION == version_snapshot:
+            _HASH_CACHE_DIRTY = False
+    return True
+
+
+def cached_sha256_file(path: Path, *, now_ns: int | None = None, full_verify: bool = False) -> str:
+    """Stat-keyed SHA-256 helper with a racily-clean guard so repeated launches don't re-hash 300 MiB data.pack."""
+    global _HASH_CACHE_DIRTY, _HASH_CACHE_VERSION
+    if full_verify:
+        return sha256_file(path)
     st = path.stat()
     eff_now = time.time_ns() if now_ns is None else now_ns
     if not _stat_is_settled(st, eff_now):
         return sha256_file(path)
     key = (str(path.resolve()), st.st_mtime_ns, st.st_size, st.st_ino)
-    cached = _HASH_CACHE.get(key)
+    with _HASH_CACHE_LOCK:
+        cached = _HASH_CACHE.get(key)
     if cached is not None:
         return cached
     digest = sha256_file(path)
-    if len(_HASH_CACHE) >= 256:
-        # Evict oldest half (insertion-ordered dict) so hot entries stay warm.
-        for old_k in list(_HASH_CACHE)[:128]:
-            _HASH_CACHE.pop(old_k, None)
-    _HASH_CACHE[key] = digest
+    with _HASH_CACHE_LOCK:
+        if len(_HASH_CACHE) >= MAX_HASH_CACHE_ENTRIES:
+            # Evict oldest half (insertion-ordered dict) so hot entries stay warm.
+            evict_n = max(1, MAX_HASH_CACHE_ENTRIES // 2)
+            for old_k in list(_HASH_CACHE)[:evict_n]:
+                _HASH_CACHE.pop(old_k, None)
+        _HASH_CACHE[key] = digest
+        _HASH_CACHE_DIRTY = True
+        _HASH_CACHE_VERSION += 1
     return digest
 
 
@@ -1467,6 +1610,8 @@ def _validate_media_relpath(
     base_dir: Path,
     base_resolved: Path,
     label: str,
+    *,
+    resolved_parents: dict[Path, Path] | None = None,
 ) -> tuple[Path | None, str]:
     """Validate a declared relative image path strictly within base_dir (rejecting traversal/symlinks/non-images)."""
     if not isinstance(raw_rel, str) or not raw_rel.strip():
@@ -1476,23 +1621,32 @@ def _validate_media_relpath(
     if ext not in ALLOWED_MEDIA_EXTENSIONS:
         raise ValueError(f"Unsupported media file extension {ext!r} in {label}: {raw_rel!r}")
     candidate = base_dir / rel
-    if candidate.is_symlink():
-        raise ValueError(f"Media symlink rejected in {label}: {raw_rel!r}")
-    resolved = candidate.resolve()
-    if not resolved.is_relative_to(base_resolved):
+    parent_dir = candidate.parent
+    if resolved_parents is not None:
+        parent_resolved = resolved_parents.get(parent_dir)
+        if parent_resolved is None:
+            parent_resolved = parent_dir.resolve()
+            resolved_parents[parent_dir] = parent_resolved
+    else:
+        parent_resolved = parent_dir.resolve()
+    if not parent_resolved.is_relative_to(base_resolved):
         raise ValueError(f"Media path escapes package directory in {label}: {raw_rel!r}")
-    if not candidate.exists():
+    try:
+        st = os.lstat(candidate)
+    except FileNotFoundError:
         return None, rel.as_posix()
-    if not candidate.is_file():
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Media symlink rejected in {label}: {raw_rel!r}")
+    if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"Media path is not a regular file in {label}: {raw_rel!r}")
-    size = candidate.stat().st_size
+    size = st.st_size
     if size <= 0 or size > MAX_MEDIA_FILE_BYTES:
         raise ValueError(f"Media file size out of bounds ({size} B) in {label}: {raw_rel!r}")
     with candidate.open("rb") as fh:
         head = fh.read(16)
     if not _is_valid_image_header(head, ext):
         raise ValueError(f"Invalid image header for {raw_rel!r} in {label}")
-    return resolved, rel.as_posix()
+    return parent_resolved / candidate.name, rel.as_posix()
 
 
 def _parse_mod_media(
@@ -1507,13 +1661,18 @@ def _parse_mod_media(
     if not isinstance(raw_media, dict):
         raise ValueError(f"Invalid media section in {label} (expected JSON object)")
 
+    resolved_parents: dict[Path, Path] = {}
     banner_path: Path | None = None
     if raw_media.get("banner") is not None:
-        banner_path, _ = _validate_media_relpath(raw_media["banner"], base_dir, base_resolved, label)
+        banner_path, _ = _validate_media_relpath(
+            raw_media["banner"], base_dir, base_resolved, label, resolved_parents=resolved_parents,
+        )
 
     cover_path: Path | None = None
     if raw_media.get("cover") is not None:
-        cover_path, _ = _validate_media_relpath(raw_media["cover"], base_dir, base_resolved, label)
+        cover_path, _ = _validate_media_relpath(
+            raw_media["cover"], base_dir, base_resolved, label, resolved_parents=resolved_parents,
+        )
 
     gallery_items: list[GalleryImage] = []
     raw_gallery = raw_media.get("gallery", [])
@@ -1522,10 +1681,14 @@ def _parse_mod_media(
             raise ValueError(f"Invalid media.gallery in {label} (expected list)")
         for entry in raw_gallery:
             if isinstance(entry, str):
-                img_path, rel_str = _validate_media_relpath(entry, base_dir, base_resolved, label)
+                img_path, rel_str = _validate_media_relpath(
+                    entry, base_dir, base_resolved, label, resolved_parents=resolved_parents,
+                )
                 caption = ""
             elif isinstance(entry, dict):
-                img_path, rel_str = _validate_media_relpath(entry.get("path"), base_dir, base_resolved, label)
+                img_path, rel_str = _validate_media_relpath(
+                    entry.get("path"), base_dir, base_resolved, label, resolved_parents=resolved_parents,
+                )
                 caption = str(entry.get("caption", "")).strip()
             else:
                 raise ValueError(f"Invalid media.gallery entry in {label}: {entry!r}")
@@ -1540,8 +1703,12 @@ def _parse_mod_media(
         for entry in raw_comps:
             if not isinstance(entry, dict):
                 raise ValueError(f"Invalid media.comparisons entry in {label}: {entry!r}")
-            before_path, before_rel = _validate_media_relpath(entry.get("before"), base_dir, base_resolved, label)
-            after_path, after_rel = _validate_media_relpath(entry.get("after"), base_dir, base_resolved, label)
+            before_path, before_rel = _validate_media_relpath(
+                entry.get("before"), base_dir, base_resolved, label, resolved_parents=resolved_parents,
+            )
+            after_path, after_rel = _validate_media_relpath(
+                entry.get("after"), base_dir, base_resolved, label, resolved_parents=resolved_parents,
+            )
             if before_path is not None and after_path is not None:
                 title = str(entry.get("title", "Before / After")).strip() or "Before / After"
                 before_label = str(entry.get("before_label", "Before")).strip() or "Before"
@@ -1703,6 +1870,22 @@ def mod_matches_mp_filter(mod: ModPackage, filter_key: str) -> bool:
     if not filter_key or filter_key == "all":
         return True
     return mod.multiplayer.scope == filter_key
+
+
+def mod_matches_search_query(mod: ModPackage, query: str) -> bool:
+    """Return True when `mod` matches all whitespace-separated terms in `query` (case-insensitive)."""
+    terms = (query or "").strip().lower().split()
+    if not terms:
+        return True
+    haystack = " ".join(
+        part for part in (mod.name, mod.id, mod.author, mod.summary) if part
+    ).lower()
+    return all(term in haystack for term in terms)
+
+
+def mod_matches_sidebar_filters(mod: ModPackage, filter_key: str, query: str) -> bool:
+    """Return True when `mod` satisfies both the multiplayer scope filter and search query."""
+    return mod_matches_mp_filter(mod, filter_key) and mod_matches_search_query(mod, query)
 
 
 def build_mp_filter_choices(mods: list[ModPackage]) -> list[tuple[str, str]]:
@@ -1954,6 +2137,7 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         ))
 
     assets: list[str] = []
+    resolved_asset_parents: dict[Path, Path] = {}
     for asset_entry in raw.get("assets", []):
         if not isinstance(asset_entry, str):
             raise ValueError(f"Invalid asset entry {asset_entry!r} in {manifest_path}")
@@ -1961,9 +2145,18 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         if asset_rel.suffix.lower() in FORBIDDEN_ASSET_EXTENSIONS:
             raise ValueError(f"Forbidden runtime asset extension in {manifest_path}: {asset_entry!r}")
         asset_path = mod_dir / asset_rel
-        if asset_path.is_symlink() or not asset_path.is_file():
+        try:
+            asset_st = os.lstat(asset_path)
+        except OSError:
             raise ValueError(f"Missing or invalid declared asset in {manifest_path}: {asset_entry!r}")
-        if not asset_path.resolve().is_relative_to(mod_root_resolved):
+        if stat.S_ISLNK(asset_st.st_mode) or not stat.S_ISREG(asset_st.st_mode):
+            raise ValueError(f"Missing or invalid declared asset in {manifest_path}: {asset_entry!r}")
+        parent_dir = asset_path.parent
+        parent_resolved = resolved_asset_parents.get(parent_dir)
+        if parent_resolved is None:
+            parent_resolved = parent_dir.resolve()
+            resolved_asset_parents[parent_dir] = parent_resolved
+        if not parent_resolved.is_relative_to(mod_root_resolved):
             raise ValueError(f"Asset path escapes mod directory in {manifest_path}: {asset_entry!r}")
         rel_str = asset_rel.as_posix()
         if rel_str not in assets:
@@ -3418,13 +3611,19 @@ def inspect_game(
     loader_dir: Path,
     check_all_files: bool = False,
     profile_dir: Path | None = None,
+    *,
+    data_dir: Path | None = None,
+    full_verify: bool = False,
 ) -> GameStatus:
     """Inspect a Dirt Town Steam installation, branch/profile, runtime host, mods, and health."""
     game_dir = game_dir.expanduser().resolve()
     exe = game_dir / "dirttown.exe"
     if not exe.is_file() or exe.is_symlink():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
-    exe_hash = cached_sha256_file(exe)
+    eff_full_verify = bool(full_verify or check_all_files)
+    if not eff_full_verify and data_dir is not None:
+        _ensure_persistent_hash_cache_loaded(data_dir)
+    exe_hash = cached_sha256_file(exe, full_verify=eff_full_verify)
     detected_build, manifest_name = detect_stock_build(exe_hash, loader_dir)
     is_stock = detected_build is not None
     build_id = detected_build or "unknown"
@@ -3527,8 +3726,8 @@ def inspect_game(
     host_installed = False
     host_current = False
     if host_present:
-        installed_sha = cached_sha256_file(installed_host)
-        bundled_sha = cached_sha256_file(bundled_host) if bundled_host is not None else None
+        installed_sha = cached_sha256_file(installed_host, full_verify=eff_full_verify)
+        bundled_sha = cached_sha256_file(bundled_host, full_verify=eff_full_verify) if bundled_host is not None else None
         if bundled_sha is not None and installed_sha == bundled_sha:
             host_installed = True
             host_current = True
@@ -3570,11 +3769,17 @@ def inspect_game(
         dp_expected = stock_manifest.get("data.pack")
         dp_path = game_dir / "data.pack"
         if dp_expected and dp_path.is_file() and not dp_path.is_symlink():
-            data_pack_modified = cached_sha256_file(dp_path) != dp_expected
+            data_pack_modified = cached_sha256_file(dp_path, full_verify=eff_full_verify) != dp_expected
         if check_all_files:
             missing = _check_stock_files(game_dir, stock_manifest, full_verify=True)
     elif check_all_files:
         missing = _check_stock_files(game_dir, load_stock_manifest(loader_dir, STOCK_MANIFEST), full_verify=True)
+
+    if not eff_full_verify and data_dir is not None:
+        try:
+            save_persistent_hash_cache(data_dir)
+        except (OSError, ValueError):
+            pass
 
     all_managed_in_mods = set(managed_mods) | set(managed_community_mods)
     has_managed_winmm = any(f.lower() == WINMM_DLL_NAME for f in managed_winmm_files)
