@@ -1948,9 +1948,10 @@ class TestLoader(unittest.TestCase):
             self.assertTrue((game_dir / "version.dll").is_file())
             self.assertTrue((game_dir / "dt_mods/asset-overlay/asset_overlay.dll").is_file())
             self.assertFalse((game_dir / "dt_mods/pinned-mod").exists())
-            # Imported foreign version.dll was NOT duplicated as dt_chainload_version.dll!
+            # The original has a restore copy outside the auto-discovered alias namespace.
             self.assertEqual(state["chainload_dlls"], ["dt_chainload_community-modloader.dll"])
             self.assertFalse((game_dir / core.PRESERVED_FOREIGN_HOST_NAME).exists())
+            self.assertEqual((game_dir / core.RESTORE_ONLY_FOREIGN_HOST_NAME).read_bytes(), foreign_api_bytes)
             # Hybrid community mod synced official/hybrid_truck into profile_dir/mods/ on unknown 0.2.0 build!
             self.assertTrue((profile_dir / "mods/hybrid_truck/mod.toml").is_file())
             self.assertTrue((profile_dir / "mods/staging-tool/mod.toml").is_file())
@@ -1963,7 +1964,7 @@ class TestLoader(unittest.TestCase):
                 profile_dir=profile_dir, allow_unknown_build_survival=True,
             )
             self.assertIsNone(st_no_host["host_dll"])
-            self.assertFalse((game_dir / "version.dll").exists())
+            self.assertEqual((game_dir / "version.dll").read_bytes(), foreign_api_bytes)
             self.assertTrue((profile_dir / "mods/staging-tool/mod.toml").is_file())
             self.assertTrue((profile_dir / "sites/north_pit/north_pit.toml").is_file())
 

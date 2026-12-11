@@ -96,6 +96,7 @@ INGAME_HEADER = "# Base SHA-256: "
 HOST_DLL_NAME = "version.dll"
 WINMM_DLL_NAME = "winmm.dll"
 PRESERVED_FOREIGN_HOST_NAME = "dt_chainload_version.dll"
+RESTORE_ONLY_FOREIGN_HOST_NAME = "dt_backup_version.dll"
 PRESERVED_FOREIGN_WINMM_NAME = "dt_backup_winmm.dll"
 OWN_HOST_SIGNATURE = b"Dirt Town Native Mod Loader runtime host"
 NATIVE_ISOLATED_MODS_DIR = "dt_mods"
@@ -5529,6 +5530,13 @@ def _proxy_version_target_name(mod_id: str) -> str:
     return normalize_chainload_name(cand)
 
 
+def _require_foreign_backup_slot(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {path}")
+    if path.exists():
+        raise ValueError(f"A foreign DLL backup already exists at {path}.")
+
+
 def _overlay_source_path(mod: ModPackage, rel_posix: str) -> Path:
     sub = str(mod.deploy_meta.get("overlay_source_subdir", "") or "")
     rel = _safe_relpath(rel_posix)
@@ -5582,7 +5590,7 @@ def _winmm_companion_path(value: str) -> PurePosixPath:
         _local_source_name(part)
     name = relative.name.casefold()
     if name in _PROTECTED_GAME_FILES or (len(relative.parts) == 1 and name.removesuffix(".tmp") in {
-        WINMM_DLL_NAME, PRESERVED_FOREIGN_HOST_NAME, PRESERVED_FOREIGN_WINMM_NAME,
+        WINMM_DLL_NAME, PRESERVED_FOREIGN_HOST_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME, PRESERVED_FOREIGN_WINMM_NAME,
         STATE_FILENAME, CONFIG_FILENAME, INGAME_CONFIG_FILENAME, MATERIALS_CONFIG_FILENAME,
         HEAVY_SHADERS_CONFIG_FILENAME, VISUAL_OVERHAUL_CONFIG_FILENAME, FLOWING_WATER_CONFIG_FILENAME,
         VEHICLE_OPT_CONFIG_FILENAME, LOG_FILENAME, EXE_HASH_CACHE_FILENAME,
@@ -5934,11 +5942,15 @@ def deploy_to_steam(
                         prev_profile_dir = p_cand.resolve()
                 prev_host_sha = old.get("host_sha256")
                 pf = old.get("preserved_foreign_host")
-                if isinstance(pf, str) and (game_dir / pf).is_file() and not (game_dir / pf).is_symlink():
+                if pf in (PRESERVED_FOREIGN_HOST_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME) and (
+                    (game_dir / pf).is_file() and not (game_dir / pf).is_symlink()
+                ):
                     preserved_foreign_host = pf
                     preserved_foreign_sha = old.get("preserved_foreign_host_sha256")
                 pw = old.get("preserved_foreign_winmm")
-                if isinstance(pw, str) and (game_dir / pw).is_file() and not (game_dir / pw).is_symlink():
+                if pw == PRESERVED_FOREIGN_WINMM_NAME and (
+                    (game_dir / pw).is_file() and not (game_dir / pw).is_symlink()
+                ):
                     preserved_foreign_winmm = pw
                 if isinstance(old.get("stock_fingerprints"), dict):
                     prev_stock_fps = old["stock_fingerprints"]
@@ -6092,6 +6104,7 @@ def deploy_to_steam(
             proxy_version_payloads.append((target_name, src_dll, p_sha))
 
         proxy_winmm_payload: tuple[Path, str, list[tuple[PurePosixPath, Path, object, str | None]]] | None = None
+        foreign_winmm_backup_bytes: bytes | None = None
         desired_winmm_files: set[str] = set()
         if proxy_winmm_mods:
             wmod = proxy_winmm_mods[0]
@@ -6120,6 +6133,13 @@ def deploy_to_steam(
                 _should_copy_winmm_companion(game_dir, c_rel, c_src, fingerprint, digest)
                 w_companions.append((c_rel, c_src, fingerprint, digest))
             proxy_winmm_payload = (w_src, w_sha, w_companions)
+            winmm = game_dir / WINMM_DLL_NAME
+            if winmm.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink: {winmm}")
+            if winmm.is_file() and not any(name.casefold() == WINMM_DLL_NAME for name in prev_winmm_files):
+                _require_foreign_backup_slot(game_dir / PRESERVED_FOREIGN_WINMM_NAME)
+                foreign_winmm_backup_bytes = winmm.read_bytes()
+                preserved_foreign_winmm = PRESERVED_FOREIGN_WINMM_NAME
 
         for cmod in community_mods:
             for raw_dll in cmod.deploy_meta.get("code_dlls", []):
@@ -6278,7 +6298,7 @@ def deploy_to_steam(
 
         managed_proxy_shas = {sha for _, _, sha in proxy_version_payloads}
         effective_chainloads: list[str] = []
-        if preserved_foreign_host is not None and (
+        if preserved_foreign_host == PRESERVED_FOREIGN_HOST_NAME and (
             preserved_foreign_sha is None or preserved_foreign_sha not in managed_proxy_shas
         ):
             effective_chainloads.append(preserved_foreign_host)
@@ -6351,8 +6371,6 @@ def deploy_to_steam(
                 host_bytes = host_dll.read_bytes()
                 host_sha = sha256_bytes(host_bytes)
 
-                # Preserve an unmanaged foreign third-party version.dll instead of clobbering it,
-                # unless an enabled proxy_version mod already supplies the exact same binary.
                 if existing_host_st is not None:
                     existing_sha = sha256_file(existing_host) if full_verify else cached_sha256_file(existing_host, now_ns=now_ns)
                     is_ours = (
@@ -6360,20 +6378,21 @@ def deploy_to_steam(
                         or (prev_host_sha is not None and existing_sha == prev_host_sha)
                         or is_our_runtime_host_dll(existing_host)
                     )
-                    if not is_ours and preserve_foreign_host and existing_sha not in managed_proxy_shas:
+                    if not is_ours and preserve_foreign_host:
                         verify_win64_dll(existing_host)
-                        backup_dst = game_dir / PRESERVED_FOREIGN_HOST_NAME
-                        if backup_dst.is_symlink():
-                            raise ValueError(f"Refusing to overwrite symlink: {backup_dst}")
                         foreign_backup_bytes = existing_host.read_bytes()
-                        preserved_foreign_host = PRESERVED_FOREIGN_HOST_NAME
-                        preserved_foreign_sha = existing_sha
-                        if not any(x.lower() == PRESERVED_FOREIGN_HOST_NAME.lower() for x in effective_chainloads):
-                            effective_chainloads.insert(0, PRESERVED_FOREIGN_HOST_NAME)
-                        warnings.append(
-                            f"Preserved existing third-party version.dll as {PRESERVED_FOREIGN_HOST_NAME} "
-                            "and enabled [chainload] coexistence."
+                        preserved_foreign_sha = sha256_bytes(foreign_backup_bytes)
+                        backup_name = (
+                            RESTORE_ONLY_FOREIGN_HOST_NAME if preserved_foreign_sha in managed_proxy_shas
+                            else PRESERVED_FOREIGN_HOST_NAME
                         )
+                        if preserved_foreign_host is not None and preserved_foreign_host != backup_name:
+                            _require_foreign_backup_slot(game_dir / preserved_foreign_host)
+                        _require_foreign_backup_slot(game_dir / backup_name)
+                        preserved_foreign_host = backup_name
+                        if backup_name == PRESERVED_FOREIGN_HOST_NAME:
+                            effective_chainloads.insert(0, backup_name)
+                        warnings.append(f"Preserved existing third-party version.dll as {backup_name}.")
 
         if len(effective_chainloads) > 16:
             raise ValueError("The runtime supports up to 16 active chainload DLLs. Disable one before applying.")
@@ -6591,7 +6610,10 @@ def deploy_to_steam(
         transaction.callback(_active_deployment.reset, _active_deployment.set(journal))
 
         if foreign_backup_bytes is not None:
-            atomic_write(game_dir / PRESERVED_FOREIGN_HOST_NAME, foreign_backup_bytes)
+            assert preserved_foreign_host is not None
+            backup = game_dir / preserved_foreign_host
+            _require_foreign_backup_slot(backup)
+            atomic_write(backup, foreign_backup_bytes)
 
         # 1. Deploy (or clean in survival-without-host mode) version.dll runtime host.
         if need_host:
@@ -6653,20 +6675,10 @@ def deploy_to_steam(
         new_winmm_digests: dict[str, str] = {}
         if proxy_winmm_payload is not None:
             w_src, w_sha, w_companions = proxy_winmm_payload
-            existing_winmm = game_dir / WINMM_DLL_NAME
-            prev_managed_winmm = any(f.lower() == WINMM_DLL_NAME for f in prev_winmm_files)
-            if (
-                existing_winmm.is_file()
-                and not existing_winmm.is_symlink()
-                and not prev_managed_winmm
-                and cached_sha256_file(existing_winmm, now_ns=now_ns) != w_sha
-                and preserved_foreign_winmm is None
-            ):
+            if foreign_winmm_backup_bytes is not None:
                 bkp_w = game_dir / PRESERVED_FOREIGN_WINMM_NAME
-                if bkp_w.is_symlink():
-                    raise ValueError(f"Refusing to overwrite symlink: {bkp_w}")
-                atomic_write(bkp_w, existing_winmm.read_bytes())
-                preserved_foreign_winmm = PRESERVED_FOREIGN_WINMM_NAME
+                _require_foreign_backup_slot(bkp_w)
+                atomic_write(bkp_w, foreign_winmm_backup_bytes)
 
             _copy_file_incremental(
                 w_src,
@@ -7299,10 +7311,10 @@ def uninstall_from_steam(
                     if p_cand.is_dir() and not p_cand.is_symlink():
                         saved_profile_dir = p_cand.resolve()
                 pf = meta.get("preserved_foreign_host")
-                if isinstance(pf, str):
+                if pf in (PRESERVED_FOREIGN_HOST_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME):
                     preserved_foreign_host = pf
                 pw = meta.get("preserved_foreign_winmm")
-                if isinstance(pw, str):
+                if pw == PRESERVED_FOREIGN_WINMM_NAME:
                     preserved_foreign_winmm = pw
             except (OSError, json.JSONDecodeError):
                 pass

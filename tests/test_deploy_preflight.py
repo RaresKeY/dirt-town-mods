@@ -177,17 +177,55 @@ class TestDeployPreflight(unittest.TestCase):
         self.assertEqual(existing.read_bytes(), b"user settings")
         self.assertFalse(pending_deployment(self.data, self.game))
 
+    def test_apply_refuses_an_occupied_foreign_version_backup(self) -> None:
+        payload = make_synthetic_win64_dll(b"ModLoaderApi\x00DT-MOD-LOADER-VERSION=2.3.0\x00")
+        _write(self.game, core.HOST_DLL_NAME, payload)
+        _write(self.game, core.PRESERVED_FOREIGN_HOST_NAME, b"Existing user backup")
+        self._expect_no_writes("foreign DLL backup already exists", self._native("example"))
+
+    def test_apply_refuses_an_occupied_foreign_winmm_backup(self) -> None:
+        payload = make_synthetic_win64_dll(b"Existing WinMM proxy")
+        _write(self.game, core.WINMM_DLL_NAME, payload)
+        _write(self.game, core.PRESERVED_FOREIGN_WINMM_NAME, b"Existing user backup")
+        self._expect_no_writes("foreign DLL backup already exists", self._winmm({"mod_tools/options.ini": "packaged"}))
+
+    def test_matching_version_proxy_keeps_an_unloaded_restore_copy(self) -> None:
+        payload = make_synthetic_win64_dll(b"ModLoaderApi\x00DT-MOD-LOADER-VERSION=2.3.0\x00")
+        primary = _write(self.game, core.HOST_DLL_NAME, payload)
+        package = core.import_foreign_dll_from_game(self.game, self.data, primary.name)
+        backup = self.game / core.RESTORE_ONLY_FOREIGN_HOST_NAME
+        backup.write_bytes(b"Preexisting restore-only backup")
+        self._expect_no_writes("foreign DLL backup already exists", package)
+        backup.unlink()
+
+        state = self._apply(package)
+        alias, = state["managed_proxy_version_dlls"]
+        self.assertEqual(state["chainload_dlls"], [alias])
+        self.assertEqual(state["preserved_foreign_host"], backup.name)
+        self.assertEqual(backup.read_bytes(), payload)
+        self.assertFalse((self.game / core.PRESERVED_FOREIGN_HOST_NAME).exists())
+        self.assertEqual(self._apply()["chainload_dlls"], [])
+
+        result = core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertTrue(result["restored_foreign_host"])
+        self.assertEqual(primary.read_bytes(), payload)
+        self.assertFalse(backup.exists())
+
     def test_winmm_reuses_identical_unmanaged_companion_without_claiming_it(self) -> None:
-        primary = _write(self.game, "winmm.dll", make_synthetic_win64_dll(b"preexisting WinMM proxy"))
+        payload = make_synthetic_win64_dll(b"preexisting WinMM proxy")
+        primary = _write(self.game, "winmm.dll", payload)
         companion = _write(self.game, "mod_tools/settings.ini", b"preexisting settings")
         package = core.import_foreign_dll_from_game(self.game, self.data, primary.name)
         original = companion.stat()
 
         state = self._apply(package, full_verify=True)
         self.assertEqual(state["managed_winmm_files"], [primary.name])
+        self.assertEqual((self.game / core.PRESERVED_FOREIGN_WINMM_NAME).read_bytes(), payload)
         self.assertEqual(companion.stat().st_mtime_ns, original.st_mtime_ns)
         result = core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
         self.assertEqual(result["preserved_winmm_companions"], [])
+        self.assertTrue(result["restored_foreign_winmm"])
+        self.assertEqual(primary.read_bytes(), payload)
         self.assertEqual(companion.read_bytes(), b"preexisting settings")
         self.assertEqual(companion.stat().st_ino, original.st_ino)
 
