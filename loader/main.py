@@ -1324,7 +1324,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "Dirt Town profile folder not found. Launch Dirt Town once to create it, or pass --profile-dir."
                 )
             if args.saves_action == "status":
-                ov = inspect_save_overview(prof)
+                ov = inspect_save_overview(prof, include_map_edit_backups=True)
                 plan = inspect_uninstall_plan(args.game, profile_dir=prof)
                 print(f"Profile dir     : {prof}")
                 print(f"Active saves    : {len(ov.active_saves)}")
@@ -1340,6 +1340,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"  {rec.backup_id}\t{rec.kind}{pin_txt}\t{rec.save_count} save(s)\t"
                         f"{rec.vehicle_sidecar_count} vehicle sidecar file(s)\t{format_bytes(rec.total_bytes)}"
                     )
+                print(f"Edited map backups: {len(ov.map_edit_backups)}")
+                map_backup_status = {
+                    "verified": "verified", "legacy": "legacy, unverified", "invalid": "verification failed",
+                }
+                for rec in ov.map_edit_backups[:10]:
+                    site = f"{rec.site_name}\t" if rec.site_name is not None else ""
+                    print(f"  {rec.path}\t{site}{map_backup_status[rec.status]}\t{rec.file_count} file(s)")
                 print(f"Game backups    : {len(ov.game_backups)} (in profile backup/)")
                 for gb in ov.game_backups[:10]:
                     print(f"  {gb.filename}\t-> {gb.target_save_name}\t{gb.timestamp_display}\t{format_bytes(gb.size_bytes)}")

@@ -32,7 +32,9 @@ import struct
 import sys
 import tempfile
 import time
-from typing import Any, BinaryIO, Callable, Iterator
+from typing import Any, BinaryIO, Callable, Iterator, Literal
+
+from deployment_journal import _check_directories, _copy_file, _read_file, _relative_path, _sync_directory
 
 
 DIGSAVEG_MAGIC = b"DIGSAVEG"
@@ -66,6 +68,8 @@ VEHICLE_SIDECAR_RE = re.compile(
 )
 _SAFE_BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_SAVE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}\.save$")
+_MAP_EDIT_BACKUP_RE = re.compile(r"[0-9]{8}-[0-9]{6}-site-edits-[a-z0-9_-]+")
+_MAP_EDIT_META_NAME = "map-edits.json"
 _REFUSED_LOG_RE = re.compile(
     r"save:\s*refused\b.*?set\s+(?P<src>.+?\.save)\s+aside\s+as\s+(?P<dst>.+?\.save)",
     re.IGNORECASE,
@@ -168,6 +172,15 @@ class LoaderBackupRecord:
 
 
 @dataclass(frozen=True)
+class MapEditBackupRecord:
+    backup_id: str
+    path: Path
+    site_name: str | None
+    status: Literal["verified", "legacy", "invalid"]
+    file_count: int
+
+
+@dataclass(frozen=True)
 class UninstallSavePlan:
     profile_dir: Path | None
     active_saves: tuple[SaveFileInfo, ...]
@@ -189,6 +202,7 @@ class SaveOverview:
     refused_saves: tuple[RefusedSaveNotice, ...]
     vf_sidecars: tuple[Path, ...]
     vanilla_baseline_id: str | None
+    map_edit_backups: tuple[MapEditBackupRecord, ...] = ()
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -1329,15 +1343,56 @@ def restore_loader_backup(
         return result
 
 
-def modified_site_files(
-    profile_dir: Path,
-    site_name: str,
-    site_dir: Path,
-    deployed_fingerprints: dict[str, Any] | None = None,
+def _map_path_component(name: str) -> str:
+    if len(_relative_path(name).parts) != 1:
+        raise ValueError(f"Expected a single map path component: {name!r}")
+    return name
+
+
+def _map_tree_files(root: Path, *, ignore_cloud_marker: bool = False) -> dict[str, os.stat_result]:
+    """Inspect a map tree without treating links or cross-device paths as map data."""
+    _check_directories(root)
+    device = root.lstat().st_dev
+    result: dict[str, os.stat_result] = {}
+
+    def fail_walk(error: OSError) -> None:
+        raise error
+
+    for directory, folders, names in os.walk(root, onerror=fail_walk):
+        seen: set[str] = set()
+        directory = Path(directory)
+        for name in sorted((*folders, *names)):
+            path = directory / _map_path_component(name)
+            info = path.lstat()
+            folded = name.casefold()
+            if ignore_cloud_marker and folded in STEAM_CLOUD_IGNORED and stat.S_ISREG(info.st_mode):
+                continue
+            if folded in seen:
+                raise ValueError(f"Conflicting map filenames in {directory}: {name}")
+            seen.add(folded)
+            if _is_link(info) or info.st_dev != device:
+                raise ValueError(f"Map backup refuses a linked or cross-device path: {path}")
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            if not _is_plain_sidecar(info):
+                raise ValueError(f"Expected an unlinked regular map file: {path}")
+            result[path.relative_to(root).as_posix()] = info
+    return result
+
+
+def _live_map_files(profile: Path, site_name: str, site: Path) -> dict[str, os.stat_result]:
+    profile = profile.expanduser().absolute()
+    site = site.expanduser().absolute()
+    if ".." in profile.parts or site != profile / "sites" / _map_path_component(site_name):
+        raise ValueError("Map backup requires a site within the selected profile.")
+    if not _check_directories(site, root=profile, allow_missing=True):
+        return {}
+    return _map_tree_files(site, ignore_cloud_marker=True)
+
+
+def _edited_map_paths(
+    profile_dir: Path, site_name: str, files: dict[str, os.stat_result], deployed_fingerprints: dict[str, Any] | None,
 ) -> list[str]:
-    """Return site files the loader cannot identify as its unchanged output."""
-    if not site_dir.is_dir() or site_dir.is_symlink():
-        return []
     fps = deployed_fingerprints if isinstance(deployed_fingerprints, dict) else {}
     prefix_variants = (
         f"profile:{profile_dir}/sites/{site_name}/",
@@ -1357,21 +1412,105 @@ def modified_site_files(
                 break
 
     # Old receipts may have no fingerprints. Preserve every file we cannot identify.
-    modified = []
+    return sorted(
+        name for name, info in files.items()
+        if (info.st_size, info.st_mtime_ns, info.st_ino) != deployed_rel_stats.get(name)
+    )
 
-    def fail_walk(exc: OSError) -> None:
-        raise exc
 
-    for directory, _, names in os.walk(site_dir, onerror=fail_walk):
-        for name in sorted(names):
-            item = Path(directory) / name
-            if item.is_symlink() or name.lower() in STEAM_CLOUD_IGNORED:
-                continue
-            st = item.stat()
-            rel = item.relative_to(site_dir).as_posix()
-            if (st.st_size, st.st_mtime_ns, st.st_ino) != deployed_rel_stats.get(rel):
-                modified.append(rel)
-    return sorted(modified)
+def modified_site_files(
+    profile_dir: Path,
+    site_name: str,
+    site_dir: Path,
+    deployed_fingerprints: dict[str, Any] | None = None,
+) -> list[str]:
+    """Return site files the loader cannot identify as its unchanged output."""
+    files = _live_map_files(profile_dir, site_name, site_dir)
+    return _edited_map_paths(profile_dir, site_name, files, deployed_fingerprints)
+
+
+def _map_file_stamp(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink
+
+
+def _map_file_sha256(path: Path) -> str:
+    expected = path.lstat()
+    if not _is_plain_sidecar(expected):
+        raise ValueError(f"Expected an unlinked regular map backup file: {path}")
+    with _read_file(path) as stream:
+        before = os.fstat(stream.fileno())
+        if not os.path.samestat(expected, before):
+            raise ValueError(f"Map backup file changed before verification: {path}")
+        digest = _sha256_stream(stream)
+        after = os.fstat(stream.fileno())
+    if _map_file_stamp(before) != _map_file_stamp(after) or _map_file_stamp(expected) != _map_file_stamp(path.lstat()):
+        raise ValueError(f"Map backup file changed during verification: {path}")
+    return digest
+
+
+def _verified_map_edit_backup(entry: Path, metadata: Any) -> tuple[str, int]:
+    if not isinstance(metadata, dict) or type(metadata.get("schema")) is not int or metadata["schema"] != 1:
+        raise ValueError("Unsupported map edit backup metadata")
+    site = metadata.get("site")
+    if not isinstance(site, str):
+        raise ValueError("Map edit backup has no site name")
+    site_path = entry / _map_path_component(site)
+    if set(entry.iterdir()) != {site_path, entry / _MAP_EDIT_META_NAME}:
+        raise ValueError("Map edit backup contains an unexpected root path")
+    files = _map_tree_files(site_path)
+    expected = metadata.get("files")
+    if not files or not isinstance(expected, dict) or files.keys() != expected.keys():
+        raise ValueError("Map edit backup contents do not match its file list")
+    for name in files:
+        if _map_file_sha256(site_path / name) != expected[name]:
+            raise ValueError(f"Map edit backup failed its checksum: {name}")
+    return site, len(files)
+
+
+def map_edit_backup_folder(profile_dir: Path, backup_id: str) -> Path:
+    """Locate an existing local edited-map backup without opening its contents."""
+    profile = profile_dir.expanduser().absolute()
+    if ".." in profile.parts or not _MAP_EDIT_BACKUP_RE.fullmatch(backup_id):
+        raise ValueError("Choose a named edited-map backup in the selected profile.")
+    path = _backup_root(profile) / backup_id
+    _check_directories(path, root=profile)
+    return path
+
+
+def list_map_edit_backups(profile_dir: Path) -> list[MapEditBackupRecord]:
+    """List the selected profile's edited-map backup copies and verify recorded digests."""
+    profile = profile_dir.expanduser().absolute()
+    root = _backup_root(profile)
+    if ".." in profile.parts or not _is_plain_directory(profile) or not _is_plain_directory(root):
+        return []
+    records = []
+    for entry in sorted(root.iterdir(), reverse=True):
+        if not _MAP_EDIT_BACKUP_RE.fullmatch(entry.name) or not _is_plain_directory(entry):
+            continue
+        manifest = entry / _MAP_EDIT_META_NAME
+        site = None
+        count = 0
+        status: Literal["verified", "legacy", "invalid"]
+        try:
+            if os.path.lexists(manifest):
+                if not _is_plain_sidecar(manifest.lstat()):
+                    raise ValueError("Expected a regular map edit backup manifest")
+                with _read_file(manifest) as stream:
+                    metadata = json.load(stream)
+                site, count = _verified_map_edit_backup(entry, metadata)
+                status = "verified"
+            else:
+                children = list(entry.iterdir())
+                if children:
+                    if len(children) != 1:
+                        raise ValueError("Unexpected legacy map backup layout")
+                    site = _map_path_component(children[0].name)
+                    count = len(_map_tree_files(children[0]))
+                status = "legacy"
+        except (OSError, ValueError, RecursionError):
+            status = "invalid"
+        records.append(MapEditBackupRecord(entry.name, entry, site, status, count))
+    return records
 
 
 def preserve_modified_site_files(
@@ -1384,31 +1523,51 @@ def preserve_modified_site_files(
 
     Returns relative paths of preserved files (empty list when the site matches deployed state).
     """
-    modified = modified_site_files(profile_dir, site_name, site_dir, deployed_fingerprints)
+    profile_dir = profile_dir.expanduser().absolute()
+    site_dir = site_dir.expanduser().absolute()
+    source_files = _live_map_files(profile_dir, site_name, site_dir)
+    modified = _edited_map_paths(profile_dir, site_name, source_files, deployed_fingerprints)
     if not modified:
         return []
 
     root = _checked_backup_root(profile_dir)
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(exist_ok=True)
+    _check_directories(root, root=profile_dir)
+    _sync_directory(root.parent)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
-    dest_root = root / f"{stamp}-site-edits-{_sanitize_reason_slug(site_name)}"
-    suffix = 1
-    while True:
-        try:
-            dest_root.mkdir()
-            break
-        except FileExistsError:
-            suffix += 1
-            dest_root = root / f"{stamp}-site-edits-{_sanitize_reason_slug(site_name)}-{suffix}"
+    prefix = f".{stamp}-site-edits-{_sanitize_reason_slug(site_name)}-"
+    stage = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+    destination = root / stage.name[1:]
+    try:
+        hashes = {}
+        for rel in modified:
+            source = site_dir / rel
+            _check_directories(source.parent, root=profile_dir)
+            if _map_file_stamp(source.lstat()) != _map_file_stamp(source_files[rel]):
+                raise ValueError(f"Map file changed before backup: {source}")
+            target = stage / site_name / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            hashes[rel] = _copy_file(source, target)
+        metadata = {"schema": 1, "site": site_name, "files": hashes}
+        _atomic_write_bytes(stage / _MAP_EDIT_META_NAME, json.dumps(metadata, indent=2, sort_keys=True).encode("utf-8"))
+        _verified_map_edit_backup(stage, metadata)
+        for directory, _, _ in os.walk(stage, topdown=False):
+            _sync_directory(Path(directory))
+        current = _live_map_files(profile_dir, site_name, site_dir)
+        if current.keys() != source_files.keys() or any(
+            _map_file_stamp(info) != _map_file_stamp(source_files[name]) for name, info in current.items()
+        ):
+            raise ValueError(f"Map changed while its edits were backed up: {site_name}")
+        if os.path.lexists(destination):
+            raise ValueError(f"An edited-map backup already exists: {destination}")
+        os.replace(stage, destination)
+        _sync_directory(root)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    return [f"{site_name}/{rel}" for rel in modified]
 
-    preserved: list[str] = []
-    for rel in modified:
-        _atomic_copy_file(site_dir / rel, dest_root / site_name / rel, set_mtime_now=False)
-        preserved.append(f"{site_name}/{rel}")
-    return preserved
 
-
-def inspect_save_overview(profile_dir: Path | None) -> SaveOverview:
+def inspect_save_overview(profile_dir: Path | None, *, include_map_edit_backups: bool = False) -> SaveOverview:
     """Return a complete read-only overview of saves, backups, refused notices, and sidecars."""
     if profile_dir is None or not profile_dir.is_dir() or profile_dir.is_symlink():
         return SaveOverview(
@@ -1430,6 +1589,7 @@ def inspect_save_overview(profile_dir: Path | None) -> SaveOverview:
         refused_saves=tuple(discover_refused_saves(resolved)),
         vf_sidecars=tuple(list_vf_sidecars(resolved)),
         vanilla_baseline_id=baseline_id,
+        map_edit_backups=tuple(list_map_edit_backups(profile_dir)) if include_map_edit_backups else (),
     )
 
 
