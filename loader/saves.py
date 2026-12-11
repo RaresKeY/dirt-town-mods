@@ -1240,14 +1240,18 @@ def preserve_modified_site_files(
     if not modified:
         return []
 
-    root = _backup_root(profile_dir)
+    root = _checked_backup_root(profile_dir)
     root.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
     dest_root = root / f"{stamp}-site-edits-{_sanitize_reason_slug(site_name)}"
     suffix = 1
-    while dest_root.exists():
-        suffix += 1
-        dest_root = root / f"{stamp}-site-edits-{_sanitize_reason_slug(site_name)}-{suffix}"
+    while True:
+        try:
+            dest_root.mkdir()
+            break
+        except FileExistsError:
+            suffix += 1
+            dest_root = root / f"{stamp}-site-edits-{_sanitize_reason_slug(site_name)}-{suffix}"
 
     preserved: list[str] = []
     for rel in modified:

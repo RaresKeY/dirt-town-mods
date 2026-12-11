@@ -36,7 +36,13 @@ except ImportError:  # pragma: no cover - Python 3.10 fallback
 import steam
 import dxilpatch
 import saves
-from deployment_journal import DeploymentJournal, _PROTECTED_GAME_ROOTS, pending_deployment, recover_deployment
+from deployment_journal import (
+    DeploymentJournal,
+    _PROTECTED_GAME_ROOTS,
+    pending_deployment,
+    recover_deployment,
+    validate_offline_profile,
+)
 from saves import (
     GameBackupInfo,
     LoaderBackupRecord,
@@ -839,7 +845,7 @@ def normalize_chainload_mods_dir(raw: str) -> str:
         stem = seg.split(".", 1)[0].lower()
         if stem in _WIN_RESERVED_STEMS:
             raise ValueError(f"Reserved Windows name {seg!r} not allowed in isolated mods directory: {raw!r}")
-    if segs[0].lower() in _ISOLATED_MODS_RESERVED_ROOTS:
+    if segs[0].lower() in _ISOLATED_MODS_RESERVED_ROOTS or segs[0].lower() in _PROTECTED_GAME_ROOTS:
         raise ValueError(
             f"Isolated mods directory cannot target reserved folder '{segs[0]}' "
             f"(use e.g. '{LOADER_ISOLATED_MODS_ROOT}/<loader>'): {raw!r}"
@@ -1438,12 +1444,22 @@ def operation_lock(data_dir: Path):
 
 
 _active_deployment: ContextVar[DeploymentJournal | None] = ContextVar("active_deployment", default=None)
+_deployment_profile: ContextVar[Path | None] = ContextVar("deployment_profile", default=None)
+
+
+@contextmanager
+def _profile_deployment(profile: Path) -> Iterator[None]:
+    scope = _deployment_profile.set(profile)
+    try:
+        yield
+    finally:
+        _deployment_profile.reset(scope)
 
 
 def _remember_deployment_path(path: Path, *, recursive: bool = False) -> None:
     journal = _active_deployment.get()
     if journal is not None:
-        journal.remember(path, recursive=recursive)
+        journal.remember(path, recursive=recursive, profile_root=_deployment_profile.get())
 
 
 def _deployment_mkdir(path: Path, *, parents: bool = False, exist_ok: bool = False) -> None:
@@ -1478,10 +1494,10 @@ def _atomic_stage(path: Path) -> tuple[Path, str]:
     if journal is None:
         path.parent.mkdir(parents=True, exist_ok=True)
         return path.with_name(path.name + ".dt-tmp"), "wb"
-    journal.remember(path)
+    _remember_deployment_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".dt-apply-{secrets.token_hex(12)}.tmp")
-    journal.remember(temporary)
+    _remember_deployment_path(temporary)
     return temporary, "xb"
 
 
@@ -5493,16 +5509,22 @@ def compatible_mod_subset(
     return selected, excluded
 
 
-def _recovery_profile(state: dict[str, Any], selected: Path | None) -> tuple[Path | None, str | None]:
+def _recovery_profile(game: Path, state: dict[str, Any], selected: Path | None) -> tuple[Path | None, str | None]:
+    try:
+        explicit = _resolve_deployment_profile(game, selected, explicit=True) if selected is not None else None
+    except (OSError, ValueError) as error:
+        return None, str(error)
     recorded = state.get("profile_dir")
     if recorded is not None:
         if not isinstance(recorded, str) or not Path(recorded).is_absolute():
             return None, "The last Apply has an invalid profile folder record."
-        recorded_path = Path(recorded)
-        if not recorded_path.is_dir() or recorded_path.is_symlink():
+        try:
+            recorded_path = _receipt_deployment_profile(game, recorded, explicit)
+        except (OSError, ValueError) as error:
+            return None, str(error)
+        if recorded_path is None:
             return None, "The profile used by the last Apply is unavailable."
-        recorded_path = recorded_path.resolve()
-        if selected is not None and selected.expanduser().resolve() != recorded_path:
+        if explicit is not None and explicit != recorded_path:
             return recorded_path, "Select the profile used by the last Apply before staging this loadout."
         return recorded_path, None
     if selected is None:
@@ -5510,7 +5532,7 @@ def _recovery_profile(state: dict[str, Any], selected: Path | None) -> tuple[Pat
     expanded = selected.expanduser()
     if not expanded.is_dir() or expanded.is_symlink():
         return None, "The selected Dirt Town profile folder is unavailable."
-    return expanded.resolve(), None
+    return explicit, None
 
 
 def _recovery_chainloads(
@@ -5585,7 +5607,7 @@ def inspect_loadout_recovery(
     recorded_recent = _receipt_mod_ids(state.get("recently_added_mods"))
     recent = tuple(mod_id for mod_id in recorded_recent if mod_id in applied) if recorded_recent is not None else None
     recent_lookup = set(recent or ())
-    target_profile, profile_error = _recovery_profile(state, profile_dir)
+    target_profile, profile_error = _recovery_profile(game, state, profile_dir)
 
     packages = {mod.id: mod for mod in mods}
     recorded_revisions = _recorded_file_digests(state, "mod_revisions")
@@ -5717,6 +5739,34 @@ def _preflight_install_directories(
                 raise ValueError(f"An unmanaged {description} directory already exists at {target}.")
 
 
+def _preflight_profile_payloads(
+    root: Path, groups: Sequence[tuple[str, Collection[str]]], *, offline: bool,
+) -> None:
+    for folder, names in groups:
+        if not names or not _install_directory_exists(root, PurePosixPath(folder)):
+            continue
+        for name in sorted(names):
+            if not SAFE_DIRNAME_RE.fullmatch(name) or ".." in name:
+                continue
+            relative = PurePosixPath(folder, name)
+            if not _install_directory_exists(root, relative) or not offline:
+                continue
+            pending = [root / relative]
+            while pending:
+                path = pending.pop()
+                _local_source_name(path.name)
+                info = path.lstat()
+                if (stat.S_ISLNK(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    raise ValueError(f"The offline profile deployment contains a link: {path}")
+                if stat.S_ISDIR(info.st_mode):
+                    pending.extend(path.iterdir())
+                elif not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                    raise ValueError(f"Expected an unlinked regular file in the offline profile: {path}")
+                if path.name.casefold() in saves.STEAM_CLOUD_IGNORED:
+                    raise ValueError(f"The offline profile deployment contains a Steam Cloud marker: {path}")
+
+
 def _winmm_companion_path(value: str) -> PurePosixPath:
     relative = _safe_relpath(value)
     if relative.as_posix() != value:
@@ -5724,7 +5774,8 @@ def _winmm_companion_path(value: str) -> PurePosixPath:
     for part in relative.parts:
         _local_source_name(part)
     name = relative.name.casefold()
-    if name in _PROTECTED_GAME_FILES or (len(relative.parts) == 1 and name.removesuffix(".tmp") in {
+    if relative.parts[0].casefold() in _PROTECTED_GAME_ROOTS or name in _PROTECTED_GAME_FILES or (
+        len(relative.parts) == 1 and name.removesuffix(".tmp") in {
         WINMM_DLL_NAME, PRESERVED_FOREIGN_HOST_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME, PRESERVED_FOREIGN_WINMM_NAME,
         STATE_FILENAME, CONFIG_FILENAME, INGAME_CONFIG_FILENAME, MATERIALS_CONFIG_FILENAME,
         HEAVY_SHADERS_CONFIG_FILENAME, VISUAL_OVERHAUL_CONFIG_FILENAME, FLOWING_WATER_CONFIG_FILENAME,
@@ -6285,6 +6336,39 @@ def _check_no_pending_apply(data_dir: Path, game_dir: Path) -> None:
         raise ValueError("An unfinished Apply has recovery data. Run recover-apply before changing this installation.")
 
 
+def _resolve_deployment_profile(game: Path, supplied: Path, *, explicit: bool) -> Path:
+    candidate = supplied.expanduser().absolute()
+    if not candidate.is_relative_to(game):
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(game):
+            return resolved
+    if not explicit:
+        raise ValueError("Select the exact offline profile folder before changing its deployment.")
+    return validate_offline_profile(game, candidate)
+
+
+def _receipt_deployment_profile(game: Path, value: Any, selected: Path | None) -> Path | None:
+    if not isinstance(value, str) or not value:
+        return None
+    candidate = Path(value).expanduser().absolute()
+    profile = _resolve_deployment_profile(game, candidate, explicit=candidate == selected)
+    return profile if not candidate.is_symlink() and profile.is_dir() else None
+
+
+def _check_offline_backup_folder(profile: Path) -> None:
+    backup = PurePosixPath(saves.SAVE_BACKUP_DIR_NAME)
+    if not _install_directory_exists(profile, backup):
+        return
+    lock = profile / backup / "loader.lock"
+    try:
+        info = lock.lstat()
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError(f"The offline profile backup lock must be a regular local file: {lock}")
+
+
 def recover_failed_apply(
     game_dir: Path, data_dir: Path, profile_dirs: Sequence[Path] = (),
 ) -> int:
@@ -6293,10 +6377,12 @@ def recover_failed_apply(
     data = data_dir.expanduser().resolve()
     if data.is_relative_to(game) or game.is_relative_to(data):
         raise ValueError("Choose loader storage outside the Steam game directory")
+    profiles = tuple(_resolve_deployment_profile(game, path, explicit=True) for path in profile_dirs)
+    offline = next((profile for profile in profiles if profile.is_relative_to(game)), None)
     with operation_lock(data):
         if saves.is_dirt_town_running():
             raise ValueError("Close Dirt Town before recovering an interrupted Apply.")
-        return recover_deployment(data, game, tuple(path.expanduser().resolve() for path in profile_dirs))
+        return recover_deployment(data, game, profiles, offline_profile=offline)
 
 
 def deploy_to_steam(
@@ -6337,6 +6423,15 @@ def deploy_to_steam(
 
     if data_dir.is_relative_to(game_dir) or game_dir.is_relative_to(data_dir):
         raise ValueError("Choose loader storage outside the Steam game directory")
+
+    selected_profile = None
+    if profile_dir is not None:
+        selected_profile = _resolve_deployment_profile(game_dir, profile_dir, explicit=True)
+        if not selected_profile.is_dir():
+            raise ValueError(f"Profile directory not found or invalid: {profile_dir}")
+    offline_profile = selected_profile if selected_profile is not None and selected_profile.is_relative_to(game_dir) else None
+    if offline_profile is not None:
+        _check_offline_backup_folder(offline_profile)
 
     with operation_lock(data_dir), ExitStack() as locks:
         _check_no_pending_apply(data_dir, game_dir)
@@ -6394,10 +6489,6 @@ def deploy_to_steam(
                 prev_community_mods = {c for c in old.get("managed_community_mods", []) if isinstance(c, str)}
                 prev_official_mods = {o for o in old.get("managed_official_mods", []) if isinstance(o, str)}
                 prev_maps = {m for m in old.get("managed_maps", []) if isinstance(m, str)}
-                if isinstance(old.get("profile_dir"), str):
-                    p_cand = Path(old["profile_dir"])
-                    if p_cand.is_dir() and not p_cand.is_symlink():
-                        prev_profile_dir = p_cand.resolve()
                 prev_host_sha = old.get("host_sha256")
                 pf = old.get("preserved_foreign_host")
                 if pf in (PRESERVED_FOREIGN_HOST_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME) and os.path.lexists(game_dir / pf):
@@ -6416,6 +6507,8 @@ def deploy_to_steam(
             except (OSError, ValueError, AttributeError):
                 if switch_saves:
                     raise ValueError("The previous deployment receipt cannot verify the outgoing save set.")
+        if isinstance(old, dict):
+            prev_profile_dir = _receipt_deployment_profile(game_dir, old.get("profile_dir"), selected_profile)
 
         exe = game_dir / "dirttown.exe"
         if not exe.is_file() or exe.is_symlink():
@@ -6526,13 +6619,8 @@ def deploy_to_steam(
         community_mods = [m for m in effective_enabled if m.kind == "community"]
 
         # Resolve user profile dir (required only when official or map mods are enabled).
-        effective_profile_dir: Path | None = None
-        if profile_dir is not None:
-            cand = profile_dir.expanduser().resolve()
-            if cand.is_symlink() or not cand.is_dir():
-                raise ValueError(f"Profile directory not found or invalid: {profile_dir}")
-            effective_profile_dir = cand
-        else:
+        effective_profile_dir = selected_profile
+        if effective_profile_dir is None:
             discovered_profiles = steam.discover_profile_dirs(game_dir)
             if switch_saves and len(discovered_profiles) != 1:
                 raise ValueError("Choose the exact Dirt Town profile folder before switching save sets.")
@@ -6970,9 +7058,22 @@ def deploy_to_steam(
             ]
             _preflight_install_directories(effective_profile_dir, profile_targets, "profile")
         if cleanup_profile is not None:
-            for folder, owned in (("mods", prev_official_mods), ("sites", prev_maps)):
-                if owned:
-                    _install_directory_exists(cleanup_profile, PurePosixPath(folder))
+            _preflight_profile_payloads(
+                cleanup_profile, (("mods", prev_official_mods), ("sites", prev_maps)),
+                offline=cleanup_profile == offline_profile,
+            )
+        stale_official = prev_official_mods.difference(requested_official) if same_profile else prev_official_mods
+        stale_maps = prev_maps.difference(requested_maps) if same_profile else prev_maps
+        deployment_profiles = tuple(dict.fromkeys(
+            profile for profile in (
+                effective_profile_dir if requested_official or requested_maps else None,
+                cleanup_profile if stale_official or stale_maps else None,
+            ) if profile is not None
+        ))
+        offline_deployment = offline_profile if offline_profile in deployment_profiles else None
+        if offline_deployment is not None and detected_build is None:
+            raise ValueError("Profile deployment in the game folder requires a recognized Dirt Town build.")
+        journal = DeploymentJournal(data_dir, game_dir, deployment_profiles, offline_profile=offline_deployment)
 
         # Decode every selected lane before the first installation write. Reuse the
         # prepared bytes at commit so a later pack cannot invalidate an earlier one.
@@ -7045,8 +7146,6 @@ def deploy_to_steam(
             if has_pending_save_switch(effective_profile_dir):
                 raise ValueError("Retry the pending save-set switch before applying another loadout.")
 
-        stale_official = prev_official_mods.difference(requested_official) if same_profile else prev_official_mods
-        stale_maps = prev_maps.difference(requested_maps) if same_profile else prev_maps
         if cleanup_profile is not None:
             for name in sorted(stale_maps):
                 if not SAFE_DIRNAME_RE.fullmatch(name) or ".." in name:
@@ -7084,14 +7183,8 @@ def deploy_to_steam(
             except (OSError, ValueError) as exc:
                 warnings.append(f"Automatic save backup skipped: {exc}")
 
-        deployment_profiles = tuple(dict.fromkeys(
-            profile for profile in (
-                effective_profile_dir if requested_official or requested_maps else None,
-                cleanup_profile if stale_official or stale_maps else None,
-            ) if profile is not None
-        ))
         transaction = locks.enter_context(ExitStack())
-        journal = transaction.enter_context(DeploymentJournal(data_dir, game_dir, deployment_profiles))
+        transaction.enter_context(journal)
         transaction.callback(_active_deployment.reset, _active_deployment.set(journal))
 
         if foreign_backup_bytes is not None:
@@ -7470,15 +7563,16 @@ def deploy_to_steam(
                     raise ValueError(f"Invalid official mod directory name: {off_id!r}")
                 src_sub = str(omod.deploy_meta.get("official_source_subdir", "") or "")
                 src_dir = (omod.root_dir / PurePosixPath(src_sub)) if src_sub else omod.root_dir
-                _sync_directory_atomic(
-                    src_dir,
-                    prof_mods_root / off_id,
-                    exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}),
-                    prev_fps=prev_deployed_fps,
-                    out_fps=new_deployed_fps,
-                    key_prefix=f"profile:{effective_profile_dir}/mods/{off_id}/",
-                    full_verify=full_verify,
-                )
+                with _profile_deployment(effective_profile_dir):
+                    _sync_directory_atomic(
+                        src_dir,
+                        prof_mods_root / off_id,
+                        exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}),
+                        prev_fps=prev_deployed_fps,
+                        out_fps=new_deployed_fps,
+                        key_prefix=f"profile:{effective_profile_dir}/mods/{off_id}/",
+                        full_verify=full_verify,
+                    )
                 new_official_ids.add(off_id)
                 off_fmt = official_mod_format(omod)
                 if expected_off_fmt == 0:
@@ -7497,15 +7591,16 @@ def deploy_to_steam(
                         f"{STAGING_BUILD_27267753}+ (detected {format_build_label(active_build, steam_branch)} reads format = 1)."
                     )
             for subid, sub_src in hybrid_official_syncs:
-                _sync_directory_atomic(
-                    sub_src,
-                    prof_mods_root / subid,
-                    exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}),
-                    prev_fps=prev_deployed_fps,
-                    out_fps=new_deployed_fps,
-                    key_prefix=f"profile:{effective_profile_dir}/mods/{subid}/",
-                    full_verify=full_verify,
-                )
+                with _profile_deployment(effective_profile_dir):
+                    _sync_directory_atomic(
+                        sub_src,
+                        prof_mods_root / subid,
+                        exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}),
+                        prev_fps=prev_deployed_fps,
+                        out_fps=new_deployed_fps,
+                        key_prefix=f"profile:{effective_profile_dir}/mods/{subid}/",
+                        full_verify=full_verify,
+                    )
                 new_official_ids.add(subid)
 
             prof_sites_root = effective_profile_dir / "sites"
@@ -7525,42 +7620,44 @@ def deploy_to_steam(
                         player_edits = frozenset(saves.modified_site_files(
                             effective_profile_dir, sname, site_dst, prev_deployed_fps,
                         ))
-                    _sync_directory_atomic(
-                        site_src,
-                        site_dst,
-                        preserve_paths=player_edits,
-                        exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}),
-                        prev_fps=prev_deployed_fps,
-                        out_fps=new_deployed_fps,
-                        key_prefix=f"profile:{effective_profile_dir}/sites/{sname}/",
-                        full_verify=full_verify,
-                    )
+                    with _profile_deployment(effective_profile_dir):
+                        _sync_directory_atomic(
+                            site_src,
+                            site_dst,
+                            preserve_paths=player_edits,
+                            exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}),
+                            prev_fps=prev_deployed_fps,
+                            out_fps=new_deployed_fps,
+                            key_prefix=f"profile:{effective_profile_dir}/sites/{sname}/",
+                            full_verify=full_verify,
+                        )
                     new_map_names.add(sname)
 
         if cleanup_profile is not None:
-            old_prof_mods = cleanup_profile / "mods"
-            for stale_off in stale_official:
-                if SAFE_DIRNAME_RE.fullmatch(stale_off) and ".." not in stale_off:
-                    sdir = old_prof_mods / stale_off
-                    if sdir.is_dir() and not sdir.is_symlink() and not (sdir / ".modloader").exists():
-                        _deployment_rmtree(sdir)
-            if stale_official and old_prof_mods.is_dir() and not old_prof_mods.is_symlink():
-                try:
-                    _deployment_rmdir(old_prof_mods)
-                except OSError:
-                    pass
+            with _profile_deployment(cleanup_profile):
+                old_prof_mods = cleanup_profile / "mods"
+                for stale_off in stale_official:
+                    if SAFE_DIRNAME_RE.fullmatch(stale_off) and ".." not in stale_off:
+                        sdir = old_prof_mods / stale_off
+                        if sdir.is_dir() and not sdir.is_symlink() and not (sdir / ".modloader").exists():
+                            _deployment_rmtree(sdir)
+                if stale_official and old_prof_mods.is_dir() and not old_prof_mods.is_symlink():
+                    try:
+                        _deployment_rmdir(old_prof_mods)
+                    except OSError:
+                        pass
 
-            old_prof_sites = cleanup_profile / "sites"
-            for stale_map in stale_maps:
-                if SAFE_DIRNAME_RE.fullmatch(stale_map) and ".." not in stale_map:
-                    sdir = old_prof_sites / stale_map
-                    if sdir.is_dir() and not sdir.is_symlink():
-                        _deployment_rmtree(sdir)
-            if stale_maps and old_prof_sites.is_dir() and not old_prof_sites.is_symlink():
-                try:
-                    _deployment_rmdir(old_prof_sites)
-                except OSError:
-                    pass
+                old_prof_sites = cleanup_profile / "sites"
+                for stale_map in stale_maps:
+                    if SAFE_DIRNAME_RE.fullmatch(stale_map) and ".." not in stale_map:
+                        sdir = old_prof_sites / stale_map
+                        if sdir.is_dir() and not sdir.is_symlink():
+                            _deployment_rmtree(sdir)
+                if stale_maps and old_prof_sites.is_dir() and not old_prof_sites.is_symlink():
+                    try:
+                        _deployment_rmdir(old_prof_sites)
+                    except OSError:
+                        pass
 
         # 9. Write dt_mods.toml (native plugins + [chainload]), dt_materials.toml, and state receipt.
         ordered_native = sorted(installed_native, key=lambda m: (-priorities.get(m.id, m.default_priority), m.id))
@@ -7771,6 +7868,16 @@ def uninstall_from_steam(
         raise ValueError("Choose a regular Dirt Town profile folder for save set switching.")
     game_dir = game_dir.expanduser().resolve()
     data_dir = data_dir.expanduser().resolve()
+    selected_profile = None
+    if profile_dir is not None:
+        candidate = _resolve_deployment_profile(game_dir, profile_dir, explicit=True)
+        if candidate.is_dir():
+            selected_profile = candidate
+        elif switch_saves:
+            raise ValueError(f"Profile directory not found or invalid: {profile_dir}")
+    offline_profile = selected_profile if selected_profile is not None and selected_profile.is_relative_to(game_dir) else None
+    if offline_profile is not None:
+        _check_offline_backup_folder(offline_profile)
     restored_foreign_host = False
     restored_foreign_winmm = False
     warnings: list[str] = []
@@ -7820,10 +7927,6 @@ def uninstall_from_steam(
                 managed_community_mods = [c for c in meta.get("managed_community_mods", []) if isinstance(c, str)]
                 managed_official_mods = [o for o in meta.get("managed_official_mods", []) if isinstance(o, str)]
                 managed_maps = [m for m in meta.get("managed_maps", []) if isinstance(m, str)]
-                if isinstance(meta.get("profile_dir"), str):
-                    p_cand = Path(meta["profile_dir"])
-                    if p_cand.is_dir() and not p_cand.is_symlink():
-                        saved_profile_dir = p_cand.resolve()
                 pf = meta.get("preserved_foreign_host")
                 if pf in (PRESERVED_FOREIGN_HOST_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME):
                     preserved_foreign_host = pf
@@ -7832,6 +7935,14 @@ def uninstall_from_steam(
                     preserved_foreign_winmm = pw
             except (OSError, json.JSONDecodeError):
                 pass
+        saved_profile_dir = _receipt_deployment_profile(game_dir, saved_meta.get("profile_dir"), selected_profile)
+        if saved_profile_dir is not None:
+            if offline_profile is not None and saved_profile_dir != offline_profile and (managed_official_mods or managed_maps):
+                raise ValueError("Select the profile that owns the installed maps and official mods before uninstalling.")
+            _preflight_profile_payloads(
+                saved_profile_dir, (("mods", managed_official_mods), ("sites", managed_maps)),
+                offline=saved_profile_dir == offline_profile,
+            )
 
         chainload_companions = _recorded_chainload_companions(saved_meta)
         protected_companions = _chainload_protected_paths(
@@ -7839,13 +7950,7 @@ def uninstall_from_steam(
         ) if chainload_companions else set()
 
         # Resolve user profile dir up front so save backups / vanilla swap fail closed BEFORE touching game_dir.
-        target_profile: Path | None = None
-        if profile_dir is not None:
-            cand = profile_dir.expanduser().resolve()
-            if cand.is_dir() and not cand.is_symlink():
-                target_profile = cand
-            elif switch_saves:
-                raise ValueError(f"Profile directory not found or invalid: {profile_dir}")
+        target_profile = selected_profile
         if target_profile is None and saved_profile_dir is not None:
             target_profile = saved_profile_dir
         if target_profile is None:
@@ -7939,19 +8044,13 @@ def uninstall_from_steam(
 
         # Clean managed official 0.2.0 mods & custom maps in user profile dir.
         if saved_profile_dir is not None:
-            prof_mods = saved_profile_dir / "mods"
-            for off_id in managed_official_mods:
-                if SAFE_DIRNAME_RE.fullmatch(off_id) and ".." not in off_id:
-                    odir = prof_mods / off_id
-                    if odir.is_dir() and not odir.is_symlink() and not (odir / ".modloader").exists():
-                        shutil.rmtree(odir)
-            if prof_mods.is_dir() and not prof_mods.is_symlink():
-                try:
-                    prof_mods.rmdir()
-                except OSError:
-                    pass
-
+            if saved_profile_dir == offline_profile:
+                validate_offline_profile(game_dir, saved_profile_dir)
+                _preflight_profile_payloads(
+                    saved_profile_dir, (("mods", managed_official_mods), ("sites", managed_maps)), offline=True,
+                )
             prof_sites = saved_profile_dir / "sites"
+            sites_to_remove = []
             for sname in managed_maps:
                 if SAFE_DIRNAME_RE.fullmatch(sname) and ".." not in sname:
                     sdir = prof_sites / sname
@@ -7959,8 +8058,23 @@ def uninstall_from_steam(
                         preserved_site_edits.extend(saves.preserve_modified_site_files(
                             saved_profile_dir, sname, sdir, deployed_fingerprints=saved_deployed_fps,
                         ))
-                        shutil.rmtree(sdir)
-            if prof_sites.is_dir() and not prof_sites.is_symlink():
+                        sites_to_remove.append(sdir)
+
+            prof_mods = saved_profile_dir / "mods"
+            for off_id in managed_official_mods:
+                if SAFE_DIRNAME_RE.fullmatch(off_id) and ".." not in off_id:
+                    odir = prof_mods / off_id
+                    if odir.is_dir() and not odir.is_symlink() and not (odir / ".modloader").exists():
+                        shutil.rmtree(odir)
+            if managed_official_mods and prof_mods.is_dir() and not prof_mods.is_symlink():
+                try:
+                    prof_mods.rmdir()
+                except OSError:
+                    pass
+
+            for sdir in sites_to_remove:
+                shutil.rmtree(sdir)
+            if managed_maps and prof_sites.is_dir() and not prof_sites.is_symlink():
                 try:
                     prof_sites.rmdir()
                 except OSError:
