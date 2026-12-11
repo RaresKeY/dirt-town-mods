@@ -10,6 +10,8 @@ Usage:
   python3 scripts/verify_plugin_offsets.py --self-test
   python3 scripts/verify_plugin_offsets.py --exe /path/to/dirttown.exe
   python3 scripts/verify_plugin_offsets.py --exe /path/to/dirttown.exe --build 27184849 --allow-partial-sha
+  python3 scripts/verify_plugin_offsets.py --write-hook-catalog loader/native-hook-catalog.json
+      --release-tag v0.6.8 --release-dist /path/to/dist --exe /path/to/dirttown.exe [--exe ...]
 """
 
 from __future__ import annotations
@@ -17,12 +19,17 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import hashlib
-from pathlib import Path
+import json
+from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
+from typing import BinaryIO
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -541,6 +548,19 @@ _NON_CODE_OP_KINDS = frozenset({
 })
 
 
+def host_hook_ops(build_id: str | None) -> list[HookOp]:
+    """Return the known host-owned graphics and MOD SETTINGS call sites."""
+    if build_id is None:
+        return []
+    hooks = list(HOST_MOD_SETTINGS_HOOKS.get(build_id, ()))
+    if build_id in HOST_GRAPHICS_HOOKS:
+        hooks.insert(0, ("graphics_tail", *HOST_GRAPHICS_HOOKS[build_id]))
+    return [
+        HookOp("<host>", "host.cpp", "hook_call", site, 5, expected_target=target, detail=label)
+        for label, site, target in hooks
+    ]
+
+
 def check_stack_overlaps_and_budget(
     ops: list[HookOp],
     stack_name: str,
@@ -555,12 +575,7 @@ def check_stack_overlaps_and_budget(
     code_ops = [o for o in s_ops if o.kind not in _NON_CODE_OP_KINDS]
     # Include host-owned graphics-tail & MOD SETTINGS call hooks so plugin overlaps or target
     # mismatches against host.cpp are caught statically too!
-    if build_id in HOST_GRAPHICS_HOOKS:
-        g_call, g_tgt = HOST_GRAPHICS_HOOKS[build_id]
-        code_ops.append(HookOp("<host>", "host.cpp", "hook_call", g_call, 5, expected_target=g_tgt, detail="graphics_tail"))
-    if build_id in HOST_MOD_SETTINGS_HOOKS:
-        for lbl, h_call, h_tgt in HOST_MOD_SETTINGS_HOOKS[build_id]:
-            code_ops.append(HookOp("<host>", "host.cpp", "hook_call", h_call, 5, expected_target=h_tgt, detail=lbl))
+    code_ops.extend(host_hook_ops(build_id))
 
     sorted_ops = sorted(code_ops, key=lambda o: (o.rva, o.length, o.mod))
     for i, a in enumerate(sorted_ops):
@@ -584,7 +599,8 @@ def check_stack_overlaps_and_budget(
                         )
                     continue
                 if a.kind == "patch_bytes" and b.kind == "patch_bytes":
-                    if a.expected_bytes == b.expected_bytes and a.replacement_bytes == b.replacement_bytes:
+                    if (a.expected_bytes is not None and a.expected_bytes == b.expected_bytes
+                            and a.replacement_bytes is not None and a.replacement_bytes == b.replacement_bytes):
                         continue
             errors.append(
                 f"[{stack_name}] OVERLAP {a.mod}/{a.file} {a.kind} [0x{a.rva:X}..0x{a.rva+a.length:X}) vs "
@@ -1527,17 +1543,15 @@ def verify_exe(exe_path: Path, forced_build: str | None = None, allow_partial_sh
     errors: list[str] = list(parse_errors)
 
     # Check host Graphics-row tail hook and 6 MOD SETTINGS hooks
-    g_call, g_tgt = HOST_GRAPHICS_HOOKS[build_id]
-    host_calls: list[tuple[str, int, int]] = [("graphics_tail", g_call, g_tgt), *HOST_MOD_SETTINGS_HOOKS[build_id]]
-    for label, h_call, h_tgt in host_calls:
-        h_bytes = pe.read_rva(h_call, 5)
+    for op in host_hook_ops(build_id):
+        h_bytes = pe.read_rva(op.rva, op.length)
         if h_bytes is None or h_bytes[0] not in (0xE8, 0xE9):
-            errors.append(f"HOST {label} hook @ 0x{h_call:X}: bad opcode {h_bytes.hex() if h_bytes else None}")
+            errors.append(f"HOST {op.detail} hook @ 0x{op.rva:X}: bad opcode {h_bytes.hex() if h_bytes else None}")
         else:
             rel = struct.unpack_from("<i", h_bytes, 1)[0]
-            got = (h_call + 5 + rel) & 0xFFFFFFFF
-            if got != h_tgt:
-                errors.append(f"HOST {label} hook @ 0x{h_call:X}: expected 0x{h_tgt:X} got 0x{got:X}")
+            got = (op.rva + op.length + rel) & 0xFFFFFFFF
+            if got != op.expected_target:
+                errors.append(f"HOST {op.detail} hook @ 0x{op.rva:X}: expected 0x{op.expected_target:X} got 0x{got:X}")
 
     # Verify every hook/patch/SDL-thunk op across all audited plugins against PE bytes
     for op in ops:
@@ -1730,14 +1744,251 @@ def run_self_test() -> int:
     return rc
 
 
+def _release_stream_sha256(stream: BinaryIO) -> str:
+    digest = hashlib.sha256()
+    while chunk := stream.read(1 << 20):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _release_file_sha256(path: Path) -> str:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Expected a regular release input: {path.name}")
+    with path.open("rb") as stream:
+        return _release_stream_sha256(stream)
+
+
+def _release_checksums(text: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    names: set[str] = set()
+    for line in text.splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
+        if match is None:
+            raise ValueError("Malformed release checksum line")
+        digest, name = match.groups()
+        path = PurePosixPath(name)
+        if (not path.parts or path.is_absolute() or ".." in path.parts or path.as_posix() != name
+                or any(mark in name for mark in "\\:") or name.casefold() in names):
+            raise ValueError(f"Unsafe or repeated release member: {name!r}")
+        names.add(name.casefold())
+        result[name] = digest
+    if not result:
+        raise ValueError("Empty release checksum list")
+    return result
+
+
+def _verify_release_archive(archive: zipfile.ZipFile) -> dict[str, str]:
+    names: set[str] = set()
+    for member in archive.infolist():
+        name = member.filename
+        if name.casefold() in names or member.is_dir() or stat.S_ISLNK(member.external_attr >> 16):
+            raise ValueError(f"Unexpected release archive member: {name!r}")
+        names.add(name.casefold())
+    checksums = _release_checksums(archive.read("SHA256SUMS").decode("utf-8"))
+    if {name.casefold() for name in checksums} != names - {"sha256sums"}:
+        raise ValueError("Release archive members and checksum entries differ")
+    for name, digest in checksums.items():
+        with archive.open(name) as stream:
+            if _release_stream_sha256(stream) != digest:
+                raise ValueError(f"Release member checksum mismatch: {name}")
+    return checksums
+
+
+def _verify_catalog_sources(release_tag: str, expected_revision: str | None) -> str:
+    def git(*args: str) -> str:
+        result = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, check=True)
+        return result.stdout.decode("utf-8")
+
+    revision = git("rev-parse", "--verify", f"refs/tags/{release_tag}^{{commit}}").strip()
+    if expected_revision is not None and not revision.startswith(expected_revision):
+        raise ValueError(f"The local {release_tag} tag differs from the supplied source revision")
+    tracked = git("diff", "--name-only", "-z", revision, "--", "host", "mods", "sdk")
+    untracked = git("ls-files", "--others", "--exclude-standard", "-z", "--", "host", "mods", "sdk")
+    for name in (tracked + untracked).split("\0"):
+        parts = PurePosixPath(name).parts
+        test_only = parts[:2] == ("host", "tests") or len(parts) >= 4 and parts[0] == "mods" and parts[2] == "tests"
+        if name and not test_only:
+            raise ValueError(f"Native release source differs from {release_tag}: {name}")
+    return revision
+
+
+def _release_dlls(dist: Path, release_tag: str, revision: str) -> dict[str, str]:
+    """Bind each compiled identity to audited source and checksummed release bytes."""
+    receipt = dist / "SHA256SUMS"
+    if receipt.is_symlink() or not receipt.is_file():
+        raise ValueError("Expected a regular release SHA256SUMS receipt")
+    checksums = _release_checksums(receipt.read_text(encoding="utf-8"))
+    mod_dlls: dict[str, tuple[str, str]] = {}
+    host_hashes: dict[str, str] = {}
+    bundles: dict[str, dict[str, str]] = {}
+    catalogs: list[set[tuple[str, str]]] = []
+    verified_runtime = False
+    release = release_tag[1:]
+    for name, digest in checksums.items():
+        if len(PurePosixPath(name).parts) != 1:
+            raise ValueError(f"Expected a file in the release dist directory: {name}")
+        path = dist / name
+        if _release_file_sha256(path) != digest:
+            raise ValueError(f"Release asset checksum mismatch: {name}")
+        if path.suffix != ".zip":
+            continue
+        with zipfile.ZipFile(path) as archive:
+            members = _verify_release_archive(archive)
+            host_digest = members.get("runtime/version.dll")
+            if host_digest is not None:
+                host_hashes[name] = host_digest
+                if "loader/first-party-dlls.sha256" in members:
+                    lines = archive.read("loader/first-party-dlls.sha256").decode("ascii").splitlines()
+                    if any(not re.fullmatch(r"[0-9a-f]{64}  [^/\\]+\.dll", line) for line in lines):
+                        raise ValueError(f"Invalid DLL pin in {name}")
+                    catalogs.append({tuple(line.split("  ", 1)) for line in lines})
+                if name.startswith(f"dirt-town-all-mods-bundle-{release}-b"):
+                    bundles[name] = members
+                elif name.startswith(f"dirt-town-native-mod-loader-runtime-{release}-b"):
+                    readme = archive.read("README.md").decode("utf-8")
+                    if f"/tree/{revision}/host)" not in readme:
+                        raise ValueError(f"Runtime Only does not identify the audited host source: {name}")
+                    verified_runtime = True
+            if "mod.json" not in members:
+                continue
+            manifest = json.loads(archive.read("mod.json"))
+            if not isinstance(manifest, dict):
+                raise ValueError(f"Invalid standalone release manifest in {name}")
+            mod_id = manifest.get("id")
+            if mod_id not in AUDITED_MODS:
+                continue
+            if mod_id in mod_dlls:
+                raise ValueError(f"Multiple release packages claim audited mod {mod_id}")
+            plugin = manifest.get("plugin")
+            dll_name = plugin.get("dll") if isinstance(plugin, dict) else None
+            if not isinstance(dll_name, str) or dll_name not in members or not dll_name.lower().endswith(".dll"):
+                raise ValueError(f"Missing checksummed plugin DLL in {name}")
+            mod_root = ROOT / "mods" / mod_id
+            shader_source_suffixes = {".hlsl", ".hlsli"}
+            shader_sources = [
+                src for folder in mod_root.glob("shaders*") if folder.is_dir()
+                for src in folder.rglob("*") if src.is_file() and src.suffix.lower() in shader_source_suffixes
+            ]
+            native_sources = [src for src in (mod_root / "src").rglob("*") if src.is_file()]
+            sources = {
+                src.relative_to(mod_root).as_posix(): _release_file_sha256(src)
+                for src in (*native_sources, *shader_sources)
+            }
+            archived_sources = {
+                member: digest for member, digest in members.items()
+                if member.startswith("src/")
+                or member.startswith("shaders") and PurePosixPath(member).suffix.lower() in shader_source_suffixes
+            }
+            if not native_sources or archived_sources != sources:
+                raise ValueError(f"Packaged native sources differ from audited sources: {mod_id}")
+            mod_dlls[mod_id] = dll_name, members[dll_name]
+
+    if set(mod_dlls) != set(AUDITED_MODS):
+        raise ValueError("Missing standalone release ZIPs for: " + ", ".join(sorted(set(AUDITED_MODS) - mod_dlls.keys())))
+    if (not verified_runtime or len(set(host_hashes.values())) != 1
+            or {name.endswith("-windows-x64.zip") for name in bundles} != {False, True}):
+        raise ValueError("Expected matching release host bytes in Runtime Only and both All-in-One bundles")
+    host_digest = next(iter(host_hashes.values()))
+    if not catalogs or any(catalog != catalogs[0] for catalog in catalogs):
+        raise ValueError("Release packages do not share a consistent first-party DLL pin catalog")
+    release_pins = {(digest, name) for name, digest in mod_dlls.values()}
+    release_pins.add((host_digest, "version.dll"))
+    if not release_pins <= catalogs[0]:
+        raise ValueError("A release DLL digest is absent from the release's first-party pins")
+    for name, members in bundles.items():
+        bundle_ids = {PurePosixPath(member).parts[1] for member in members
+                      if re.fullmatch(r"mods/[^/]+/mod\.json", member)}
+        if not bundle_ids or not bundle_ids <= mod_dlls.keys():
+            raise ValueError(f"Bundle has missing or unaudited mod manifests: {name}")
+        for mod_id in bundle_ids:
+            dll_name, digest = mod_dlls[mod_id]
+            if members.get(f"mods/{mod_id}/{dll_name}") != digest:
+                raise ValueError(f"Bundled {mod_id} DLL differs from the standalone release package: {name}")
+    return {"<host>": host_digest, **{mod_id: digest for mod_id, (_, digest) in mod_dlls.items()}}
+
+
+def _hook_signature(op: HookOp) -> str | None:
+    if op.kind in ("hook_call", "hook_sdl_thunk") and op.expected_target is not None:
+        return hashlib.sha256(struct.pack("<I", op.expected_target)).hexdigest()
+    if (op.kind == "patch_bytes" and op.expected_bytes is not None and op.replacement_bytes is not None
+            and len(op.expected_bytes) == len(op.replacement_bytes) == op.length):
+        return hashlib.sha256(op.expected_bytes + op.replacement_bytes).hexdigest()
+    return None
+
+
+def write_hook_catalog(output: Path, release_tag: str, release_dist: Path, executables: list[Path],
+                       expected_revision: str | None = None) -> None:
+    if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-rc\d+)?", release_tag):
+        raise ValueError("Expected a Git release tag such as v0.6.8")
+    if expected_revision is not None and not re.fullmatch(r"[0-9a-f]{7,40}", expected_revision):
+        raise ValueError("Expected a hexadecimal source revision")
+    revision = _verify_catalog_sources(release_tag, expected_revision)
+    pinned: dict[str, Path] = {}
+    for executable in executables:
+        digest = _release_file_sha256(executable)
+        if digest not in SHA_TO_BUILD or digest in pinned:
+            raise ValueError("Expected one exact stock executable for each supported build")
+        pinned[digest] = executable
+    if set(pinned) != set(SHA_TO_BUILD):
+        raise ValueError("Expected one exact stock executable for each supported build")
+    dlls = _release_dlls(release_dist, release_tag, revision)
+
+    builds = {}
+    for digest, build_id in sorted(SHA_TO_BUILD.items()):
+        if verify_exe(pinned[digest], forced_build=build_id) != 0:
+            raise ValueError(f"Stock executable verification failed for {build_id}")
+        ops, _, errors = collect_plugin_ops(build_id)
+        if errors:
+            raise ValueError(f"Native profile collection failed for {build_id}")
+        sites: dict[str, set[tuple[int, int, str, str | None]]] = {mod_id: set() for mod_id in dlls}
+        for op in (*ops, *host_hook_ops(build_id)):
+            if op.kind not in _NON_CODE_OP_KINDS:
+                sites[op.mod].add((op.rva, op.length, op.kind, _hook_signature(op)))
+        builds[digest] = {
+            "build_id": build_id,
+            "mods": {
+                mod_id: {
+                    "dll_sha256": dll,
+                    "sites": sorted(sites[mod_id], key=lambda item: (*item[:3], item[3] or "")),
+                }
+                for mod_id, dll in sorted(dlls.items())
+            },
+        }
+
+    catalog = {"schema": 1, "release": release_tag, "builds": builds}
+    with tempfile.TemporaryDirectory(prefix=".hook-catalog-", dir=output.parent) as directory:
+        temporary = Path(directory) / output.name
+        with temporary.open("w", encoding="utf-8", newline="\n") as stream:
+            json.dump(catalog, stream, indent=2)
+            stream.write("\n")
+        temporary.replace(output)
+    print(f"Wrote hook catalog for {release_tag} ({revision[:12]}), {len(builds)} builds and {len(dlls)} DLLs.")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, action="append", help="Path to local dirttown.exe (repeatable)")
     parser.add_argument("--build", choices=sorted(BUILD_SHAS), help="Optional expected build ID")
     parser.add_argument("--allow-partial-sha", action="store_true", help="Allow testing non-stock binary against --build")
     parser.add_argument("--self-test", action="store_true", help="Run offline source/profile self-test (no game binary)")
+    parser.add_argument("--write-hook-catalog", type=Path, help="Write a verified release hook catalog")
+    parser.add_argument("--release-tag", help="Local Git tag for the catalog's release")
+    parser.add_argument("--release-dist", type=Path, help="Checksummed release ZIP directory")
+    parser.add_argument("--source-revision", help="Optional expected revision of the local release tag")
     args = parser.parse_args(argv)
 
+    if args.write_hook_catalog is not None:
+        if (args.self_test or args.allow_partial_sha or args.build or not args.release_tag
+                or args.release_dist is None or not args.exe):
+            parser.error("Catalog generation needs --release-tag, --release-dist and one --exe per stock build")
+        try:
+            write_hook_catalog(args.write_hook_catalog, args.release_tag, args.release_dist, args.exe, args.source_revision)
+        except (KeyError, OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
+            print(f"[FAIL] Hook catalog: {error}", file=sys.stderr)
+            return 1
+        return 0
+    if args.release_tag or args.release_dist is not None or args.source_revision:
+        parser.error("Release arguments require --write-hook-catalog")
     if args.self_test:
         return run_self_test()
     if not args.exe:
