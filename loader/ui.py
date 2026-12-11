@@ -13,7 +13,7 @@ try:
 except ImportError:  # pragma: no cover - Python 3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
-from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSettings, QSize, QTimer, QUrl, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSettings, QSignalBlocker, QSize, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -2487,6 +2487,7 @@ class Window(QMainWindow):
         self.remove_library_action = library_menu.addAction("Remove from Library…", self.on_remove_from_library)
         self.remove_library_action.setEnabled(False)
         library_menu.addAction("Archived Mods…", self.on_archived_mods)
+        library_menu.addAction("Mod Inbox…", self.on_mod_inbox)
         self.library_btn.setMenu(library_menu)
         self.update_btn = QPushButton("Update…", objectName="compactBtn")
         self.update_btn.setToolTip("Preview updates from a ZIP or folder.")
@@ -4903,6 +4904,108 @@ class Window(QMainWindow):
         message = f"Restored {restored.name} v{restored.version}. It is unchecked."
         self.append_log(message)
         self._set_status_msg(message, "info")
+
+    def create_mod_inbox_dialog(self) -> tuple[QDialog, QListWidget]:
+        picker = QDialog(self)
+        picker.setWindowTitle("Mod Inbox")
+        picker.resize(590, 350)
+        layout = QVBoxLayout(picker)
+        folder = QLineEdit(str(library.mod_inbox_path(self.data_dir)))
+        folder.setReadOnly(True)
+        folder.setAccessibleName("Mod Inbox folder")
+        layout.addWidget(folder)
+        entries = QListWidget()
+        entries.setAccessibleName("Mod Inbox packages")
+        layout.addWidget(entries, 1)
+        notice = QLabel()
+        notice.setWordWrap(True)
+        layout.addWidget(notice)
+
+        footer = QHBoxLayout()
+        refresh = QPushButton("Refresh")
+        footer.addWidget(refresh)
+        footer.addStretch(1)
+        import_button = QPushButton("Import Selected")
+        import_button.setEnabled(False)
+        import_button.clicked.connect(picker.accept)
+        entries.currentRowChanged.connect(lambda row: import_button.setEnabled(row >= 0))
+        footer.addWidget(import_button)
+        close = QPushButton("Close")
+        close.clicked.connect(picker.reject)
+        footer.addWidget(close)
+        layout.addLayout(footer)
+
+        def refresh_entries(*, create: bool = False) -> None:
+            entries.clear()
+            try:
+                paths = library.list_inbox_entries(self.data_dir, create=create)
+            except (OSError, ValueError) as error:
+                notice.setText(f"Could not read the Mod Inbox. {error}")
+                return
+            entries.addItems([path.name for path in paths])
+            notice.setText("" if paths else "Place a supported mod package in this folder, then select Refresh.")
+
+        refresh.clicked.connect(lambda: refresh_entries())
+        refresh_entries(create=True)
+        return picker, entries
+
+    def on_mod_inbox(self) -> None:
+        picker, entries = self.create_mod_inbox_dialog()
+        accepted = picker.exec() == QDialog.DialogCode.Accepted
+        selection = entries.currentItem()
+        name = selection.text() if accepted and selection is not None else None
+        picker.deleteLater()
+        if name:
+            self._import_mod_inbox_entry(name)
+
+    def _import_mod_inbox_entry(self, name: str) -> None:
+        def confirm_dlls(entries: list[UntrustedDllEntry], override: bool) -> bool:
+            return self.confirm_untrusted_dlls(entries, f"Import {name}", chainload_override=override)
+
+        try:
+            try:
+                result = library.import_inbox_entry(self.kit_dir, self.data_dir, name, confirm_dlls=confirm_dlls)
+            except library.InboxReplacementRequired as error:
+                answer = QMessageBox.question(
+                    self, "Replace Library Copy", f"{error}\n\nThe imported copy starts unchecked.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+                result = library.import_inbox_entry(
+                    self.kit_dir, self.data_dir, name, confirm_dlls=confirm_dlls,
+                    expected_replacement=error.replacement_token,
+                )
+        except library.InboxReplacementRequired:
+            self._set_status_msg("The inbox or library copy changed. Reopen Mod Inbox to review it again.", "warning")
+            return
+        except ModImportCancelled:
+            self._set_status_msg("Mod Inbox import canceled.", "info")
+            return
+        except Exception as error:
+            message = f"Could not import {name}. {error}"
+            self.append_log(message)
+            self._set_status_msg(message, "error")
+            return
+
+        mod = result.package
+        if result.status == "imported":
+            row = next((index for index, old in enumerate(self.mods) if old.id == mod.id), None)
+            if row is not None:
+                with QSignalBlocker(self.mod_list):
+                    self.mod_list.item(row).setCheckState(Qt.CheckState.Unchecked)
+            self.prefs.setValue(f"enabled/{mod.id}", False)
+            stamp = library.deployment_selection_stamp(self._active_game_dir())
+            self.prefs.setValue(f"library_restore_stamp/{mod.id}", stamp)
+            self.reload_mods(select_id=mod.id)
+            message = f"Imported {mod.name} v{mod.version} unchecked."
+        elif result.status == "unchanged":
+            message = f"{mod.name} v{mod.version} already matches the library copy."
+        else:
+            message = f"An exact copy of {mod.name} v{mod.version} is in Archived Mods."
+        self.append_log(message)
+        self._set_status_msg(message, "ok")
 
     def on_update_preview(self) -> None:
         if self._update_preview_worker is not None and self._update_preview_worker.is_alive():

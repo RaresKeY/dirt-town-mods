@@ -2119,6 +2119,7 @@ class TkLoaderApp:
             label="Remove from Library", state="disabled", command=self.on_remove_from_library,
         )
         self._library_menu.add_command(label="Archived Mods…", command=self.on_archived_mods)
+        self._library_menu.add_command(label="Mod Inbox…", command=self.on_mod_inbox)
         self._library_btn.configure(menu=self._library_menu)
         self._library_btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
         self._update_btn = tk.Button(
@@ -4253,6 +4254,115 @@ class TkLoaderApp:
         entries.focus_set()
         win.grab_set()
         self.root.wait_window(win)
+
+    def create_mod_inbox_dialog(self) -> tuple[tk.Toplevel, tk.StringVar]:
+        picker = tk.Toplevel(self.root)
+        picker.title("Mod Inbox")
+        picker.geometry("590x350")
+        picker.minsize(390, 220)
+        picker.transient(self.root)
+        picker.configure(bg=BG, padx=14, pady=12)
+        folder = tk.Entry(picker, fg=FG, readonlybackground=FIELD)
+        folder.insert(0, str(library.mod_inbox_path(self.data_dir)))
+        folder.configure(state="readonly")
+        folder.pack(fill="x", pady=(0, 8))
+        entries_panel = tk.Frame(picker, bg=BG)
+        entries_panel.pack(fill="both", expand=True)
+        entries = tk.Listbox(
+            entries_panel, name="packages", bg=FIELD, fg=FG, selectbackground="#323b45",
+            selectforeground="#ffffff", font=(UI_FONT, 9), relief="flat", exportselection=False,
+        )
+        scroll = ttk.Scrollbar(entries_panel, orient="vertical", command=entries.yview)
+        entries.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        entries.pack(side="left", fill="both", expand=True)
+        notice = tk.Label(picker, bg=BG, fg=MUTED, anchor="w", justify="left", wraplength=355)
+        notice.pack(fill="x", pady=(4, 0))
+
+        footer = tk.Frame(picker, bg=BG)
+        footer.pack(fill="x", pady=(8, 0))
+        selected_name = tk.StringVar(master=self.root)
+
+        def accept() -> None:
+            selection = entries.curselection()
+            if selection:
+                selected_name.set(entries.get(selection[0]))
+                picker.destroy()
+
+        import_button = ttk.Button(footer, text="Import Selected", command=accept, state="disabled")
+        entries.bind(
+            "<<ListboxSelect>>",
+            lambda _event: import_button.configure(state="normal" if entries.curselection() else "disabled"),
+        )
+
+        def refresh_entries(*, create: bool = False) -> None:
+            entries.delete(0, "end")
+            import_button.configure(state="disabled")
+            try:
+                paths = library.list_inbox_entries(self.data_dir, create=create)
+            except (OSError, ValueError) as error:
+                notice.configure(text=f"Could not read the Mod Inbox. {error}")
+                return
+            if paths:
+                entries.insert("end", *(path.name for path in paths))
+            notice.configure(text="" if paths else "Place a supported mod package in this folder, then select Refresh.")
+
+        ttk.Button(footer, text="Refresh", command=refresh_entries).pack(side="left")
+        ttk.Button(footer, text="Close", command=picker.destroy).pack(side="right")
+        import_button.pack(side="right", padx=(0, 6))
+        picker.bind("<Escape>", lambda _event: picker.destroy())
+        refresh_entries(create=True)
+        return picker, selected_name
+
+    def on_mod_inbox(self) -> None:
+        picker, selection = self.create_mod_inbox_dialog()
+        picker.grab_set()
+        self.root.wait_window(picker)
+        if name := selection.get():
+            self._import_mod_inbox_entry(name)
+
+    def _import_mod_inbox_entry(self, name: str) -> None:
+        def confirm_dlls(entries: list[UntrustedDllEntry], override: bool) -> bool:
+            return self.confirm_untrusted_dlls(entries, f"Import {name}", chainload_override=override)
+
+        try:
+            try:
+                result = library.import_inbox_entry(self.kit_dir, self.data_dir, name, confirm_dlls=confirm_dlls)
+            except library.InboxReplacementRequired as error:
+                if not messagebox.askokcancel(
+                    "Replace Library Copy", f"{error}\n\nThe imported copy starts unchecked.",
+                    default="cancel", parent=self.root,
+                ):
+                    return
+                result = library.import_inbox_entry(
+                    self.kit_dir, self.data_dir, name, confirm_dlls=confirm_dlls,
+                    expected_replacement=error.replacement_token,
+                )
+        except library.InboxReplacementRequired:
+            self._set_status_msg("The inbox or library copy changed. Reopen Mod Inbox to review it again.", "warning")
+            return
+        except ModImportCancelled:
+            self._set_status_msg("Mod Inbox import canceled.", "info")
+            return
+        except Exception as error:
+            message = f"Could not import {name}. {error}"
+            self.append_log(message)
+            self._set_status_msg(message, "error")
+            return
+
+        mod = result.package
+        if result.status == "imported":
+            if check := self.mod_check_vars.get(mod.id):
+                check.set(False)
+            self.prefs[f"library_restore_stamp:{mod.id}"] = library.deployment_selection_stamp(self._active_game_dir())
+            self._finish_library_change(mod.id, f"Imported {mod.name} v{mod.version} unchecked.", select_id=mod.id)
+            return
+        if result.status == "unchanged":
+            message = f"{mod.name} v{mod.version} already matches the library copy."
+        else:
+            message = f"An exact copy of {mod.name} v{mod.version} is in Archived Mods."
+        self.append_log(message)
+        self._set_status_msg(message, "ok")
 
     def _restore_archived_mod(self, entry: library.ArchivedMod, parent: tk.Misc) -> bool:
         try:
