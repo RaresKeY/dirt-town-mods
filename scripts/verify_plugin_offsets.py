@@ -1521,6 +1521,43 @@ def verify_disassembly_struct_contracts(
                     )],
                 )
 
+        # 31. The stock input writer addresses the active machine's record. Its
+        # debug formatter independently identifies the three on-foot action bytes.
+        input_stride = int(r10_prof.get("walker_input_stride", 0))  # type: ignore[arg-type]
+        if not input_stride:
+            errors.append(f"ridge10-glider missing walker_input_stride in kBuild{build_id}")
+        else:
+            writer_rva, record_stack, action_formatter_rva = {
+                "27140130": (0x79A827, 0x36F0, 0x10A12B2),
+                "27184849": (0x7CC107, 0x2880, 0x10FF4EA),
+                "27267753": (0x86C84F, 0x2DA0, 0x1077142),
+                "27290801": (0x8A48FF, 0x2DA0, 0x10B1C60),
+            }[build_id]
+            inputs_offset = int(r10_prof["off_world_inputs"])  # type: ignore[arg-type]
+            active_offset = int(r10_prof["off_world_active_machine"])  # type: ignore[arg-type]
+            movement_stack = record_stack + input_stride - 0xC
+            expect_dis(
+                "RIDGE 10 active WalkerInput record and movement pair",
+                writer_rva,
+                0x80,
+                [
+                    ("World input vector", rf"movq?\s+0x{inputs_offset:x}\(%[a-z0-9]+\),"),
+                    ("World active machine index", rf"movslq\s+0x{active_offset:x}\(%[a-z0-9]+\),"),
+                    ("record stride", rf"imulq?\s+\$0x{input_stride:x},"),
+                    ("source record", rf"vmovdqu\s+0x{record_stack:x}\(%rsp\),\s*%ymm"),
+                    ("world X/Z movement pair", rf"vmovlps\s+%xmm\d+,\s*0x{movement_stack:x}\(%rsp\)"),
+                ],
+            )
+            expect_dis(
+                "RIDGE 10 WalkerInput run, sprint, and jump bytes",
+                action_formatter_rva,
+                0x50,
+                [
+                    (name, rf"movzbl\s+0x{input_stride - from_end:x}\(%[a-z0-9]+\),")
+                    for name, from_end in (("run", 4), ("sprint", 3), ("jump", 2))
+                ],
+            )
+
     return errors, [f"Verified {len(passed)} disassembly struct contracts"]
 
 
@@ -1731,6 +1768,9 @@ def run_self_test() -> int:
             )
         r10_prof = profiles.get(f"ridge10-glider:kBuild{build_id}")
         if r10_prof:
+            walker_input_stride = 0xE4 if build_id in ("27267753", "27290801") else 0x68
+            if r10_prof.get("walker_input_stride") != walker_input_stride:
+                errs.append(f"Expected RIDGE 10 walker_input_stride=0x{walker_input_stride:X} for {build_id}")
             sc_off = int(r10_prof.get("off_vtable_get_seat_count", 0))  # type: ignore[arg-type]
             if sc_off == 0 or (sc_off % 8) != 0 or sc_off >= 128 * 8:
                 errs.append(f"Invalid/missing off_vtable_get_seat_count=0x{sc_off:X} in ridge10-glider ({build_id})")
