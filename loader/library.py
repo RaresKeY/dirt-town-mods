@@ -43,6 +43,12 @@ class ArchivedMod:
 
 
 @dataclass(frozen=True)
+class ArchiveRestoreToken:
+    archived: tuple[Path, str]
+    displaced: tuple[tuple[Path, str], ...]
+
+
+@dataclass(frozen=True)
 class ArchiveCopyResult:
     copied: int
     already_present: int
@@ -483,21 +489,50 @@ def archive_mod(kit_dir: Path, data_dir: Path, mod_id: str) -> None:
             pass
 
 
+def _current_archive(kit_dir: Path, data_dir: Path, entry: ArchivedMod) -> ArchivedMod:
+    archived = next(
+        (item for item in list_archived(kit_dir, data_dir)
+         if item.mod.root_dir == entry.mod.root_dir and item.mod.id == entry.mod.id
+         and item.mod.version == entry.mod.version),
+        None,
+    )
+    if archived is None:
+        raise ValueError("This copy is no longer in Archived Mods. Reopen the archive to refresh it.")
+    return archived
+
+
+def _archive_restore_token(archived: ArchivedMod, copies: Sequence[core.ModPackage]) -> ArchiveRestoreToken:
+    from revisions import package_tree_sha256
+
+    source = archived.mod.root_dir
+    return ArchiveRestoreToken(
+        (source, package_tree_sha256(source)),
+        tuple((mod.root_dir, package_tree_sha256(mod.root_dir)) for mod in copies),
+    )
+
+
+def preview_archive_restore(
+    kit_dir: Path, data_dir: Path, entry: ArchivedMod,
+) -> tuple[core.ModPackage | None, ArchiveRestoreToken]:
+    """Capture the selected archive and every copy that confirmation would displace."""
+    with core.operation_lock(data_dir):
+        archived = _current_archive(kit_dir, data_dir, entry)
+        copies = _matching_copies(_locations(kit_dir, data_dir), entry.mod.id)
+        # Imported copies and later directory names take precedence in discover_mods().
+        return (copies[-1] if copies else None), _archive_restore_token(archived, copies)
+
+
 def restore_archived(
     kit_dir: Path, data_dir: Path, entry: ArchivedMod, *, replace: bool = False,
+    expected_replacement: ArchiveRestoreToken | None = None,
 ) -> core.ModPackage:
     mod_id = entry.mod.id
     with core.operation_lock(data_dir):
+        archived = _current_archive(kit_dir, data_dir, entry)
         locations = _locations(kit_dir, data_dir)
-        archived = next(
-            (item for item in list_archived(kit_dir, data_dir)
-             if item.mod.root_dir == entry.mod.root_dir and item.mod.id == mod_id
-             and item.mod.version == entry.mod.version),
-            None,
-        )
-        if archived is None:
-            raise ValueError("This copy is no longer in Archived Mods. Reopen the archive to refresh it.")
         copies = _matching_copies(locations, mod_id)
+        if expected_replacement is not None and expected_replacement != _archive_restore_token(archived, copies):
+            raise ValueError("The archive or library copies changed. Reopen Archived Mods to review the restore again.")
         if copies and not replace:
             raise ValueError(f"A copy of {mod_id!r} is already in the library.")
         root = archived.library_root

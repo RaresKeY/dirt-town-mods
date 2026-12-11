@@ -4631,15 +4631,15 @@ class TkLoaderApp:
 
     def _restore_archived_mod(self, entry: library.ArchivedMod, parent: tk.Misc) -> bool:
         try:
-            current = next(
-                (mod for mod in discover_mods(self.kit_dir, self.data_dir) if mod.id == entry.mod.id), None,
-            )
+            current, approval = library.preview_archive_restore(self.kit_dir, self.data_dir, entry)
             if current is not None and not messagebox.askokcancel(
                 "Replace Library Copy", library.replacement_message(current, entry),
                 default="cancel", parent=parent,
             ):
                 return False
-            mod = library.restore_archived(self.kit_dir, self.data_dir, entry, replace=current is not None)
+            mod = library.restore_archived(
+                self.kit_dir, self.data_dir, entry, replace=current is not None, expected_replacement=approval,
+            )
         except (OSError, ValueError) as err:
             messagebox.showerror("Could Not Restore Mod", str(err), parent=parent)
             return False

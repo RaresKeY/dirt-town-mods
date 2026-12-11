@@ -126,6 +126,55 @@ class TestModLibrary(unittest.TestCase):
         self.assertEqual((displaced.mod.root_dir / "plugin.dll").read_bytes(), reimport_bytes)
         self.assertEqual(core.discover_mods(self.kit, self.data), [restored])
 
+    def test_restore_approval_rejects_same_version_edit_to_archived_package(self):
+        self._package(self.data, "sample")
+        self._archive("sample")
+        archived, = self._archived()
+        current_path = self._package(self.data, "sample", "2.0.0")
+        current, approval = library.preview_archive_restore(self.kit, self.data, archived)
+        self.assertEqual(current.root_dir, current_path)
+        edited = archived.mod.root_dir / "notes.txt"
+        edited.write_bytes(b"changed after review")
+
+        with self.assertRaisesRegex(ValueError, "archive or library copies changed"):
+            library.restore_archived(
+                self.kit, self.data, archived, replace=True, expected_replacement=approval,
+            )
+        self.assertEqual((current_path / "notes.txt").read_bytes(), b"2.0.0")
+        self.assertEqual(edited.read_bytes(), b"changed after review")
+        self.assertEqual(self._archived(), [archived])
+
+        _, fresh_approval = library.preview_archive_restore(self.kit, self.data, archived)
+        restored = library.restore_archived(
+            self.kit, self.data, archived, replace=True, expected_replacement=fresh_approval,
+        )
+        self.assertEqual((restored.root_dir / "notes.txt").read_bytes(), b"changed after review")
+
+    def test_restore_approval_covers_every_displaced_copy(self):
+        self._package(self.data, "sample")
+        self._archive("sample")
+        archived, = self._archived()
+        bundled = self._package(self.kit, "sample")
+        imported = self._package(self.data, "sample", "2.0.0")
+        current, approval = library.preview_archive_restore(self.kit, self.data, archived)
+        self.assertEqual(current.root_dir, imported)
+        (bundled / "notes.txt").write_bytes(b"bundled copy changed after review")
+        with self.assertRaisesRegex(ValueError, "archive or library copies changed"):
+            library.restore_archived(
+                self.kit, self.data, archived, replace=True, expected_replacement=approval,
+            )
+
+        _, fresh_approval = library.preview_archive_restore(self.kit, self.data, archived)
+        alternate = self._package(self.data, "sample", "3.0.0", dirname="alternate")
+        with self.assertRaisesRegex(ValueError, "archive or library copies changed"):
+            library.restore_archived(
+                self.kit, self.data, archived, replace=True, expected_replacement=fresh_approval,
+            )
+        self.assertEqual((bundled / "notes.txt").read_bytes(), b"bundled copy changed after review")
+        self.assertEqual((imported / "notes.txt").read_bytes(), b"2.0.0")
+        self.assertEqual((alternate / "notes.txt").read_bytes(), b"3.0.0")
+        self.assertEqual(self._archived(), [archived])
+
     def test_import_preserves_same_version_with_user_edits(self):
         original = self._package(self.data, "sample", "0.2.0")
         settings = original / "settings.toml"

@@ -5110,10 +5110,7 @@ class Window(QMainWindow):
             if picker.exec() != QDialog.DialogCode.Accepted:
                 return
             entry = by_label[picker.textValue()]
-            current = next(
-                (mod for mod in discover_mods(self.kit_dir, self.data_dir) if mod.id == entry.mod.id),
-                None,
-            )
+            current, approval = library.preview_archive_restore(self.kit_dir, self.data_dir, entry)
             if current is not None:
                 answer = QMessageBox.question(
                     self, "Choose Mod Version", library.replacement_message(current, entry),
@@ -5122,7 +5119,9 @@ class Window(QMainWindow):
                 )
                 if answer != QMessageBox.StandardButton.Yes:
                     return
-            restored = library.restore_archived(self.kit_dir, self.data_dir, entry, replace=current is not None)
+            restored = library.restore_archived(
+                self.kit_dir, self.data_dir, entry, replace=current is not None, expected_replacement=approval,
+            )
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Archived Mods", str(error))
             return

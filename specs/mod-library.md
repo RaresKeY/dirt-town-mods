@@ -16,6 +16,9 @@ Both desktop loader UIs offer **Library… → Remove from Library** and
   returns the chosen copy to its original library unchecked. If that mod ID is
   already in the library, compare versions and confirm to archive the currently
   available copies before restoring, or cancel to keep the current version.
+  The loader checks the selected archive and every copy it would move against
+  the files reviewed for restore. If any copy changes, reopen Archived Mods to
+  review the new selection.
   The desktop selection for a restored mod takes precedence over choices saved
   in-game for the earlier deployment until the next Apply to Steam.
 - Importing a package over an existing imported copy moves the previous
