@@ -16,6 +16,7 @@
  *     fsr, materials, and heavy-shaders.
  */
 
+#include "dt_control_settings_file.h"
 #include "dt_ground_query.h"
 #include "dt_mod_api.h"
 #include "dt_temporal_mv_api.h"
@@ -30,6 +31,7 @@
 #include "r10_paint.h"
 #include "r10_pose.h"
 #include "r10_render.h"
+#include "r10_settings.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -357,6 +359,7 @@ using SdlGetAudioQueuedFn  = int (WIN_ABI *)(void* stream);
 using SdlClearAudioFn      = bool (WIN_ABI *)(void* stream);
 using SdlDestroyAudioFn    = void (WIN_ABI *)(void* stream);
 using SdlSaveFileFn        = bool (WIN_ABI *)(const char* path, const void* data, size_t len);
+using SdlRenamePathFn      = bool (WIN_ABI *)(const char* old_path, const char* new_path);
 using SdlLoadFileFn        = void* (WIN_ABI *)(const char* path, size_t* out_size);
 using SdlFreeFn            = void (WIN_ABI *)(void* ptr);
 
@@ -389,6 +392,7 @@ SdlClearAudioFn g_sdl_clear_audio = nullptr;
 SdlDestroyAudioFn g_sdl_destroy_audio = nullptr;
 void* const* g_slot_sdl_load_file = nullptr;
 void* const* g_slot_sdl_save_file = nullptr;
+void* const* g_slot_sdl_rename_path = nullptr;
 void* const* g_slot_sdl_free = nullptr;
 
 // Hook originals
@@ -453,7 +457,7 @@ bool g_in_glider_avatar_step = false;
 bool g_in_gameplay = false;
 bool g_last_paused = false;
 bool g_window_minimized = false;
-bool g_config_loaded = false;
+dt_control_settings::FileState g_config_file;
 
 // Input & fixed-tick -> render-frame audio/shadow handoff
 bool g_prev_native_jump = false;
@@ -771,133 +775,39 @@ bool build_config_path(char* out, size_t cap) {
     return true;
 }
 
-bool parse_toml_bool(const char* text, const char* key, bool& out) {
-    if (!text || !key) return false;
-    size_t klen = 0u;
-    while (key[klen]) ++klen;
-    const char* p = text;
-    while (*p) {
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-        if (!*p) break;
-        bool match = true;
-        for (size_t i = 0u; i < klen; ++i) {
-            if (p[i] != key[i]) { match = false; break; }
-        }
-        if (match) {
-            const char* q = p + klen;
-            while (*q == ' ' || *q == '\t') ++q;
-            if (*q == '=') {
-                ++q;
-                while (*q == ' ' || *q == '\t') ++q;
-                if (q[0] == 't' && q[1] == 'r' && q[2] == 'u' && q[3] == 'e') { out = true; return true; }
-                if (q[0] == 'f' && q[1] == 'a' && q[2] == 'l' && q[3] == 's' && q[4] == 'e') { out = false; return true; }
-            }
-        }
-        while (*p && *p != '\n') ++p;
-    }
-    return false;
-}
-
-bool parse_toml_int(const char* text, const char* key, int32_t& out) {
-    if (!text || !key) return false;
-    size_t klen = 0u;
-    while (key[klen]) ++klen;
-    const char* p = text;
-    while (*p) {
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-        if (!*p) break;
-        bool match = true;
-        for (size_t i = 0u; i < klen; ++i) {
-            if (p[i] != key[i]) { match = false; break; }
-        }
-        if (match) {
-            const char* q = p + klen;
-            while (*q == ' ' || *q == '\t') ++q;
-            if (*q == '=') {
-                ++q;
-                while (*q == ' ' || *q == '\t') ++q;
-                int32_t sign = 1;
-                if (*q == '-') { sign = -1; ++q; }
-                if (*q >= '0' && *q <= '9') {
-                    int32_t val = 0;
-                    while (*q >= '0' && *q <= '9') { val = val * 10 + (*q - '0'); ++q; }
-                    out = val * sign;
-                    return true;
-                }
-            }
-        }
-        while (*p && *p != '\n') ++p;
-    }
-    return false;
-}
-
 char g_cfg_path[512]{};
-char g_cfg_buf[1024]{};
+char g_cfg_buf[r10::kSettingsTomlCapacity]{};
 
-__attribute__((noinline))
-void load_config_once() {
-    if (g_config_loaded) return;
-    g_config_loaded = true;
-    if (!build_config_path(g_cfg_path, sizeof(g_cfg_path))) return;
-    if (!g_slot_sdl_load_file || !*g_slot_sdl_load_file) return;
-    size_t sz = 0u;
-    auto* data = static_cast<char*>(reinterpret_cast<SdlLoadFileFn>(*g_slot_sdl_load_file)(g_cfg_path, &sz));
-    if (!data) return;
-    parse_toml_bool(data, "enabled", g_cfg.enabled);
-    parse_toml_bool(data, "ridge_lift", g_cfg.ridge_lift);
-    parse_toml_bool(data, "thermals", g_cfg.thermals);
-    parse_toml_bool(data, "show_hud", g_cfg.show_hud);
-    parse_toml_bool(data, "invert_pitch", g_cfg.invert_pitch);
-    parse_toml_bool(data, "default_first_person", g_cfg.default_first_person);
-    int32_t vol_pct = 85;
-    if (parse_toml_int(data, "audio_volume_pct", vol_pct)) {
-        g_cfg.audio_volume = r10::clampf(static_cast<float>(vol_pct) / 100.0f, 0.0f, 1.5f);
+bool read_config() {
+    if (!g_slot_sdl_load_file || !*g_slot_sdl_load_file || !g_slot_sdl_free || !*g_slot_sdl_free) return false;
+    if (!build_config_path(g_cfg_path, sizeof(g_cfg_path))) return false;
+    if (!r10::read_settings_file(g_cfg_path, g_cfg, g_paint, reinterpret_cast<SdlLoadFileFn>(*g_slot_sdl_load_file),
+                                 sdl_free, dt_control_settings::file_missing)) return false;
+    const auto& tint = g_paint.slots[g_paint_zone_ui];
+    if (tint.is_active()) {
+        g_paint_custom_rgb[0] = tint.r;
+        g_paint_custom_rgb[1] = tint.g;
+        g_paint_custom_rgb[2] = tint.b;
     }
-    int32_t min_cm = 45;
-    if (parse_toml_int(data, "min_deploy_cm", min_cm)) {
-        g_cfg.min_deploy_agl_m = r10::clampf(static_cast<float>(min_cm) / 100.0f, 0.25f, 2.50f);
-    }
-    r10::parse_paint_toml(data, g_paint);
-    if (g_paint.slots[g_paint_zone_ui].is_active()) {
-        g_paint_custom_rgb[0] = g_paint.slots[g_paint_zone_ui].r;
-        g_paint_custom_rgb[1] = g_paint.slots[g_paint_zone_ui].g;
-        g_paint_custom_rgb[2] = g_paint.slots[g_paint_zone_ui].b;
-    }
-    sdl_free(data);
+    return true;
 }
 
-__attribute__((noinline))
-void save_config() {
-    if (!build_config_path(g_cfg_path, sizeof(g_cfg_path))) return;
-    if (!g_slot_sdl_save_file || !*g_slot_sdl_save_file) return;
+bool write_config() {
+    if (!g_slot_sdl_save_file || !*g_slot_sdl_save_file || !g_slot_sdl_rename_path || !*g_slot_sdl_rename_path)
+        return false;
+    char temp_path[sizeof(g_cfg_path) + 4u]{};
+    cstr_append(temp_path, sizeof(temp_path), g_cfg_path);
+    cstr_append(temp_path, sizeof(temp_path), ".tmp");
 
-    g_cfg_buf[0] = '\0';
-    auto append_kv_b = [&](const char* k, bool v) {
-        cstr_append(g_cfg_buf, sizeof(g_cfg_buf), k);
-        cstr_append(g_cfg_buf, sizeof(g_cfg_buf), v ? " = true\n" : " = false\n");
-    };
-    auto append_kv_i = [&](const char* k, int32_t v) {
-        cstr_append(g_cfg_buf, sizeof(g_cfg_buf), k);
-        cstr_append(g_cfg_buf, sizeof(g_cfg_buf), " = ");
-        r10_hud::StrBuf num;
-        num.put_int(v);
-        cstr_append(g_cfg_buf, sizeof(g_cfg_buf), num.data);
-        cstr_append(g_cfg_buf, sizeof(g_cfg_buf), "\n");
-    };
-    cstr_append(g_cfg_buf, sizeof(g_cfg_buf), "# RIDGE 10 Hang Glider settings\n");
-    append_kv_b("enabled", g_cfg.enabled);
-    append_kv_b("ridge_lift", g_cfg.ridge_lift);
-    append_kv_b("thermals", g_cfg.thermals);
-    append_kv_b("show_hud", g_cfg.show_hud);
-    append_kv_b("invert_pitch", g_cfg.invert_pitch);
-    append_kv_b("default_first_person", g_cfg.default_first_person);
-    append_kv_i("audio_volume_pct", static_cast<int32_t>(g_cfg.audio_volume * 100.0f + 0.5f));
-    append_kv_i("min_deploy_cm", static_cast<int32_t>(g_cfg.min_deploy_agl_m * 100.0f + 0.5f));
-    r10::append_paint_toml_lines(g_paint, g_cfg_buf, sizeof(g_cfg_buf));
+    const size_t len = r10::write_settings_toml(g_cfg, g_paint, g_cfg_buf);
+    return reinterpret_cast<SdlSaveFileFn>(*g_slot_sdl_save_file)(temp_path, g_cfg_buf, len)
+        && reinterpret_cast<SdlRenamePathFn>(*g_slot_sdl_rename_path)(temp_path, g_cfg_path);
+}
 
-    size_t len = 0u;
-    while (g_cfg_buf[len]) ++len;
-    reinterpret_cast<SdlSaveFileFn>(*g_slot_sdl_save_file)(g_cfg_path, g_cfg_buf, len);
+void service_config() {
+    if (g_config_file.needs_service()) {
+        g_config_file.service(dt_control_settings::clock_ms(), read_config, [] {}, write_config);
+    }
 }
 
 // Read Dirt Town's resolved control-scheme-independent WalkerInput for the local player!
@@ -1558,7 +1468,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, r10::DtCamera* c
 
     g_in_gameplay = true;
     g_last_paused = (paused != 0u);
-    load_config_once();
+    service_config();
 
     if (!r10::is_aligned_user_ptr(world) || !camera) return;
 
@@ -1775,12 +1685,17 @@ void draw_paint_swatch_box(float r, float g, float b, float box_sz) {
 
 // Native MOD SETTINGS -> RIDGE 10 GLIDER section
 void on_mod_settings_ui(float row_height, void*) {
-    load_config_once();
+    service_config();
     if (!g_ui.draw_label || !g_ui.paper_button || !g_ui.same_line || !g_ui.cursor || !g_ui.font_size) return;
 
     const float unit = g_ui.font_size();
     const float line_h = (row_height > unit * 1.4f) ? row_height : unit * 1.8f;
     const r10_hud::Vec2 origin = g_ui.cursor();
+    if (!g_config_file.ready()) {
+        g_ui.draw_label(0, {origin.x, origin.y + unit * 0.25f}, "Ridge 10 settings unavailable. Retrying...", 0.0f, 0);
+        if (g_ui.dummy) g_ui.dummy({0.0f, line_h});
+        return;
+    }
     bool dirty = false;
 
     if (g_ui.paper_button(g_cfg.enabled ? "Glider: ON###r10_en" : "Glider: OFF###r10_en", 0u, g_cfg.enabled ? 0u : 1u, 0.85f, nullptr)) {
@@ -1902,7 +1817,10 @@ void on_mod_settings_ui(float row_height, void*) {
         if (g_ui.dummy) g_ui.dummy({1.0f, unit * 0.25f});
     }
 
-    if (dirty) save_config();
+    if (dirty) {
+        g_config_file.changed();
+        service_config();
+    }
 }
 
 } // namespace
@@ -2022,6 +1940,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     g_slot_sdl_load_file   = static_cast<void* const*>(api->resolve_rva(0x1AE62B8u + sd));
     g_slot_sdl_save_file   = static_cast<void* const*>(api->resolve_rva(0x1AE7458u + sd));
+    g_slot_sdl_rename_path = static_cast<void* const*>(api->resolve_rva(0x1AE6630u + sd));
     g_slot_sdl_free        = static_cast<void* const*>(api->resolve_rva(0x1AE6FC0u + sd));
 
     g_ui.get_io            = reinterpret_cast<decltype(g_ui.get_io)>(api->resolve_rva(0x17659E0u + id));

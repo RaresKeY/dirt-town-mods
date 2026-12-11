@@ -6,6 +6,7 @@
 
 #define R10_NO_EMBEDDED_SHADERS 1
 
+#include "dt_control_settings_file.h"
 #include "r10_audio.h"
 #include "r10_camera.h"
 #include "r10_flight.h"
@@ -17,6 +18,7 @@
 #include "r10_png.h"
 #include "r10_pose.h"
 #include "r10_render.h"
+#include "r10_settings.h"
 
 #include <chrono>
 #include <cmath>
@@ -990,6 +992,97 @@ static void R10_WIN_ABI mock_draw_indexed(void*, uint32_t, uint32_t, uint32_t, i
     if (g_mock_gpu_rec) ++g_mock_gpu_rec->draw_calls;
 }
 
+void test_settings_read_and_write_retry_preserve_existing_preferences() {
+    constexpr char original[] = "enabled = false\nridge_lift = false\nthermals = false\n"
+                                "show_hud = false\ninvert_pitch = true\ndefault_first_person = true\n"
+                                "audio_volume_pct = 63\nmin_deploy_cm = 91\n"
+                                "paint_sail_rgb = \"10,20,30\"\npaint_harness_rgb = \"40,50,60\"\n";
+    std::string disk = original;
+    dt_control_settings::FileState file;
+    r10::GliderSettings settings;
+    r10::GliderPaintState paint;
+    bool readable = false;
+    bool replace_available = false;
+    int loads = 0;
+    int releases = 0;
+    int writes = 0;
+    auto load = [&](const char*, size_t* size) -> void* {
+        ++loads;
+        if (!readable) return nullptr;
+        *size = disk.size();
+        return disk.data();
+    };
+    auto release = [&](void*) { ++releases; };
+    auto read = [&] {
+        return r10::read_settings_file("settings.ridge10_glider.toml", settings, paint,
+                                       load, release, [](const char*) { return false; });
+    };
+    auto write = [&] {
+        ++writes;
+        char serialized[r10::kSettingsTomlCapacity];
+        const size_t length = r10::write_settings_toml(settings, paint, serialized);
+        if (!replace_available) return false;
+        disk.assign(serialized, length);
+        return true;
+    };
+    auto service = [&](uint64_t now) { file.service(now, read, [] {}, write); };
+
+    service(0u);
+    file.changed();
+    service(999u);
+    EXPECT_TRUE(loads == 1 && releases == 0 && writes == 0);
+    EXPECT_TRUE(!file.ready() && disk == original);
+
+    readable = true;
+    service(1000u);
+    EXPECT_TRUE(file.ready() && loads == 2 && releases == 1 && writes == 0);
+    EXPECT_TRUE(!settings.enabled && !settings.ridge_lift && !settings.thermals && !settings.show_hud);
+    EXPECT_TRUE(settings.invert_pitch && settings.default_first_person);
+    EXPECT_NEAR(settings.audio_volume, 0.63f, 1e-6f);
+    EXPECT_NEAR(settings.min_deploy_agl_m, 0.91f, 1e-6f);
+    EXPECT_TRUE(paint.slots[r10::PAINT_ZONE_WING_SAIL].is_active());
+    EXPECT_TRUE(paint.slots[r10::PAINT_ZONE_HARNESS_POD].is_active());
+
+    settings.audio_volume = 0.73f;
+    file.changed();
+    service(1001u);
+    EXPECT_TRUE(writes == 1 && file.needs_service() && disk == original);
+
+    replace_available = true;
+    service(2000u);
+    EXPECT_TRUE(writes == 1 && disk == original);
+    service(2001u);
+    EXPECT_TRUE(writes == 2 && loads == 2 && !file.needs_service());
+    EXPECT_TRUE(disk.find("audio_volume_pct = 73\n") != std::string::npos);
+    EXPECT_TRUE(disk.find("min_deploy_cm = 91\n") != std::string::npos);
+    EXPECT_TRUE(disk.find("enabled = false\n") != std::string::npos);
+    EXPECT_TRUE(disk.find("invert_pitch = true\n") != std::string::npos);
+    EXPECT_TRUE(disk.find("paint_sail_rgb = \"10,20,30\"\n") != std::string::npos);
+    EXPECT_TRUE(disk.find("paint_harness_rgb = \"40,50,60\"\n") != std::string::npos);
+}
+
+void test_settings_confirmed_missing_file_allows_defaults_without_writing() {
+    dt_control_settings::FileState file;
+    r10::GliderSettings settings;
+    r10::GliderPaintState paint;
+    bool confirmed_missing = false;
+    int writes = 0;
+    auto read = [&] {
+        return r10::read_settings_file("settings.ridge10_glider.toml", settings, paint,
+                                       [](const char*, size_t*) -> void* { return nullptr; },
+                                       [](void*) { EXPECT_TRUE(false); },
+                                       [&](const char*) { return confirmed_missing; });
+    };
+    auto write = [&] { ++writes; return true; };
+    file.service(0u, read, [] {}, write);
+    EXPECT_TRUE(!file.ready());
+
+    confirmed_missing = true;
+    file.service(1000u, read, [] {}, write);
+    EXPECT_TRUE(file.ready() && !file.needs_service() && writes == 0);
+    EXPECT_TRUE(settings.enabled && !paint.any_active());
+}
+
 void test_multizone_paint_toml_and_lightps_routing() {
     static_assert(sizeof(r10_gpu::LightPS) == 176);
 
@@ -1214,6 +1307,8 @@ int main() {
     test_16p_multiplayer_protocol_and_relay();
     test_hardened_16p_avatar_lookup();
     test_frustum_culling_adaptive_lod_and_3d_spatial_audio();
+    test_settings_read_and_write_retry_preserve_existing_preferences();
+    test_settings_confirmed_missing_file_allows_defaults_without_writing();
     test_multizone_paint_toml_and_lightps_routing();
     if (g_failures == 0) {
         std::printf("ALL RIDGE 10 TESTS PASSED!\n");

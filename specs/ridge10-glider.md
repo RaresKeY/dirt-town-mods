@@ -67,6 +67,13 @@ RGB value. Reset the selected zone or reset all zones to their authored
 finish. The plugin persists active tints in `settings.ridge10_glider.toml`
 and routes them by mesh part and material.
 
-The host regression covers material routing, reset, and a settings round
-trip. Live verification remains open for tint coverage on the rendered
-glider, resetting to stock, and reading the tints after relaunch.
+Before offering flight, audio, or paint edits, the plugin reads the settings
+file or confirms that it is absent. It retries an unavailable settings path or
+unreadable file while retaining existing settings on disk. Edits write a
+temporary file and retry replacement if saving fails.
+
+Host checks cover delayed reads, first-run defaults, and failed replacement
+followed by a successful retry that preserves other flight and paint settings.
+They also cover material routing, reset, and a settings round trip. Live
+verification remains open for tint coverage on the rendered glider, resetting
+to stock, and reading the tints after relaunch.

@@ -11,3 +11,7 @@ VirtualFree
 GetEnvironmentVariableA
 CreateThread
 WaitForSingleObject
+GetFileAttributesW
+GetLastError
+GetTickCount64
+MultiByteToWideChar
