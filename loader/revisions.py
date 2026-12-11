@@ -124,6 +124,11 @@ def _load_package(path: Path, mod_id: str) -> core.ModPackage:
     return mod
 
 
+def package_tree_sha256(root: Path) -> str:
+    """Hash the full package tree without copying it or creating a revision."""
+    return _tree_digest(root)
+
+
 def load_revision(data_dir: Path, mod_id: str, digest: str) -> core.ModPackage:
     """Return a verified snapshot without acquiring the library operation lock."""
     _check_mod_id(mod_id)

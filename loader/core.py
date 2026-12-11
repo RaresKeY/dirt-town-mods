@@ -3524,6 +3524,9 @@ def _normalize_chainload_override(
     return UntrustedDllEntry(dll_rel.as_posix(), "Chainload DLL", zip_name, digest)
 
 
+_InboxCommit = Callable[[ModPackage, Path, Callable[[], ModPackage]], ModPackage]
+
+
 def import_mod_zip(
     zip_path: Path,
     data_dir: Path,
@@ -3532,6 +3535,7 @@ def import_mod_zip(
     allow_chainload_override: bool = False,
     _loose_dll: bool = False,
     _source_name: str | None = None,
+    _commit_inbox: _InboxCommit | None = None,
 ) -> ModPackage:
     """Import a Dirt Town ZIP, optionally asking for trust approval before installing staged files.
 
@@ -3557,6 +3561,8 @@ def import_mod_zip(
             raise ValueError("Archive file count is invalid or too large")
         if sum(info.file_size for info in members) > MAX_IMPORT_BYTES:
             raise ValueError("Archive exceeds maximum uncompressed size limit")
+        if _commit_inbox is not None:
+            _require_single_mod_direct_archive(archive, inbox=True)
 
         normalized: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
         seen_paths: dict[str, PurePosixPath] = {}
@@ -3630,6 +3636,8 @@ def import_mod_zip(
 
         mods_root = data_dir / "mods"
         mods_root.mkdir(parents=True, exist_ok=True)
+        if _commit_inbox is not None and not stat.S_ISDIR(_local_source_info(mods_root).st_mode):
+            raise ValueError("The loader mod library must be an ordinary directory.")
         with tempfile.TemporaryDirectory(prefix=".import-", dir=mods_root) as td:
             staged = Path(td) / "pkg"
             staged.mkdir()
@@ -3699,19 +3707,26 @@ def import_mod_zip(
 
             with operation_lock(data_dir):
                 dest_dir = mods_root / pkg.id
-                if dest_dir.is_dir() and not dest_dir.is_symlink():
-                    if chainload_entry is not None:
-                        if (dest_dir / "mod.json").exists() or not (dest_dir / PKG_META_FILENAME).is_file():
-                            raise ValueError(f"A different mod already uses '{pkg.id}'. Rename the source and try again.")
-                        if load_pkg_metadata(dest_dir).source_format != pkg.source_format:
-                            raise ValueError(f"A different mod already uses '{pkg.id}'. Rename the source and try again.")
-                    if pkg.source_format == CHAINLOAD_ADAPTER_SOURCE_FORMAT:
-                        if ((dest_dir / "mod.json").exists() or not (dest_dir / PKG_META_FILENAME).is_file()
-                                or load_pkg_metadata(dest_dir).source_format not in {
-                                    CHAINLOAD_ADAPTER_SOURCE_FORMAT, "proxy_version_dll",
-                                }):
-                            raise ValueError(f"A different mod already uses '{pkg.id}'. Choose another adapter ID.")
-                return install_imported_package(pkg, dest_dir)
+
+                def install() -> ModPackage:
+                    if dest_dir.is_dir() and not dest_dir.is_symlink():
+                        if chainload_entry is not None:
+                            if (dest_dir / "mod.json").exists() or not (dest_dir / PKG_META_FILENAME).is_file():
+                                raise ValueError(f"A different mod already uses '{pkg.id}'. Rename the source and try again.")
+                            if load_pkg_metadata(dest_dir).source_format != pkg.source_format:
+                                raise ValueError(f"A different mod already uses '{pkg.id}'. Rename the source and try again.")
+                        if pkg.source_format == CHAINLOAD_ADAPTER_SOURCE_FORMAT:
+                            if ((dest_dir / "mod.json").exists() or not (dest_dir / PKG_META_FILENAME).is_file()
+                                    or load_pkg_metadata(dest_dir).source_format not in {
+                                        CHAINLOAD_ADAPTER_SOURCE_FORMAT, "proxy_version_dll",
+                                    }):
+                                raise ValueError(f"A different mod already uses '{pkg.id}'. Choose another adapter ID.")
+                    return install_imported_package(pkg, dest_dir)
+
+                if _commit_inbox is not None:
+                    _local_source_info(mods_root)
+                    return _commit_inbox(pkg, dest_dir, install)
+                return install()
 
 
 def _local_source_info(path: Path) -> os.stat_result:
@@ -3872,7 +3887,7 @@ def can_import_direct_archives() -> bool:
     return result.returncode == 0
 
 
-def _require_single_mod_direct_archive(archive: zipfile.ZipFile) -> None:
+def _require_single_mod_direct_archive(archive: zipfile.ZipFile, *, inbox: bool = False) -> None:
     from packs import (
         MAX_PRESET_JSON_BYTES,
         PACK_FORMAT,
@@ -3882,11 +3897,21 @@ def _require_single_mod_direct_archive(archive: zipfile.ZipFile) -> None:
     )
 
     names = set(archive.namelist())
-    if {"loader/main.py", "runtime/version.dll"} <= names:
+    if not inbox and {"loader/main.py", "runtime/version.dll"} <= names:
         raise ValueError("Bundles require their original ZIP archive")
+    if inbox:
+        folded = {name.casefold() for name in names}
+        for name in folded:
+            relative = PurePosixPath(name)
+            if relative.parts[-2:] == ("loader", "main.py"):
+                runtime = PurePosixPath(*relative.parts[:-2], "runtime", HOST_DLL_NAME)
+                if runtime.as_posix() in folded:
+                    raise ValueError("All-in-One bundles must be extracted and opened separately from the Mod Inbox.")
     prefix = _find_zip_pack_prefix(archive)
     if prefix is None:
         return
+    if inbox:
+        raise ValueError("Use Import Mod / Pack to review this modpack separately from the Mod Inbox.")
     entry = archive.getinfo(PurePosixPath(*prefix, PACK_MANIFEST_FILENAME).as_posix())
     if entry.file_size > MAX_PRESET_JSON_BYTES:
         return
@@ -3989,16 +4014,19 @@ def import_mod_source(
     *,
     confirm_dlls: Callable[[list[UntrustedDllEntry], bool], bool] | None = None,
     allow_chainload_override: bool = False,
+    _commit_inbox: _InboxCommit | None = None,
 ) -> ModPackage:
     """Import an archive or snapshot local files through shared classification and trust checks."""
     source = source.expanduser()
     is_folder = source.is_dir()
     suffix = source.suffix.lower()
+    inbox_options = {"_commit_inbox": _commit_inbox} if _commit_inbox is not None else {}
     if not is_folder and suffix != ".dll":
         with open_mod_archive_as_zip(source) as snapshot:
             return import_mod_zip(snapshot, data_dir, confirm_dlls=confirm_dlls,
                                   allow_chainload_override=allow_chainload_override,
-                                  _source_name=source.name if suffix in DIRECT_ARCHIVE_SUFFIXES else None)
+                                  _source_name=source.name if suffix in DIRECT_ARCHIVE_SUFFIXES else None,
+                                  **inbox_options)
 
     _local_source_info(source)
     source = source.absolute()
@@ -4037,7 +4065,8 @@ def import_mod_source(
             )
 
         return import_mod_zip(snapshot, data_dir, confirm_dlls=confirm_source if confirm_dlls else None,
-                              allow_chainload_override=allow_chainload_override, _loose_dll=loose_dll)
+                              allow_chainload_override=allow_chainload_override, _loose_dll=loose_dll,
+                              **inbox_options)
 
 
 def import_foreign_dll_from_game(game_dir: Path, data_dir: Path, dll_name: str = HOST_DLL_NAME) -> ModPackage:

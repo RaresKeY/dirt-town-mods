@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
+from typing import Literal
 
 import core
 
 
 ARCHIVED_MODS_DIR_NAME = "archived-mods"
+MOD_INBOX_DIR_NAME = "inbox"
+_INBOX_FILE_SUFFIXES = core.DIRECT_ARCHIVE_SUFFIXES | {".zip", ".dll"}
 
 
 @dataclass(frozen=True)
@@ -33,6 +38,189 @@ class ArchivedMod:
     def label(self) -> str:
         group = self.mod.root_dir.parent.name
         return f"{self.mod.name} v{self.mod.version} · {self.source} · {group} / {self.mod.root_dir.name}"
+
+
+@dataclass(frozen=True)
+class InboxImportResult:
+    package: core.ModPackage
+    status: Literal["imported", "unchanged", "archived"]
+
+
+@dataclass(frozen=True)
+class InboxReplacementToken:
+    mod_id: str
+    incoming_sha256: str
+    current: tuple[Path, str]
+    imported: tuple[tuple[Path, str], ...]
+
+
+class InboxReplacementRequired(ValueError):
+    def __init__(
+        self, current: core.ModPackage, incoming: core.ModPackage, replacement_token: InboxReplacementToken,
+    ):
+        self.current = current
+        self.incoming = incoming
+        self.replacement_token = replacement_token
+        super().__init__(
+            f"The library has a different copy of {current.id} (v{current.version}). "
+            f"Approve replacing it with the inbox copy (v{incoming.version})."
+        )
+
+
+def mod_inbox_path(data_dir: Path) -> Path:
+    """Return the Mod Inbox path without creating it."""
+    return data_dir.expanduser().absolute() / MOD_INBOX_DIR_NAME
+
+
+def _inbox_directory(data_dir: Path, *, create: bool) -> Path | None:
+    inbox = mod_inbox_path(data_dir)
+    for path in (inbox.parent, inbox):
+        try:
+            info = core._local_source_info(path)
+        except FileNotFoundError:
+            if not create:
+                return None
+            path.mkdir(parents=True, exist_ok=True)
+            info = core._local_source_info(path)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"The Mod Inbox requires an ordinary directory: {path}")
+    return inbox
+
+
+def _inbox_entry_info(path: Path) -> os.stat_result:
+    name = core._local_source_name(path.name)
+    info = core._local_source_info(path)
+    if name.startswith(".") or name.lower().endswith(".dtpack.zip"):
+        raise ValueError(f"Not an individual Mod Inbox entry: {name}")
+    if not stat.S_ISDIR(info.st_mode) and path.suffix.lower() not in _INBOX_FILE_SUFFIXES:
+        raise ValueError(f"The Mod Inbox supports individual mod archives, extracted folders and DLLs: {name}")
+    return info
+
+
+def list_inbox_entries(data_dir: Path, *, create: bool = False) -> tuple[Path, ...]:
+    """List top-level Mod Inbox entries without opening package contents."""
+    inbox = _inbox_directory(data_dir, create=create)
+    if inbox is None:
+        return ()
+    paths = []
+    for entry in sorted(inbox.iterdir(), key=lambda path: (path.name.casefold(), path.name)):
+        try:
+            _inbox_entry_info(entry)
+        except (OSError, ValueError):
+            continue
+        paths.append(entry)
+    return tuple(paths)
+
+
+def _unchanged_inbox_file(expected: os.stat_result, current: os.stat_result) -> bool:
+    return os.path.samestat(expected, current) and (
+        expected.st_mode, expected.st_size, expected.st_mtime_ns, expected.st_ctime_ns,
+    ) == (
+        current.st_mode, current.st_size, current.st_mtime_ns, current.st_ctime_ns,
+    )
+
+
+@contextmanager
+def _inbox_source(path: Path, info: os.stat_result) -> Iterator[Path]:
+    if not stat.S_ISREG(info.st_mode) or path.suffix.lower() != ".zip":
+        yield path
+        return
+    # Ordinary ZIPs need a stable private copy for classification and DLL approval.
+    if info.st_size > core.MAX_IMPORT_BYTES + (16 << 20):
+        raise ValueError(f"Inbox ZIP exceeds the import size limit: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with tempfile.TemporaryDirectory(prefix="dirttown-inbox-") as temp:
+        snapshot = Path(temp) / path.name
+        with os.fdopen(os.open(path, flags), "rb") as source, snapshot.open("xb") as output:
+            if not _unchanged_inbox_file(info, os.fstat(source.fileno())):
+                raise ValueError(f"Inbox file changed while opening: {path.name}")
+            remaining = info.st_size
+            while remaining:
+                chunk = source.read(min(remaining, 1 << 20))
+                if not chunk:
+                    break
+                output.write(chunk)
+                remaining -= len(chunk)
+            if (remaining or source.read(1) or not _unchanged_inbox_file(info, os.fstat(source.fileno()))
+                    or not _unchanged_inbox_file(info, core._local_source_info(path))):
+                raise ValueError(f"Inbox file changed while reading: {path.name}")
+        yield snapshot
+
+
+def import_inbox_entry(
+    kit_dir: Path,
+    data_dir: Path,
+    name: str,
+    *,
+    confirm_dlls: Callable[[list[core.UntrustedDllEntry], bool], bool],
+    replace_existing: bool = False,
+    expected_replacement: InboxReplacementToken | None = None,
+) -> InboxImportResult:
+    """Review one inbox entry with the common importer and keep its source intact."""
+    if not isinstance(name, str) or name in (".", ".."):
+        raise ValueError("Choose a single filename from the Mod Inbox.")
+    core._local_source_name(name)
+    if not callable(confirm_dlls):
+        raise ValueError("The Mod Inbox requires an explicit DLL trust callback.")
+    inbox = _inbox_directory(data_dir, create=False)
+    if inbox is None:
+        raise ValueError("The Mod Inbox does not exist yet.")
+    entry = inbox / name
+    try:
+        info = _inbox_entry_info(entry)
+    except FileNotFoundError as error:
+        raise ValueError(f"The Mod Inbox entry no longer exists: {name}") from error
+    data_dir = inbox.parent.resolve()
+    status: Literal["imported", "unchanged", "archived"] = "imported"
+
+    def commit(
+        package: core.ModPackage, destination: Path, install: Callable[[], core.ModPackage],
+    ) -> core.ModPackage:
+        nonlocal status
+        result = _install_from_inbox(
+            package, destination, install, kit_dir, data_dir, replace_existing, expected_replacement,
+        )
+        status = result.status
+        return result.package
+
+    with _inbox_source(entry, info) as source:
+        package = core.import_mod_source(source, data_dir, confirm_dlls=confirm_dlls, _commit_inbox=commit)
+    return InboxImportResult(package, status)
+
+
+def _install_from_inbox(
+    staged: core.ModPackage, destination: Path, install: Callable[[], core.ModPackage],
+    kit_dir: Path, data_dir: Path, replace_existing: bool, expected_replacement: InboxReplacementToken | None,
+) -> InboxImportResult:
+    from revisions import package_tree_sha256
+
+    digest = package_tree_sha256(staged.root_dir)
+    current = next((mod for mod in core.discover_mods(kit_dir, data_dir) if mod.id == staged.id), None)
+    current_digest = package_tree_sha256(current.root_dir) if current is not None else ""
+    if current is not None and current_digest == digest:
+        return InboxImportResult(current, "unchanged")
+    for entry in list_archived(kit_dir, data_dir):
+        if entry.mod.id == staged.id and package_tree_sha256(entry.mod.root_dir) == digest:
+            return InboxImportResult(entry.mod, "archived")
+    imported = _matching_copies({destination.parent: "Imported"}, staged.id)
+    if (destination.exists() or destination.is_symlink()) and not any(
+        mod.root_dir == destination for mod in imported
+    ):
+        raise ValueError(f"The import destination is not a valid library package: {destination}")
+    if current is not None and (not replace_existing or expected_replacement is not None):
+        token = InboxReplacementToken(
+            staged.id, digest, (current.root_dir, current_digest),
+            tuple((mod.root_dir, current_digest if mod.root_dir == current.root_dir
+                   else package_tree_sha256(mod.root_dir)) for mod in imported),
+        )
+        if token != expected_replacement:
+            raise InboxReplacementRequired(current, staged, token)
+    elif current is None and expected_replacement is not None:
+        raise ValueError("The inbox package or its current copy changed. Select the inbox entry to review it again.")
+    # Alternate imported directory names can shadow the canonical destination.
+    alternates = [mod.root_dir for mod in imported if mod.root_dir != destination]
+    with _move_all(_archive_moves(alternates)):
+        return InboxImportResult(install(), "imported")
 
 
 def _is_deployed(game_dir: Path | None, mod_id: str) -> bool:
