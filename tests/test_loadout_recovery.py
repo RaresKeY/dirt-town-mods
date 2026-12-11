@@ -130,6 +130,44 @@ class LoadoutRecoveryTests(unittest.TestCase):
         self.assertFalse((self.game / managed_alias).exists())
         self.assertNotIn("game_build_changed", self._health_codes())
 
+    def test_cli_recovery_rejects_executable_change_with_no_pinned_revisions(self):
+        kept = self._install("kept")
+        recent = self._install("recent")
+        self._apply([kept])
+        self._apply([kept, recent])
+        self.exe.write_bytes(b"updated game")
+        preview = self._preview([kept, recent])
+        self.assertTrue(preview.can_stage)
+        self.assertEqual(preview.current_exe_sha256, self.new_sha)
+        self.assertEqual(preview.revision_pins, ())
+        self.assertEqual(preview.safe_ids, (kept.id,))
+
+        receipt = self.game / core.STATE_FILENAME
+        config = self.game / core.CONFIG_FILENAME
+        recent_dll = self.game / "mods" / recent.id / "recent.dll"
+        baseline = {path: path.read_bytes() for path in (receipt, config, recent_dll)}
+
+        def roll_back_executable(**kwargs):
+            self.exe.write_bytes(b"prior game")
+            return []
+
+        import main as cli
+
+        with (
+            patch.object(cli, "discover_mods", return_value=[kept, recent]),
+            patch.object(cli, "collect_untrusted_dll_entries", side_effect=roll_back_executable),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()) as errors,
+        ):
+            result = cli.main([
+                "--data", str(self.data), "--kit", str(self.kit), "apply", "--game", str(self.game),
+                "--without-recent", "--skip-depot-verify", "--no-save-backup",
+            ])
+        self.assertEqual(result, 1)
+        self.assertIn("changed since the profile was resolved", errors.getvalue())
+        self.assertEqual(self.exe.read_bytes(), b"prior game")
+        self.assertEqual({path: path.read_bytes() for path in baseline}, baseline)
+
     def test_old_receipt_previews_without_assuming_a_recent_selection(self):
         kept = self._install("kept")
         receipt = self._apply([kept])

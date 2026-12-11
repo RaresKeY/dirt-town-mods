@@ -23,6 +23,7 @@ import main as cli
 class Preview:
     available: bool = True
     build_changed: bool = True
+    current_exe_sha256: str = "a" * 64
     safe_ids: tuple[str, ...] = ("overlay", "base")
     omitted_ids: tuple[str, ...] = ("recent", "dependent")
     overlay_order: tuple[str, ...] = ("overlay",)
@@ -112,7 +113,7 @@ class TestLoadoutRecoveryCLI(unittest.TestCase):
             chainload_dlls=self.plan.chainload_dlls, chainload_mods_dirs=dict(self.plan.chainload_mods_dirs),
             preserve_foreign_host=True, overlay_order=["overlay"], profile_dir=self.plan.profile_dir,
             allow_unknown_build_survival=False, backup_saves=False, omitted_mod_ids=omitted, switch_saves=False,
-            expected_profile_exe_sha256=None,
+            expected_profile_exe_sha256=self.plan.current_exe_sha256,
         )
 
     def test_empty_recovery_selection_stays_empty_and_keeps_explicit_save_switch(self):

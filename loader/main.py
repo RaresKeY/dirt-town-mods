@@ -1222,12 +1222,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     detail = " ".join(plan.blockers) or "No suitable recovery loadout was recorded for this game update."
                     raise ValueError(f"Cannot apply without recent mods. {detail}")
                 _print_console_report(format_loadout_recovery(plan))
+                expected_exe = plan.current_exe_sha256
                 if plan.revision_pins:
                     recovery_profile = {"enabled_ids": plan.safe_ids, "revision_pins": {
                         mod_id: {"default": digest} for mod_id, digest in plan.revision_pins
                     }}
-                    mods, expected_exe = resolve_profile_revisions(mods, recovery_profile, data_dir, args.game, LOADER_DIR)
-                    if expected_exe != plan.current_exe_sha256:
+                    mods, revision_exe = resolve_profile_revisions(mods, recovery_profile, data_dir, args.game, LOADER_DIR)
+                    if revision_exe != expected_exe:
                         raise ValueError("Dirt Town changed since the last loadout review. Review the loadout again.")
                 chosen = select_mods(mods, list(plan.safe_ids))
                 omitted = set(plan.omitted_ids)

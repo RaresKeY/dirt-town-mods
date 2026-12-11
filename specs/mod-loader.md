@@ -810,7 +810,8 @@ the selection and omissions.
 **Stage Without Recent Mods** prepares a working selection. Use **Apply to
 Steam** to deploy it, then launch through Steam. `apply --game <folder>
 --without-recent` uses the same reduced selection and runs the usual Apply
-checks. Add `--preview` to inspect it before applying.
+checks. Apply verifies the executable hash from the recovery report before
+deploying the selection. Add `--preview` to inspect it before applying.
 
 The reduced selection drops package IDs added in the last successful Apply
 that changed the selection for that profile. Reapplying the same IDs keeps
