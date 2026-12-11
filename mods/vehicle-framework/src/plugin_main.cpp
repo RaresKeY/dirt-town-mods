@@ -4781,14 +4781,18 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
         if (!ev) return true;
         const auto* raw = static_cast<const uint8_t*>(ev);
         const uint32_t type = *reinterpret_cast<const uint32_t*>(raw);
-        if (type == 0x206u /* SDL_EVENT_WINDOW_MINIMIZED */) {
+        switch (type) {
+        case 0x209u: // SDL_EVENT_WINDOW_MINIMIZED
             g_window_minimized = true;
             return true;
-        }
-        if (type == 0x209u /* RESTORED */ || type == 0x208u /* MAXIMIZED */
-            || type == 0x202u /* SHOWN */ || type == 0x20Eu /* FOCUS_GAINED */) {
+        case 0x20Au: // SDL_EVENT_WINDOW_MAXIMIZED
+        case 0x20Bu: // SDL_EVENT_WINDOW_RESTORED
+        case 0x202u: // SDL_EVENT_WINDOW_SHOWN
+        case 0x20Eu: // SDL_EVENT_WINDOW_FOCUS_GAINED
             g_window_minimized = false;
             return true;
+        default:
+            break;
         }
         // Handle gamepad hotplug/disconnect cleanly without leaking the SDL_Gamepad handle.
         if (type == 1620u /* SDL_EVENT_GAMEPAD_REMOVED */) {

@@ -1718,8 +1718,19 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
         const auto* bytes = static_cast<const uint8_t*>(ev);
         const uint32_t type = *reinterpret_cast<const uint32_t*>(bytes);
 
-        if (type == 0x206u /*WINDOW_MINIMIZED*/) { g_window_minimized = true; return true; }
-        if (type == 0x209u || type == 0x208u || type == 0x202u || type == 0x20Eu) { g_window_minimized = false; return true; }
+        switch (type) {
+        case 0x209u: // SDL_EVENT_WINDOW_MINIMIZED
+            g_window_minimized = true;
+            return true;
+        case 0x20Au: // SDL_EVENT_WINDOW_MAXIMIZED
+        case 0x20Bu: // SDL_EVENT_WINDOW_RESTORED
+        case 0x202u: // SDL_EVENT_WINDOW_SHOWN
+        case 0x20Eu: // SDL_EVENT_WINDOW_FOCUS_GAINED
+            g_window_minimized = false;
+            return true;
+        default:
+            break;
+        }
         if (type == 1620u /*GAMEPAD_REMOVED*/) { g_gamepad = nullptr; g_prev_gp_rs_click = false; return true; }
         if (type == 1619u /*GAMEPAD_ADDED*/) { g_gp_scan_counter = 0u; return true; }
 
