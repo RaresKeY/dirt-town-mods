@@ -55,4 +55,18 @@ The current reader opens individual PCM16 WAV files on the bank worker.
 Any compressed bank implementation needs to decode and validate those
 clips before publishing readiness, preserve sample counts and the custom
 WAV registration path, and keep decoded PCM available to the mixer.
-Native decode latency and live playback remain unverified.
+
+A standalone native proof encoded the same clips with fourth-order sample
+differences, a signed fold, byte-plane shuffling and DEFLATE. It decoded all
+36,017,060 PCM bytes exactly and rejected 442 malformed inputs under ASan and
+UBSan. The compressed members totaled 17,004,939 bytes. With the v0.6.6
+Windows bundle, that projects a 15.82 MiB saving before decoder and packaging
+changes.
+
+In the Linux proof, median warm bank read and decode time rose from 0.62 ms
+with WAV to 19.27 ms packed. The first pass with advisory cache eviction
+measured 7.26 ms and 25.13 ms respectively. These timings measure the
+standalone decoder and file reads. Keep WAV packaging until native Windows
+bank readiness and live stock fallback are verified. Measure a first load
+with shared undercarriage assets and check worker-creation failure so decoding
+cannot delay the calling thread.
