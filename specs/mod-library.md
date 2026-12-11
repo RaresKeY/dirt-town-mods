@@ -46,6 +46,10 @@ the old kit and source files intact. The new copies appear in **Archived
 Mods** under **Previous Kit** and restore into the imported library. The
 active kit, selected mods, and saved profiles are preserved during the copy.
 
+Linux and Windows Python under Proton passed the same-data upgrade, repeat
+copy, preserved pin, restore, and failed-promotion rollback fixtures. Both
+desktop actions passed offscreen.
+
 ## Mod Inbox
 
 Open **Library… → Mod Inbox…** to create or find the loader's `inbox`

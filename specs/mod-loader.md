@@ -466,8 +466,13 @@ profiles. Live gameplay and provider checks happen separately.
   restored the latest vanilla slots, a synthetic mod save and sidecar, player
   progress, and edits in the managed map. The named profile switch passed and
   the Apply journal was clear at all seven checkpoints. Native Windows CI
-  passed the standalone loader's automated save-set tests. Live game loading, repeated in-game
-  switches, a game-generated refusal, and Steam Cloud sync still need verification.
+  passed the standalone loader's automated save-set tests. A private Windows
+  All-in-One build packaged the updated loader with the retained v0.6.9 host
+  and mod packages. Its Start Loader launcher repeated all 19 checks under
+  Proton without a display or network. Both copies retained all 138 stock
+  files, the backup, and the Steam Cloud marker. Live game loading, repeated
+  in-game switches, a game-generated refusal, and Steam Cloud sync still
+  need verification.
 
 - [ ] **Preserve stock and mod controls across All-in-One installs.** The same
   Windows bundle user reported that both stock and custom controls reset.
