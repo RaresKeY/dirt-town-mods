@@ -787,6 +787,9 @@ class TestPackUITk(unittest.TestCase):
 
         root_tk = _new_hidden_tk(self)
         try:
+            # Windows keeps a transient dialog hidden while its owner is withdrawn.
+            root_tk.deiconify()
+            root_tk.update_idletasks()
             root_tk.tk.call("tk", "scaling", 2.0)
             mods = [_make_synthetic_mod("vehicle-framework", "Vehicle Framework", scope="all_players")]
             dlg = TkPackExportDialog(root_tk, mods, {"vehicle-framework"}, default_mode="share_code")
@@ -931,14 +934,19 @@ class TestPackUITk(unittest.TestCase):
                         return None
 
                     with patch.object(dlg_auto, "show_missing_first_party_popup", side_effect=fake_popup):
-                        dlg_auto.after(500, dlg_auto._on_cancel)
-                        dlg_auto.show_modal()
+                        fallback = root_tk.after(500, dlg_auto._on_cancel)
+                        try:
+                            dlg_auto.show_modal()
+                        finally:
+                            root_tk.after_cancel(fallback)
                     self.assertEqual(popup_hits, ["shown"])
                 finally:
                     if dlg_auto.winfo_exists():
                         dlg_auto.destroy()
 
                 # 5. Dedicated TkMissingFirstPartyModsDialog + TkPackImportPreviewDialog high-DPI visibility (100%, 150%, 200%).
+                root_tk.deiconify()
+                root_tk.update_idletasks()
                 for scale in (1.0, 1.5, 2.0):
                     with self.subTest(tk_scaling=scale):
                         root_tk.tk.call("tk", "scaling", scale)
