@@ -131,9 +131,9 @@ def _load_package(path: Path, mod_id: str) -> core.ModPackage:
     return mod
 
 
-def package_tree_sha256(root: Path) -> str:
-    """Hash the full package tree without copying it or creating a revision."""
-    return _tree_digest(root)
+def package_tree_sha256(root: Path, *, copy_to: Path | None = None) -> str:
+    """Hash the full package tree, optionally copying it into empty staging."""
+    return _tree_digest(root, copy_to=copy_to)
 
 
 def load_revision(data_dir: Path, mod_id: str, digest: str) -> core.ModPackage:

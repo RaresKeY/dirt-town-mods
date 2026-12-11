@@ -14,11 +14,13 @@ import tempfile
 from typing import Literal
 
 import core
+from deployment_journal import _sync_directory
 
 
 ARCHIVED_MODS_DIR_NAME = "archived-mods"
 MOD_INBOX_DIR_NAME = "inbox"
 _INBOX_FILE_SUFFIXES = core.DIRECT_ARCHIVE_SUFFIXES | {".zip", ".dll"}
+_KIT_ARCHIVE_COPY_PREFIX = "kit-copy-"
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,12 @@ class ArchivedMod:
     def label(self) -> str:
         group = self.mod.root_dir.parent.name
         return f"{self.mod.name} v{self.mod.version} · {self.source} · {group} / {self.mod.root_dir.name}"
+
+
+@dataclass(frozen=True)
+class ArchiveCopyResult:
+    copied: int
+    already_present: int
 
 
 @dataclass(frozen=True)
@@ -314,8 +322,89 @@ def list_archived(kit_dir: Path, data_dir: Path) -> list[ArchivedMod]:
             for group in sorted(archive.iterdir(), reverse=True):
                 for mod in core.iter_mod_packages(group):
                     if mod.root_dir.parent == group:
-                        found.append(ArchivedMod(mod, source, root))
+                        is_kit_copy = source == "Imported" and group.name.startswith(_KIT_ARCHIVE_COPY_PREFIX)
+                        label = "Previous Kit" if is_kit_copy else source
+                        found.append(ArchivedMod(mod, label, root))
     return sorted(found, key=lambda entry: (entry.mod.name.casefold(), entry.mod.id, entry.label))
+
+
+def _kit_archive_packages(archive: Path) -> Iterator[Path]:
+    for group in sorted(archive.iterdir()):
+        if group.name.startswith(".") or not stat.S_ISDIR(core._local_source_info(group).st_mode):
+            continue
+        for package in sorted(group.iterdir()):
+            if not stat.S_ISDIR(core._local_source_info(package).st_mode):
+                continue
+            for name in ("mod.json", core.PKG_META_FILENAME):
+                marker = package / name
+                try:
+                    core._local_source_info(marker)
+                except FileNotFoundError:
+                    continue
+                yield package
+                break
+
+
+def copy_archives_from_kit(source_kit: Path, data_dir: Path) -> ArchiveCopyResult:
+    """Copy validated archive history into durable loader data for a kit upgrade."""
+    from revisions import package_tree_sha256
+
+    source_kit = Path(os.path.abspath(source_kit.expanduser()))
+    if not stat.S_ISDIR(core._local_source_info(source_kit).st_mode):
+        raise ValueError(f"Choose a local mod loader kit folder: {source_kit}")
+    if source_kit.resolve() != source_kit or (source_kit / "dirttown.exe").is_file():
+        raise ValueError(f"Choose a mod loader kit folder separate from the game: {source_kit}")
+    source_archive = source_kit / ARCHIVED_MODS_DIR_NAME
+    try:
+        archive_info = core._local_source_info(source_archive)
+    except FileNotFoundError:
+        return ArchiveCopyResult(0, 0)
+    if not stat.S_ISDIR(archive_info.st_mode):
+        raise ValueError(f"Expected a local archive folder: {source_archive}")
+
+    sources = tuple(_kit_archive_packages(source_archive))
+    if not sources:
+        return ArchiveCopyResult(0, 0)
+    data_dir = data_dir.expanduser().resolve()
+    archive = _archive_root(data_dir / "mods")
+    if (data_dir / "dirttown.exe").is_file():
+        raise ValueError("Choose a loader data directory outside the game.")
+    if source_archive == archive:
+        return ArchiveCopyResult(0, len(sources))
+    if source_archive.is_relative_to(archive) or archive.is_relative_to(source_archive):
+        raise ValueError("The source and destination archives must be separate directories.")
+
+    with core.operation_lock(data_dir):
+        existing = {package_tree_sha256(item.mod.root_dir) for item in list_archived(data_dir, data_dir)}
+        additions = {}
+        for source in sources:
+            digest = package_tree_sha256(source)
+            if digest not in existing:
+                additions.setdefault(digest, source)
+        if not additions:
+            return ArchiveCopyResult(0, len(sources))
+
+        archive.mkdir(exist_ok=True)
+        if not stat.S_ISDIR(core._local_source_info(archive).st_mode):
+            raise ValueError(f"Expected a local archive folder: {archive}")
+        with tempfile.TemporaryDirectory(prefix=".carry-", dir=archive) as work:
+            moves = []
+            for digest, source in additions.items():
+                group = Path(work) / digest
+                staged = group / core._local_source_name(source.name)
+                staged.mkdir(parents=True)
+                if package_tree_sha256(source, copy_to=staged) != digest:
+                    raise ValueError(f"Archived package changed while copying: {source}")
+                load = core.load_mod_manifest if (staged / "mod.json").is_file() else core.load_pkg_metadata
+                try:
+                    load(staged)
+                except (KeyError, TypeError, AttributeError, RecursionError) as error:
+                    raise ValueError(f"Invalid archived package: {source}: {error}") from error
+                _sync_directory(group)
+                moves.append((group, archive / f"{_KIT_ARCHIVE_COPY_PREFIX}{digest}"))
+            with _move_all(moves):
+                _sync_directory(archive)
+        return ArchiveCopyResult(len(additions), len(sources) - len(additions))
 
 
 def _matching_copies(locations: dict[Path, str], mod_id: str) -> list[core.ModPackage]:

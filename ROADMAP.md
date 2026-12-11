@@ -20,14 +20,15 @@
 ## Planned
 
 - [ ] **Simplify where mods, saves, and mod data live.**
-  The loader has a Mod Inbox for manual imports and Storage Locations for
-  active mod, save, and profile paths. Consolidate remaining loader-owned
-  settings, mod data, and backups while resolving any paths Dirt Town or
+  The loader has a Mod Inbox for manual imports, Storage Locations for
+  active mod, save, and profile paths, and an archive copy for kit upgrades.
+  Consolidate remaining loader-owned settings, mod data, and backups while resolving any paths Dirt Town or
   Steam Cloud requires. Detect older layouts and migrate safely without
   overwriting saves or sidecars, and verify that repeated upgrades leave
   no duplicate copies. Cover fresh installs and upgrades on Windows and
   Steam Deck/Proton.
   [Mod Inbox](specs/mod-library.md#mod-inbox)
+  [Keep archives when changing kits](specs/mod-library.md#keep-archives-when-changing-kits)
   [Loader paths and save handling](specs/mod-loader.md)
 
 - [x] **Keep the third-party DLL confirmation buttons visible in the Windows

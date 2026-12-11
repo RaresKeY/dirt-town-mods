@@ -60,7 +60,9 @@ from core import (  # noqa: E402
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle  # noqa: E402
 from install_inventory import inspect_install_inventory  # noqa: E402
-from library import InboxReplacementRequired, import_inbox_entry, list_inbox_entries, mod_inbox_path  # noqa: E402
+from library import (  # noqa: E402
+    InboxReplacementRequired, copy_archives_from_kit, import_inbox_entry, list_inbox_entries, mod_inbox_path,
+)
 from package_check import check_package, known_build_ids  # noqa: E402
 try:
     from packs import (  # noqa: E402
@@ -688,6 +690,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_inbox.add_argument("--replace", action="store_true", help="Approve replacing a different package with the same ID")
     p_inbox.add_argument("--load-dll-anyway", action="store_true", help="Approve a loose or unclassified DLL for chainloading")
 
+    p_carry = sub.add_parser("carry-archives", help="Copy bundled mod archives into the loader data directory")
+    p_carry.add_argument("kit_folder", type=Path, help="Older loader kit folder containing archived-mods")
+
     p_check = sub.add_parser("check-package", help="Validate a mod package before publishing")
     p_check.add_argument("path", type=Path, help="Path to the mod archive, extracted folder or loose DLL")
     p_check.add_argument("--dependency", type=Path, action="append", default=[], metavar="PATH",
@@ -1008,6 +1013,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     _print_console_report(f"{label} is already in Archived Mods.")
                 else:
                     _print_console_report(f"Imported {label} into {package.root_dir}.")
+        elif args.command == "carry-archives":
+            result = copy_archives_from_kit(args.kit_folder, data_dir)
+            if result.copied or result.already_present:
+                print(f"Archived Mods: {result.copied} copied, {result.already_present} already present.")
+            else:
+                print("No archived mods found in that kit.")
         elif args.command == "check-package":
             report = check_package(args.path, args.dependency, args.build, LOADER_DIR)
             if args.json:

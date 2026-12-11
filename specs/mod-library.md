@@ -32,6 +32,20 @@ mods and saved profiles, preservation of local edits during replacement,
 managed deployment cleanup, and rollback after failed moves or import
 validation.
 
+## Keep archives when changing kits
+
+When replacing an extracted loader kit, open **Library… → Copy Archives
+from Kit…** and choose the previous kit folder. The CLI equivalent is
+`carry-archives <previous-kit-folder>`. The command copies the old kit's
+`archived-mods/` packages into the current loader data directory, including
+local edits. Keep using this data directory with the new kit.
+
+Exact copies already in the loader archive are skipped. Copies with the same
+mod ID and version remain distinct when their files differ. The copy leaves
+the old kit and source files intact. The new copies appear in **Archived
+Mods** under **Previous Kit** and restore into the imported library. The
+active kit, selected mods, and saved profiles are preserved during the copy.
+
 ## Mod Inbox
 
 Open **Library… → Mod Inbox…** to create or find the loader's `inbox`
