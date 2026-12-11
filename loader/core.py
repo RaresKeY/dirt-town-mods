@@ -39,6 +39,7 @@ import saves
 from deployment_journal import (
     DeploymentJournal,
     _PROTECTED_GAME_ROOTS,
+    _file_digest,
     pending_deployment,
     recover_deployment,
     validate_offline_profile,
@@ -1650,9 +1651,11 @@ def _copy_file_incremental(
     full_verify: bool = False,
     tag: str = "",
     src_id: str | None = None,
+    expected_sha256: str | None = None,
 ) -> bool:
-    """Copy src -> dst atomically, skipping read/hash/write when stored stat fingerprint matches live stat.
+    """Copy one file atomically and reuse an unchanged deployment.
 
+    A caller-supplied digest must match the destination even with a stat hit.
     Returns True if dst was copied/verified on disk, False if skipped via fingerprint hit.
     """
     dst_st = _lstat_regular(dst)
@@ -1676,11 +1679,14 @@ def _copy_file_incremental(
             and prev[4] == dst_st.st_mtime_ns
             and prev[5] == dst_st.st_ino
             and prev[6] == extra_tag
+            and (expected_sha256 is None or _file_digest(dst) == expected_sha256)
         ):
             if out_fps is not None:
                 out_fps[rel_key] = list(prev)
             return False
     atomic_copy_file(src, dst, force_rewrite=full_verify)
+    if expected_sha256 is not None and _file_digest(dst) != expected_sha256:
+        raise ValueError(f"Native DLL content changed during deployment: {rel_key}")
     if out_fps is not None:
         after_st = os.lstat(dst)
         out_fps[rel_key] = [
@@ -6992,6 +6998,7 @@ def deploy_to_steam(
         )
         native_dir_name = NATIVE_ISOLATED_MODS_DIR if (effective_chainloads or has_external_mods_scanner) else "mods"
         new_deployed_fps: dict[str, list[Any]] = {}
+        native_plugin_digests: dict[str, str] = {}
 
         # Resolve opt-in per-DLL IAT `mods/` isolation mappings against active effective_chainloads
         # and validate every target directory component (rejecting symlinks) BEFORE mutating game_dir.
@@ -7429,16 +7436,20 @@ def deploy_to_steam(
                         tag="manifest",
                         src_id=f"{mod_root_str}/mod.json",
                     )
+                dll_key = f"{mod_rel_prefix}/{mod.plugin_dll_name}"
+                digest = _file_digest(mod.plugin_dll)
                 _copy_file_incremental(
                     mod.plugin_dll,
                     dst / mod.plugin_dll_name,
-                    f"{mod_rel_prefix}/{mod.plugin_dll_name}",
+                    dll_key,
                     prev_deployed_fps,
                     new_deployed_fps,
                     full_verify=full_verify,
                     tag="plugin_dll",
                     src_id=str(mod.plugin_dll),
+                    expected_sha256=digest,
                 )
+                native_plugin_digests[dll_key] = digest
 
             for rel_asset in mod.assets:
                 rel_p = _safe_relpath(rel_asset)
@@ -7825,6 +7836,8 @@ def deploy_to_steam(
         if selected_revisions:
             state["mod_revisions"] = {mod_id: digest for mod_id, digest in selected_revisions.items()
                                       if mod_id in all_enabled_ordered}
+        if native_plugin_digests:
+            state["native_plugin_sha256"] = native_plugin_digests
         if new_proxy_version_digests:
             state["proxy_version_alias_sha256"] = new_proxy_version_digests
         if new_winmm_digests:
