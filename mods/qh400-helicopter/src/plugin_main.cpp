@@ -4,6 +4,7 @@
  * Targets Steam App 5275590, Builds 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  */
 
+#include "dt_control_settings_file.h"
 #include "dt_controls_ui_api.h"
 #include "dt_ground_query.h"
 #include "dt_heavy_shaders_api.h"
@@ -670,7 +671,7 @@ int32_t g_board_seat_hint = 0;
 void* g_last_world = nullptr;
 uint64_t g_ui_frame_seq = 0u;
 uint64_t g_controls_panel_frame = 0u;
-bool g_config_loaded = false;
+dt_control_settings::FileState g_config_file{};
 bool g_env_auto_spawn_checked = false;
 bool g_asset_load_logged = false;
 void* g_asset_thread = nullptr;
@@ -810,26 +811,51 @@ bool build_config_path(char (&path)[1024], bool temporary = false) {
     return true;
 }
 
-void load_config_once() {
-    if (g_config_loaded) return;
-    g_config_loaded = true;
-    g_bindings.reset_all(qh::ControlLayout::DualHand);
-    if (build_config_path(g_path_tmp0)) {
-        size_t bytes = 0;
-        if (auto* raw = static_cast<char*>(sdl_load_file(g_path_tmp0, &bytes))) {
-            g_bindings.load_from_toml(raw, bytes);
-            sdl_free(raw);
-        }
+bool read_config() {
+    if (!g_slot_sdl_load_file || !*g_slot_sdl_load_file || !g_slot_sdl_free || !*g_slot_sdl_free
+        || !build_config_path(g_path_tmp0)) {
+        return false;
     }
+    size_t bytes = 0;
+    auto* raw = static_cast<const char*>(sdl_load_file(g_path_tmp0, &bytes));
+    if (!raw) return dt_control_settings::file_missing(g_path_tmp0);
+    g_bindings.load_from_toml(raw, bytes);
+    sdl_free(const_cast<char*>(raw));
+    g_pool.set_all_layouts(g_bindings.layout);
+    return true;
+}
+
+void reset_control_settings() {
+    g_bindings.reset_all(qh::ControlLayout::DualHand);
     g_pool.set_all_layouts(g_bindings.layout);
 }
 
-void save_config() {
-    if (!build_config_path(g_path_tmp0) || !build_config_path(g_path_tmp1, true)) return;
-    size_t len = g_bindings.write_toml(g_toml_buf, sizeof(g_toml_buf));
-    if (len > 0 && sdl_save_file(g_path_tmp1, g_toml_buf, len)) {
-        sdl_rename_path(g_path_tmp1, g_path_tmp0);
+bool write_config() {
+    if (!g_slot_sdl_save_file || !*g_slot_sdl_save_file || !g_slot_sdl_rename_path || !*g_slot_sdl_rename_path
+        || !build_config_path(g_path_tmp0) || !build_config_path(g_path_tmp1, true)) {
+        return false;
     }
+    const size_t len = g_bindings.write_toml(g_toml_buf, sizeof(g_toml_buf));
+    return len > 0 && sdl_save_file(g_path_tmp1, g_toml_buf, len) && sdl_rename_path(g_path_tmp1, g_path_tmp0);
+}
+
+void service_config() {
+    if (g_config_file.needs_service()) {
+        g_config_file.service(dt_control_settings::clock_ms(), read_config, reset_control_settings, write_config);
+    }
+}
+
+void save_config() {
+    g_config_file.changed();
+    service_config();
+}
+
+void draw_pending_config_status() {
+    if (!g_ui.draw_label || !g_ui.cursor || !g_ui.font_size || !g_ui.dummy) return;
+    const float unit = g_ui.font_size();
+    const qh_hud::Vec2 pos = g_ui.cursor();
+    g_ui.draw_label(0, {pos.x, pos.y + unit * 0.25f}, "QH-400 settings unavailable. Retrying...", 0.0f, 0);
+    g_ui.dummy({0.0f, unit * 1.4f});
 }
 
 uint32_t compute_world_site_hash(void* world) {
@@ -2716,7 +2742,7 @@ uint8_t WIN_ABI hook_chain_validate_target(void* world, const uint8_t* tgt, DtPi
 
 uint64_t WIN_ABI hook_controls_panel(void* state, uint64_t a2, uint64_t a3, uint64_t a4,
                                      uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9) {
-    load_config_once();
+    service_config();
     g_controls_panel_frame = g_ui_frame_seq;
     g_ctrl_ui.on_panel_begin(state, g_controls_ui_svc);
 
@@ -2763,18 +2789,24 @@ void WIN_ABI hook_controls_before_filter(const qh_hud::Vec2& pos) {
 void WIN_ABI hook_controls_reset_confirm(void* bindings_mgr) {
     auto orig = reinterpret_cast<ControlsResetConfirmFn>(g_orig_controls_reset_confirm);
     if (orig) orig(bindings_mgr);
-    g_bindings.reset_all(qh::ControlLayout::DualHand);
-    g_pool.set_all_layouts(g_bindings.layout);
     g_ctrl_ui.capture.active = false;
-    save_config();
+    g_capture_lb_pending = false;
+    g_config_file.request_reset();
+    service_config();
+    // Apply defaults in memory while the saved reset waits for a verified read.
+    if (!g_config_file.ready()) reset_control_settings();
 }
 
 void WIN_ABI hook_controls_scroll_end(void* text_str) {
     if (g_ctrl_ui.on_scroll_end_should_draw(g_controls_ui_svc)) {
-        qh::ControlLayout cur_lay = g_bindings.layout;
-        if (qh_ui::draw_helicopter_controls_sections(g_ui, g_ctrl_ui, g_bindings, cur_lay, g_controls_ui_svc)) {
-            g_pool.set_all_layouts(g_bindings.layout);
-            save_config();
+        if (g_config_file.ready()) {
+            qh::ControlLayout cur_lay = g_bindings.layout;
+            if (qh_ui::draw_helicopter_controls_sections(g_ui, g_ctrl_ui, g_bindings, cur_lay, g_controls_ui_svc)) {
+                g_pool.set_all_layouts(g_bindings.layout);
+                save_config();
+            }
+        } else {
+            draw_pending_config_status();
         }
     }
     auto orig = reinterpret_cast<ControlsScrollEndFn>(g_orig_controls_scroll_end);
@@ -2825,7 +2857,7 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
             return true;
         }
 
-        if (g_ctrl_ui.capture.active) {
+        if (g_config_file.ready() && g_ctrl_ui.capture.active) {
             if (type == 768u /*KEY_DOWN*/ && bytes[37] == 0) {
                 const uint32_t sc = *reinterpret_cast<const uint32_t*>(bytes + 24);
                 if (sc == 41u /*Escape*/) {
@@ -3012,7 +3044,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
 
     g_in_gameplay = true;
     g_last_paused = (paused != 0);
-    load_config_once();
+    service_config();
 
     if (!world || !camera) return;
 
@@ -3296,11 +3328,12 @@ void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
 template<size_t Site>
 void WIN_ABI hook_imgui_render_site() {
     ++g_ui_frame_seq;
+    service_config();
     // Cancel active keybind capture automatically if the Controls panel is no longer drawn.
     if (g_ctrl_ui.capture.active && (g_ui_frame_seq > g_controls_panel_frame + 1u)) {
         g_ctrl_ui.capture.active = false;
     }
-    if (g_ctrl_ui.capture.active) {
+    if (g_config_file.ready() && g_ctrl_ui.capture.active) {
         sample_gamepad_state();
         process_gamepad_capture();
     }
@@ -3348,7 +3381,11 @@ void WIN_ABI hook_destroy_device(void* dev) {
 }
 
 void on_mod_settings_ui(float row_height, void*) {
-    load_config_once();
+    service_config();
+    if (!g_config_file.ready()) {
+        draw_pending_config_status();
+        return;
+    }
     if (!g_ui.draw_label || !g_ui.paper_button || !g_ui.same_line || !g_ui.cursor || !g_ui.font_size) {
         return;
     }
@@ -3503,7 +3540,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     g_host_api = *api;
-    g_pool.reset_all(qh::ControlLayout::DualHand);
+    g_bindings.reset_all(qh::ControlLayout::DualHand);
+    g_pool.reset_all(g_bindings.layout);
     g_renderer.renderer_tail_delta = g_build->renderer_tail_delta;
 
     // Preserve scene depth buffer (STORE=0) even when dlss.dll is not installed.

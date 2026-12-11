@@ -3,6 +3,7 @@
 // fuel flameout & refueling, standalone persistence, temporal MV descriptors,
 // all 3 Dirt Town control layouts, TOML key-order invariance, and 48 kHz stereo spatial audio.
 #define QH400_NO_EMBEDDED_SHADERS
+#include "dt_control_settings_file.h"
 #include "../src/qh400_async_assets.h"
 #include "../src/qh400_audio.h"
 #include "../src/qh400_controls_ui.h"
@@ -166,6 +167,45 @@ int main() {
         loaded.reset_all(qh::ControlLayout::DualHand);
         check(loaded.audio_volume_pct == 60u && loaded.audio_muted, "reset_all preserves audio preferences");
         loaded.load_from_toml(toml_buf, toml_len);
+        {
+            qh::HeliBindings saved = b;
+            saved.auto_spawn = true;
+            char original[4096]{};
+            const size_t original_len = saved.write_toml(original, sizeof(original));
+            qh::HeliBindings current{};
+            current.reset_all(qh::ControlLayout::DualHand);
+            dt_control_settings::FileState file;
+            bool read_ready = false;
+            bool write_ready = false;
+            unsigned writes = 0;
+            const auto read = [&] {
+                if (!read_ready) return false;
+                current.load_from_toml(original, original_len);
+                return true;
+            };
+            const auto reset = [&] { current.reset_all(qh::ControlLayout::DualHand); };
+            const auto write = [&] {
+                ++writes;
+                char output[4096]{};
+                const size_t output_len = current.write_toml(output, sizeof(output));
+                qh::HeliBindings disk{};
+                disk.load_from_toml(output, output_len);
+                check(disk.actions[qh::ActCollectiveUp].kb[0] == qh::key_bind(26) && !disk.invert_mouse_y,
+                      "Deferred QH-400 reset saves default controls");
+                check(disk.audio_volume_pct == 60u && disk.audio_muted && disk.auto_spawn,
+                      "Deferred QH-400 reset saves unrelated preferences from the original file");
+                return write_ready;
+            };
+            file.request_reset();
+            file.service(0u, read, reset, write);
+            check(!file.ready() && writes == 0u, "Unavailable QH-400 settings cannot be overwritten by reset");
+            read_ready = true;
+            file.service(2000u, read, reset, write);
+            check(file.ready() && file.needs_service() && writes == 1u, "Failed QH-400 reset write stays pending");
+            write_ready = true;
+            file.service(4000u, read, reset, write);
+            check(!file.needs_service() && writes == 2u, "QH-400 reset retries its write until it succeeds");
+        }
         // Out-of-range audio_volume_pct clamps to 150%
         {
             qh::HeliBindings clamped;

@@ -6,12 +6,16 @@ EXPORTS
     DisableThreadLibraryCalls
     FreeLibrary
     GetEnvironmentVariableA
+    GetFileAttributesW
     GetFileSize
+    GetLastError
     GetModuleFileNameA
     GetModuleFileNameW
     GetModuleHandleA
     GetProcAddress
+    GetTickCount64
     LoadLibraryExW
+    MultiByteToWideChar
     OutputDebugStringA
     QueryPerformanceCounter
     QueryPerformanceFrequency
