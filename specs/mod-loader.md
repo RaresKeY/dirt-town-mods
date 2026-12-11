@@ -446,6 +446,17 @@ profiles. Live gameplay and provider checks happen separately.
   passed the standalone loader's automated save-set tests. Live game loading, repeated in-game
   switches, a game-generated refusal, and Steam Cloud sync still need verification.
 
+- [ ] **Preserve stock and mod controls across All-in-One installs.** The same
+  Windows bundle user reported that both stock and custom controls reset.
+  Start with a copy of an existing profile with a working save, remapped stock
+  controls, and remapped QH-400 and Vehicle Framework controls. Check first
+  Apply, first game launch, reapply or upgrade, and Uninstall (Vanilla). Find
+  where any bindings change and verify that the normal flow keeps compatible
+  saves and existing bindings automatically. Keep the game's confirmed Reset
+  All Controls action working. If recovery needs a player decision, offer the
+  matching backup in the existing Saves & Backups dialog and preserve current
+  progress and bindings before restoring.
+
 Use **Advanced → Save sets** in either desktop loader or pass
 `--switch-saves` to `apply`, `profile load --game GAME`, or `uninstall`.
 Start from a verified vanilla install and keep using the switch actions for that
