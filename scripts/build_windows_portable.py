@@ -300,6 +300,7 @@ def build_portable_zip(
         "native_hooks.py",
         "package_check.py",
         "packs.py",
+        "provider_paths.py",
         "revisions.py",
         "save_sets.py",
         "saves.py",

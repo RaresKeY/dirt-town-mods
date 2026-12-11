@@ -180,6 +180,14 @@ The loader hashes the complete DLL and checks its offline first-party catalog on
 - The Tk dialog used by Windows Portable opens at the measured height of its wrapped warning and DLL details. Its footer keeps **Cancel** and the confirmation button visible at high display scaling and after resizing. Scroll the content pane to inspect details when space is limited.
 - CLI commands (`loader/main.py`) remain strictly non-interactive: they print clear third-party DLL trust warning lines on `import`, `pack import`, `apply`, and `profile load --game` without ever blocking on `stdin`.
 
+Qt and Tk share provider DLL selections in `provider-paths.json` under the
+loader data directory. Both can reuse local paths from older desktop
+preferences. Applying with an unambiguous legacy path saves it to the shared
+file. Conflicting or unavailable legacy choices ask for a fresh selection,
+and a saved clear takes precedence over the old files. Apply verifies the
+selected DLL by its expected SHA-256. The CLI accepts its existing explicit
+provider arguments.
+
 - [ ] Ship default trust for the STRATA MG190 Motor Grader and its companion
   Vehicle Framework build. Pin the full SHA-256 hashes of `motor_grader.dll`
   and `vehicle_framework.dll` from the verified release archives in the offline
