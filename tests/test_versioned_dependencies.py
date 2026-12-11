@@ -92,6 +92,9 @@ class TestVersionedDependencies(unittest.TestCase):
         path.write_text(raw, encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Duplicate fields"):
             core.load_mod_manifest(path.parent)
+        path = self._manifest("native-addon", schema=2.0, requires=["framework"], requires_versions={"framework": "1.0.0"})
+        with self.assertRaisesRegex(ValueError, "schema 2"):
+            core.load_mod_manifest(path.parent)
 
     def test_status_uses_installed_version_for_saved_ingame_choices(self):
         framework = self._mod("framework", version="1.0.0")

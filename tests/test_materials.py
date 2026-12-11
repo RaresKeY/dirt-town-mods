@@ -807,6 +807,12 @@ int main() {
                 copied = br.copy_verified_prebuilt_shader_pack(pack, prebuilt_dir, out_dir, allow_single_build_dev=True)
                 self.assertEqual(copied.read_bytes(), archive.read_bytes())
 
+                duplicate = json.dumps(manifest).replace('"asset-overlay": "1.2.3"',
+                                                         '"asset-overlay": "1.0.0", "asset-overlay": "1.2.3"')
+                br.write_zip(archive, {"mod.json": (duplicate.encode("utf-8"), 0o644)})
+                with self.assertRaisesRegex(ValueError, "Duplicate fields"):
+                    br.copy_verified_prebuilt_shader_pack(pack, prebuilt_dir, out_dir, allow_single_build_dev=True)
+
                 legacy = {key: value for key, value in manifest.items() if key != "requires_versions"}
                 manifest_path.write_text(json.dumps(legacy), encoding="utf-8")
                 write_prebuilt(legacy)

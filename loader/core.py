@@ -2135,13 +2135,21 @@ def _unique_manifest_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def parse_native_manifest_json(text: str, context: str | Path) -> dict[str, Any]:
+    raw = json.loads(text, object_pairs_hook=_unique_manifest_members)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected a native mod manifest object in {context}")
+    schema = raw.get("schema")
+    if "requires_versions" in raw and (type(schema) is not int or schema != 2):
+        raise ValueError(f"requires_versions requires native mod manifest schema 2 in {context}")
+    return raw
+
+
 def load_mod_manifest(mod_dir: Path) -> ModPackage:
     manifest_path = mod_dir / "mod.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
         raise ValueError(f"Missing mod.json in {mod_dir}")
-    raw = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_manifest_members)
-    if not isinstance(raw, dict):
-        raise ValueError(f"Expected an object in {manifest_path}")
+    raw = parse_native_manifest_json(manifest_path.read_text(encoding="utf-8"), manifest_path)
     if raw.get("schema") != 2:
         raise ValueError(f"Unsupported mod.json schema {raw.get('schema')!r} (expected 2) in {manifest_path}")
     mod_id = raw.get("id", "")
@@ -3868,9 +3876,7 @@ def _read_installed_mod_manifest_relations(
         mpath = game_dir / root_name / mod_id / "mod.json"
         if mpath.is_file() and not mpath.is_symlink():
             try:
-                raw_m = json.loads(mpath.read_text(encoding="utf-8"), object_pairs_hook=_unique_manifest_members)
-                if not isinstance(raw_m, dict):
-                    return _InstalledModRelations(valid=False)
+                raw_m = parse_native_manifest_json(mpath.read_text(encoding="utf-8"), mpath)
                 reqs = tuple(r for r in raw_m.get("requires", []) if isinstance(r, str))
                 confs = tuple(c for c in raw_m.get("conflicts", []) if isinstance(c, str))
                 floors = parse_requirement_versions(raw_m.get("requires_versions", {}), reqs, str(mpath))

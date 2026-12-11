@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from core import (  # noqa: E402
     KNOWN_STOCK_BUILDS, OPTIONAL_BUILD_MISSING_SHADERS, PATCH_STEM_PATTERN, load_mod_manifest,
-    parse_requirement_versions, read_checksums,
+    parse_native_manifest_json, parse_requirement_versions, read_checksums,
 )
 from dxilpatch import inspect_dxil_patch
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
@@ -229,9 +229,7 @@ def read_entry(path: Path) -> tuple[bytes, int]:
 
 def read_release_manifest(path: Path) -> tuple[dict, tuple[bytes, int]]:
     entry = read_entry(path)
-    manifest = json.loads(entry[0].decode("utf-8"))
-    if not isinstance(manifest, dict):
-        raise ValueError(f"Expected a manifest object in {path}")
+    manifest = parse_native_manifest_json(entry[0].decode("utf-8"), path)
     if "requires_versions" in manifest:
         requires = manifest.get("requires", [])
         if not isinstance(requires, list):
@@ -822,9 +820,7 @@ def copy_verified_prebuilt_shader_pack(
     with zipfile.ZipFile(src_zip, "r") as zf:
         if "SHA256SUMS" not in zf.namelist() or "mod.json" not in zf.namelist():
             raise ValueError(f"Prebuilt shader-pack ZIP missing SHA256SUMS or mod.json: {src_zip}")
-        pkg_manifest = json.loads(zf.read("mod.json").decode("utf-8"))
-        if not isinstance(pkg_manifest, dict):
-            raise ValueError(f"Expected a manifest object in {src_zip}")
+        pkg_manifest = parse_native_manifest_json(zf.read("mod.json").decode("utf-8"), src_zip)
         manifest_defaults = {
             "id": None, "version": None, "shader_pack": None, "supported_steam_builds": None, "steam_build_id": None,
             "requires": [], "requires_versions": {},
