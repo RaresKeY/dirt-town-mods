@@ -3319,7 +3319,15 @@ class TkLoaderApp:
 
     def reload_mods(self, select_id: str | None = None, restore_ingame: bool = False) -> None:
         game = self.game_var.get().strip()
-        saved = saved_ingame_choices(Path(game).expanduser()) if restore_ingame and game else {}
+        game_dir = Path(game).expanduser() if restore_ingame and game else None
+        saved = saved_ingame_choices(game_dir) if game_dir else {}
+        if saved:
+            stamp = library.deployment_selection_stamp(game_dir)
+            if stamp:
+                saved = {
+                    mod_id: enabled for mod_id, enabled in saved.items()
+                    if self.prefs.get(f"library_restore_stamp:{mod_id}") != stamp
+                }
         self.mods = discover_mods(self.kit_dir, self.data_dir)
         self.overlay_order = self._effective_overlay_order()
         for child in self.mods_box.winfo_children():
@@ -4034,6 +4042,7 @@ class TkLoaderApp:
         except (OSError, ValueError) as err:
             messagebox.showerror("Could Not Restore Mod", str(err), parent=parent)
             return False
+        self.prefs[f"library_restore_stamp:{mod.id}"] = library.deployment_selection_stamp(self._active_game_dir())
         self._finish_library_change(mod.id, f"Restored {mod.name} v{mod.version} unchecked.", select_id=mod.id)
         return True
 

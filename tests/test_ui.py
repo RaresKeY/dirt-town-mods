@@ -1397,6 +1397,13 @@ class TestTkUI(unittest.TestCase):
             self.assertIn("v2.0.0", confirm.call_args.args[1])
             self.assertIn("v3.0.0", confirm.call_args.args[1])
 
+            base = b'[enabled]\n"base-mod" = true\n'
+            (game_dir / core.CONFIG_FILENAME).write_bytes(base)
+            (game_dir / core.INGAME_CONFIG_FILENAME).write_text(
+                core.INGAME_HEADER + sha256_bytes(base) + '\n[enabled]\n"base-mod" = true\n', encoding="utf-8",
+            )
+            self.assertTrue(core.saved_ingame_choices(game_dir)["base-mod"])
+
             def choose_archived_version(dialog):
                 body, = dialog.winfo_children()
                 controls = [widget for row in body.winfo_children() for widget in row.winfo_children()]
@@ -1415,9 +1422,14 @@ class TestTkUI(unittest.TestCase):
                 app.on_archived_mods()
             self.assertEqual(app._selected_mod().version, "2.0.0")
             self.assertFalse(app.mod_check_vars["base-mod"].get())
+            app.reload_mods(restore_ingame=True)
+            self.assertFalse(app.mod_check_vars["base-mod"].get())
             self.assertEqual(
                 {entry.mod.version for entry in ui_tk.library.list_archived(kit_dir, data_dir)}, {"1.0.0", "3.0.0"},
             )
+            core.atomic_write(game_dir / core.CONFIG_FILENAME, base)
+            app.reload_mods(restore_ingame=True)
+            self.assertTrue(app.mod_check_vars["base-mod"].get())
 
     def test_tk_dll_confirmation_actions_stay_visible_at_high_dpi(self):
         import tkinter as tk
