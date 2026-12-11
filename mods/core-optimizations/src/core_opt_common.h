@@ -71,6 +71,7 @@ inline void core_warn(const char* msg) {
 uint32_t init_grain_gpu_opt(const DtHostApi* api, const CpuFeatures& cpu);
 uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu);
 uint32_t init_shader_compile_opt(const DtHostApi* api);
+uint32_t init_tow_chain_opt(const DtHostApi* api, const CpuFeatures& cpu, GameBuild build, bool disabled);
 #endif
 
 } // namespace dt_core_opt

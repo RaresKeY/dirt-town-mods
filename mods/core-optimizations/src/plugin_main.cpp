@@ -1,7 +1,7 @@
 /* Dirt Town Core Optimizations — Standalone Runtime Plugin (core_optimizations.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Unified non-chain core GPU & CPU simulation pipeline optimizations:
+ * Core GPU & CPU simulation pipeline optimizations:
  *   1. Per-command-buffer GPU timestamp scope coalescing (collapses 170-440 grain
  *      and 12-80 ground EndQuery calls/tick down to 2/tick each, preserving F8 timers).
  *   2. Exact grain high-water tail-shrink + lowest-slot-first free-stack maintenance.
@@ -11,8 +11,7 @@
  *   6. Cached model part-name lookup (eliminates per-part strlen scans in buildDraws).
  *   7. Pre-reserved save serialization buffer (eliminates multi-MB realloc churn).
  *
- * Tow-chain solver hooks are intentionally excluded; pair with Tow-Chain Optimization
- * (tow-optimization) as the second optimization.
+ * Supported CPUs can also enable the build-specific tow-chain solver.
  */
 
 #include "core_opt_common.h"
@@ -209,6 +208,11 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return rc;
 
     rc = dt_core_opt::init_shader_compile_opt(api);
+    if (rc != DT_MOD_OK)
+        return rc;
+
+    rc = dt_core_opt::init_tow_chain_opt(
+        api, dt_core_opt::g_core_ctx.cpu, build, dt_core_opt::env_flag_disabled("DT_TOW_OPT"));
     if (rc != DT_MOD_OK)
         return rc;
 
