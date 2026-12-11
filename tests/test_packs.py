@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import struct
 import sys
 import tempfile
@@ -344,6 +344,129 @@ class TestPackExportInspectImport(unittest.TestCase):
             self.assertEqual(received.id, mod.id)
             self.assertEqual(received.source_format, mod.source_format)
             self.assertEqual((received.root_dir / "CustomHud.dll").read_bytes(), dll_bytes)
+
+    def test_authored_chainload_companions_round_trip_with_byte_based_trust(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            primary = _make_win64_dll(b"ModLoaderApi")
+            companion = _make_win64_dll(b"AUTHORED_COMPANION")
+            names = {
+                "payload/library.dll": "helpers/adapter.dll",
+                "payload/settings.ini": "mod_configs/adapter.ini",
+                "payload/ráster.png": "mods/my-adapter/ráster.png",
+            }
+            expected = {PurePosixPath(src): PurePosixPath(dst) for src, dst in names.items()}
+            declaration = json.dumps({"schema": 1, "id": "my-adapter", "companions": names}).encode()
+            contents = {
+                "Version.DLL": primary,
+                "dt-chainload.json": declaration,
+                "payload/library.dll": companion,
+                "payload/settings.ini": b"[preferences]\nfps = 60\n",
+                "payload/ráster.png": _PNG_1X1,
+                ".dt-pkg.json": b'{"id": "spoofed"}',
+            }
+            archive = root / "Renamed release.zip"
+            with zipfile.ZipFile(archive, "w") as out:
+                for name, data in contents.items():
+                    out.writestr(f"archive wrapper/{name}", data)
+            seen = []
+
+            def confirm(entries, override):
+                self.assertFalse(override)
+                seen.extend(entries)
+                return True
+
+            mod = core.import_mod_zip(archive, root / "sender", confirm_dlls=confirm)
+            self.assertEqual((mod.id, mod.kind, mod.source_format),
+                             ("my-adapter", "proxy_version", "chainload_adapter_v1"))
+            self.assertEqual(mod.deploy_meta["dll_rel"], "Version.DLL")
+            self.assertEqual(core.read_chainload_companions(mod.root_dir), ("my-adapter", expected))
+            self.assertEqual({entry.sha256 for entry in seen}, {sha256_bytes(primary), sha256_bytes(companion)})
+            self.assertTrue(all(entry.source == archive.name for entry in seen))
+
+            pack = root / "adapter.dtpack.zip"
+            packs.export_pack_zip(pack, "Adapter", [mod], [mod.id])
+            received, = packs.apply_pack_import(pack, root / "kit", root / "receiver").imported_mods
+            self.assertEqual((received.id, received.kind, received.source_format),
+                             (mod.id, mod.kind, mod.source_format))
+            self.assertEqual((received.root_dir / "dt-chainload.json").read_bytes(), declaration)
+            self.assertEqual(core.read_chainload_companions(received.root_dir), (received.id, expected))
+            self.assertEqual(packs.compute_mod_content_sha256(received.root_dir),
+                             packs.compute_mod_content_sha256(mod.root_dir))
+            changed = _make_win64_dll(b"CHANGED_COMPANION")
+            (received.root_dir / "payload/library.dll").write_bytes(changed)
+            with patch.object(core, "is_first_party_dll_digest", side_effect=lambda digest: digest == sha256_bytes(primary)):
+                entry, = core.collect_untrusted_dll_entries(enabled_mods=[received])
+            self.assertEqual((entry.filename, entry.classification, entry.sha256),
+                             ("helpers/adapter.dll", "Chainload DLL companion", sha256_bytes(changed)))
+
+    def test_authored_chainload_companion_manifests_reject_unsafe_paths_and_roles(self):
+        primary = _make_win64_dll(b"PRIMARY")
+        companion = _make_win64_dll(b"COMPANION")
+        default = {
+            "version.dll": primary,
+            "program.dll": companion,
+            "settings.ini": b"pens = 2",
+        }
+        cases = [
+            ("Noncanonical path", {"./program.dll": "lib.dll"}, {}),
+            ("Unsafe relative path", {"program.dll": "../lib.dll"}, {}),
+            ("Reserved chainload companion source", {".dt-pkg.json": "new.json"}, {}),
+            ("Protected chainload companion destination", {"program.dll": "dt_chainload_other.dll"}, {}),
+            ("Protected chainload companion destination", {"settings.ini": "dt_mods.toml.tmp"}, {}),
+            ("Protected chainload companion destination", {"settings.ini": "dt_mods/sample/settings.ini"}, {}),
+            ("must both be DLLs", {"settings.ini": "helper.dll"}, {}),
+            ("Unsupported chainload companion file type", {"tool.py": "tool.py"}, {"tool.py": b"pass"}),
+            ("Conflicting path", {"program.dll": "HELPERS/lib.dll", "settings.ini": "helpers/local.ini"}, {}),
+            ("Missing or unreadable chainload companion", {"missing.dll": "lib.dll"}, {}),
+            ("requires one root version.dll", {}, {"nested/Version.DLL": primary}),
+            ("requires one root version.dll", {}, {"winmm.dll": primary}),
+            ("cannot accompany mod.json", {}, {"mod.json": b"{}"}),
+            ("Not a valid PE binary", {"settings.dll": "load.dll"}, {"settings.dll": b"not a DLL"}),
+            ("cannot be the loader's own runtime host", {"extra.dll": "extra.dll"}, {
+                "extra.dll": _make_win64_dll(core.OWN_HOST_SIGNATURE)
+            }),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data = root / "data"
+            for message, companions, extra in cases:
+                with self.subTest(message=message, companions=companions):
+                    files = {**default, **extra, "dt-chainload.json": json.dumps({
+                        "schema": 1, "id": "my-adapter", "companions": companions
+                    }).encode()}
+                    with self.assertRaisesRegex(ValueError, message):
+                        _import_synthetic_zip(root, data, "invalid.zip", files)
+            with self.assertRaisesRegex(ValueError, "Duplicate fields"):
+                _import_synthetic_zip(root, data, "duplicate.zip", {
+                    **default,
+                    "dt-chainload.json": b'{"schema":1,"id":"my-adapter","companions":{"program.dll":"a.dll","program.dll":"b.dll"}}',
+                })
+            with self.assertRaisesRegex(ValueError, "small regular"):
+                _import_synthetic_zip(root, data, "oversized.zip", {
+                    **default, "dt-chainload.json": b" " * (core.MAX_CONFIG_BYTES + 1),
+                })
+            self.assertFalse((data / "mods" / "my-adapter").exists())
+
+    def test_authored_chainload_metadata_rejects_linked_companion_ancestry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod = _import_synthetic_zip(root, root / "data", "adapter.zip", {
+                "version.dll": _make_win64_dll(b"PRIMARY"),
+                "payload/library.dll": _make_win64_dll(b"COMPANION"),
+                "dt-chainload.json": json.dumps({
+                    "schema": 1, "id": "my-adapter", "companions": {"payload/library.dll": "library.dll"}
+                }).encode(),
+            })
+            original = mod.root_dir / "payload"
+            moved = mod.root_dir / "actual_payload"
+            original.rename(moved)
+            try:
+                original.symlink_to(moved, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"Cannot create directory link: {error}")
+            with self.assertRaisesRegex(ValueError, "Links and junctions"):
+                core.load_pkg_metadata(mod.root_dir)
 
     def test_coop_only_export_and_preset_share_code_roundtrip(self):
         with tempfile.TemporaryDirectory() as td:

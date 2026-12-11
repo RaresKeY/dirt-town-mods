@@ -73,6 +73,8 @@ LOADER_VERSION = "0.6.9"
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
 PKG_META_FILENAME = ".dt-pkg.json"
+CHAINLOAD_MANIFEST_FILENAME = "dt-chainload.json"
+CHAINLOAD_ADAPTER_SOURCE_FORMAT = "chainload_adapter_v1"
 PROFILES_FILENAME = "profiles.json"
 OVERLAY_ORDER_FILENAME = "overlay-order.json"
 TRUST_PREFS_FILENAME = "trust-prefs.json"
@@ -2201,7 +2203,7 @@ def _unmet_mod_requirements(
 def _unique_manifest_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = dict(pairs)
     if len(result) != len(pairs):
-        raise ValueError("Duplicate fields in native mod manifest")
+        raise ValueError("Duplicate fields in mod manifest")
     return result
 
 
@@ -2491,6 +2493,8 @@ def load_pkg_metadata(mod_dir: Path) -> ModPackage:
         raise ValueError(f"Invalid deploy_meta in {meta_path}")
     deploy_meta = dict(deploy_meta)
     source_format = str(raw.get("source_format", kind))
+    if source_format == CHAINLOAD_ADAPTER_SOURCE_FORMAT and kind != "proxy_version":
+        raise ValueError(f"Expected a version.dll proxy for the chainload descriptor in {meta_path}")
     if kind == "official":
         raw_fmt = deploy_meta.get("format")
         if isinstance(raw_fmt, bool) or raw_fmt not in OFFICIAL_MOD_FORMATS:
@@ -2507,6 +2511,18 @@ def load_pkg_metadata(mod_dir: Path) -> ModPackage:
     # Re-validate binary/path invariants on load so tampered staged packages are rejected.
     if kind in ("proxy_version", "proxy_winmm"):
         dll_rel = _safe_relpath(str(deploy_meta.get("dll_rel", "")))
+        if source_format == CHAINLOAD_ADAPTER_SOURCE_FORMAT:
+            adapter = read_chainload_companions(mod_dir)
+            if (adapter is None or adapter[0] != mod_id
+                    or len(dll_rel.parts) != 1 or dll_rel.name.casefold() != HOST_DLL_NAME):
+                raise ValueError(f"Chainload descriptor does not match package metadata in {meta_path}")
+            _chainload_companion_source_info(mod_dir, dll_rel)
+            for source in adapter[1]:
+                if source.suffix.casefold() == ".dll":
+                    companion = mod_dir / source
+                    verify_win64_dll(companion)
+                    if is_our_runtime_host_dll(companion):
+                        raise ValueError(f"A chainload companion cannot be the loader's own runtime host: {source}")
         dll_path = (mod_dir / dll_rel).resolve()
         if not dll_path.is_relative_to(mod_root_resolved):
             raise ValueError(f"Unsafe proxy DLL path in {meta_path}")
@@ -3137,17 +3153,22 @@ def _classify_and_normalize_staged(
     fallback_name = (wrapper_hint or zip_stem or "Imported Mod").replace("_", " ").strip()
 
     # 3. Foreign version.dll proxy (no mod.json).
+    adapter = read_chainload_companions(staged)
+    if adapter is not None:
+        primary_dlls = lower_by_name.get(HOST_DLL_NAME, ())
+        if len(primary_dlls) != 1 or len(primary_dlls[0].parts) != 1 or has_winmm_dll:
+            raise ValueError(f"{CHAINLOAD_MANIFEST_FILENAME} requires one root {HOST_DLL_NAME} and no second proxy")
     if has_version_dll:
         ver_rel = sorted(lower_by_name[HOST_DLL_NAME], key=lambda p: (len(p.parts), p.as_posix()))[0]
         ver_path = staged / ver_rel
         verify_win64_dll(ver_path)
         foreign_kind, ver_marker = _inspect_foreign_host_dll(ver_path)
-        if foreign_kind == "own-runtime-host":
+        if foreign_kind == "own-runtime-host" or (adapter is not None and is_our_runtime_host_dll(ver_path)):
             raise ValueError(
                 f"This {HOST_DLL_NAME} is Dirt Town Native Mod Loader's own runtime host and is deployed "
                 "automatically; do not import or chainload it as a third-party mod."
             )
-        mod_id = _slugify_id(wrapper_hint or zip_stem, fallback="proxy-version")
+        mod_id = adapter[0] if adapter is not None else _slugify_id(wrapper_hint or zip_stem, fallback="proxy-version")
         name = fallback_name
         if foreign_kind == "modloader-api" and not wrapper_hint and mod_id in ("version", "proxy-version"):
             name = "Community Mod Loader (version.dll)"
@@ -3164,7 +3185,7 @@ def _classify_and_normalize_staged(
             "summary": summary,
             "author": "",
             "kind": "proxy_version",
-            "source_format": "proxy_version_dll",
+            "source_format": CHAINLOAD_ADAPTER_SOURCE_FORMAT if adapter is not None else "proxy_version_dll",
             "default_priority": 65,
             "requires": [],
             "conflicts": [],
@@ -3620,6 +3641,9 @@ def import_mod_zip(
                         raise ValueError(f"Archive checksum mismatch for {rel_name}")
 
             is_native = (staged / "mod.json").is_file()
+            adapters = [rel for rel in staged_rels if rel.name.casefold() == CHAINLOAD_MANIFEST_FILENAME]
+            if adapters and (is_native or adapters != [PurePosixPath(CHAINLOAD_MANIFEST_FILENAME)]):
+                raise ValueError(f"{CHAINLOAD_MANIFEST_FILENAME} must be at the package root and cannot accompany mod.json")
             chainload_entry = None
             if _loose_dll:
                 chainload_entry = _normalize_chainload_override(
@@ -3692,6 +3716,115 @@ def _local_source_name(name: str) -> str:
             or any(ord(char) < 32 or char in '<>:"/\\|?*' for char in name)):
         raise ValueError(f"Unsafe import name: {name!r}")
     return name
+
+
+def _chainload_companion_path(raw: object) -> PurePosixPath:
+    if not isinstance(raw, str):
+        raise ValueError(f"Expected a relative path in {CHAINLOAD_MANIFEST_FILENAME}")
+    try:
+        raw.encode("utf-8")
+    except UnicodeError as error:
+        raise ValueError(f"Invalid UTF-8 path in {CHAINLOAD_MANIFEST_FILENAME}") from error
+    relative = _safe_relpath(raw)
+    if relative.as_posix() != raw:
+        raise ValueError(f"Noncanonical path in {CHAINLOAD_MANIFEST_FILENAME}: {raw!r}")
+    for part in relative.parts:
+        _local_source_name(part)
+    return relative
+
+
+def _chainload_companion_source_info(root: Path, relative: PurePosixPath) -> os.stat_result:
+    try:
+        for parent in reversed(relative.parents):
+            if not stat.S_ISDIR(_local_source_info(root / parent).st_mode):
+                raise ValueError(f"Expected an ordinary companion directory: {parent}")
+        info = _local_source_info(root / relative)
+    except OSError as error:
+        raise ValueError(f"Missing or unreadable chainload companion: {relative}") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Expected a regular chainload companion file: {relative}")
+    return info
+
+
+def _check_chainload_companion_aliases(paths: Collection[PurePosixPath]) -> None:
+    seen: dict[str, PurePosixPath] = {}
+    files: set[str] = set()
+    for relative in paths:
+        for parent in relative.parents:
+            key = parent.as_posix().casefold()
+            if key in files or seen.setdefault(key, parent) != parent:
+                raise ValueError(f"Conflicting path in {CHAINLOAD_MANIFEST_FILENAME}: {relative}")
+        key = relative.as_posix().casefold()
+        if key in seen:
+            raise ValueError(f"Conflicting path in {CHAINLOAD_MANIFEST_FILENAME}: {relative}")
+        seen[key] = relative
+        files.add(key)
+
+
+def read_chainload_companions(root: Path) -> tuple[str, dict[PurePosixPath, PurePosixPath]] | None:
+    """Read an authored chainload descriptor and its package-relative to game-relative file map."""
+    descriptor = root / CHAINLOAD_MANIFEST_FILENAME
+    try:
+        info = _local_source_info(descriptor)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CONFIG_BYTES:
+        raise ValueError(f"Expected a small regular {CHAINLOAD_MANIFEST_FILENAME} file")
+    if not stat.S_ISDIR(_local_source_info(root).st_mode):
+        raise ValueError(f"Expected an ordinary chainload package directory: {root}")
+    with descriptor.open("rb") as stream:
+        contents = stream.read(MAX_CONFIG_BYTES + 1)
+    if len(contents) > MAX_CONFIG_BYTES:
+        raise ValueError(f"{CHAINLOAD_MANIFEST_FILENAME} exceeds its size limit")
+    try:
+        raw = json.loads(contents.decode("utf-8"), object_pairs_hook=_unique_manifest_members)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"Invalid {CHAINLOAD_MANIFEST_FILENAME}: {error}") from error
+    if (not isinstance(raw, dict) or set(raw) != {"schema", "id", "companions"}
+            or type(raw["schema"]) is not int or raw["schema"] != 1):
+        raise ValueError(f"Expected schema 1 with id and companions in {CHAINLOAD_MANIFEST_FILENAME}")
+    mod_id = raw["id"]
+    entries = raw["companions"]
+    if not isinstance(mod_id, str) or not ID_PATTERN.fullmatch(mod_id):
+        raise ValueError(f"Invalid id in {CHAINLOAD_MANIFEST_FILENAME}: {mod_id!r}")
+    _local_source_name(mod_id)
+    if not isinstance(entries, dict) or len(entries) > MAX_IMPORT_FILES:
+        raise ValueError(f"Expected a bounded companion file map in {CHAINLOAD_MANIFEST_FILENAME}")
+
+    metadata_files = {CHAINLOAD_MANIFEST_FILENAME, PKG_META_FILENAME, "sha256sums", "mod.json"}
+    reserved_names = _PROTECTED_GAME_FILES | metadata_files | {WINMM_DLL_NAME, PRESERVED_FOREIGN_WINMM_NAME}
+    loader_files = {
+        STATE_FILENAME, CONFIG_FILENAME, INGAME_CONFIG_FILENAME, MATERIALS_CONFIG_FILENAME,
+        HEAVY_SHADERS_CONFIG_FILENAME, VISUAL_OVERHAUL_CONFIG_FILENAME, FLOWING_WATER_CONFIG_FILENAME,
+        VEHICLE_OPT_CONFIG_FILENAME, LOG_FILENAME, EXE_HASH_CACHE_FILENAME,
+    }
+    excluded_extensions = (FORBIDDEN_ASSET_EXTENSIONS - {".dll", ".dxil"}) | _TOOL_EXEC_EXTENSIONS | {".lnk", ".url", ".command"}
+    companions: dict[PurePosixPath, PurePosixPath] = {}
+    total_bytes = 0
+    for raw_source, raw_target in entries.items():
+        source = _chainload_companion_path(raw_source)
+        target = _chainload_companion_path(raw_target)
+        source_parts = tuple(part.casefold() for part in source.parts)
+        if source.name.casefold() in reserved_names or source_parts[0] == "media" or "__pycache__" in source_parts:
+            raise ValueError(f"Reserved chainload companion source: {source}")
+        target_name = target.name.casefold()
+        target_suffix = target.suffix.casefold()
+        if (target_name in reserved_names or target.parts[0].casefold() in {NATIVE_ISOLATED_MODS_DIR, OVERLAYS_DIR_NAME}
+                or (len(target.parts) == 1 and target_name.removesuffix(".tmp") in loader_files)
+                or (target_name.startswith("dt_chainload_") and target_suffix == ".dll")):
+            raise ValueError(f"Protected chainload companion destination: {target}")
+        source_suffix = source.suffix.casefold()
+        if source_suffix in excluded_extensions or target_suffix in excluded_extensions:
+            raise ValueError(f"Unsupported chainload companion file type: {source} -> {target}")
+        if (source_suffix == ".dll") != (target_suffix == ".dll"):
+            raise ValueError(f"Chainload companion source and destination must both be DLLs: {source} -> {target}")
+        companions[source] = target
+        total_bytes += _chainload_companion_source_info(root, source).st_size
+        if total_bytes > MAX_IMPORT_BYTES:
+            raise ValueError("Chainload companions exceed the total size limit")
+    _check_chainload_companion_aliases(companions.keys())
+    _check_chainload_companion_aliases(companions.values())
+    return mod_id, companions
 
 
 def _archive_reader_command() -> list[str]:
@@ -8334,6 +8467,17 @@ def collect_untrusted_dll_entries(
                         source=f"Mod: {mod.name} ({mod.id})",
                         sha256=digest,
                     ))
+                if mod.source_format == CHAINLOAD_ADAPTER_SOURCE_FORMAT:
+                    adapter = read_chainload_companions(mod.root_dir)
+                    if adapter is not None and adapter[0] == mod.id:
+                        for source, target in adapter[1].items():
+                            if source.suffix.casefold() == ".dll":
+                                collected.append(UntrustedDllEntry(
+                                    filename=target.as_posix(),
+                                    classification="Chainload DLL companion",
+                                    source=f"Mod: {mod.name} ({mod.id})",
+                                    sha256=sha256_file(mod.root_dir / source),
+                                ))
             except (OSError, ValueError):
                 continue
         elif mod.kind == "proxy_winmm":
