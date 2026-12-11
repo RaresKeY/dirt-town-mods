@@ -239,6 +239,7 @@ class TestOpenGuiForwarding(unittest.TestCase):
                     status="version_mismatch",
                     local_version="1.0.0",
                     local_sha256="c" * 64,
+                    local_revision_sha256="",
                     local_from_kit=False,
                     overwrite_risk=True,
                     contains_dll=True,
@@ -249,6 +250,7 @@ class TestOpenGuiForwarding(unittest.TestCase):
                     status="missing",
                     local_version=None,
                     local_sha256=None,
+                    local_revision_sha256="",
                     local_from_kit=False,
                     overwrite_risk=False,
                     contains_dll=False,
@@ -284,6 +286,7 @@ class TestOpenGuiForwarding(unittest.TestCase):
         self.assertEqual(decoded["config_count"], 1)
         self.assertEqual(decoded["mods"][0]["status"], "version_mismatch")
         self.assertTrue(decoded["mods"][0]["contains_dll"])
+        self.assertEqual(decoded["mods"][0]["local_revision_sha256"], "")
         self.assertEqual(decoded["mods"][1]["source_hint"], "https://example.invalid/quarry-map")
 
 

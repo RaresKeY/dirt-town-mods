@@ -39,7 +39,8 @@ package paths. `profile retain <mod-id>` captures the active package. Pass
 `--archive <path>` to capture one of its archived copies. The snapshot keeps
 the full package and local edits in the loader's `mod-revisions/` directory.
 Identical snapshots share a digest. Two packages with the same version label
-can have different digests.
+can have different digests. Removing a copy from the ordinary library leaves
+retained snapshots available to profiles that pin them.
 
 Use `profile pin <name> <mod-id> <sha256>` for a profile's default revision.
 Add `--build <Steam-build-id>` to override it for a stock executable identified
@@ -49,6 +50,8 @@ no override and follow the active library copy when the mod has neither pin.
 Saving ordinary profile selections preserves its pins.
 Supply `--game` when inspecting hooks or exporting a profile with build
 overrides so those commands use the same revision as Apply.
+The Qt and Tk loaders use the pins when you select that saved profile. Use
+the CLI to create and clear pins.
 
 Apply verifies the selected snapshot, checks its compatibility, and records
 its digest in the deployment receipt. A changed, missing, or incompatible
@@ -58,3 +61,8 @@ available and compatible. Edit configurations in the deployed game or
 profile, or edit a library copy and retain it as another revision.
 When a replacement native package drops a file, Apply removes it if the
 previous receipt identifies it and its file fingerprint still matches.
+
+If the active copy differs from a pack, preset, or share code, import can pin
+a retained package that uniquely matches its content checksum. An ambiguous
+match is reported for review. Replacing a saved profile through pack import
+replaces its revision choices as well.

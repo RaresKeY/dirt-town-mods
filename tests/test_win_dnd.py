@@ -488,7 +488,7 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
             "loader/deployment_journal.py",
             "loader/install_inventory.py", "loader/library.py", "loader/package_check.py",
             "loader/archive_reader.py", "loader/native-hook-catalog.json", "loader/native_hooks.py",
-            "loader/save_sets.py", "loader/updates.py", "loader/win_dnd.py",
+            "loader/revisions.py", "loader/save_sets.py", "loader/updates.py", "loader/win_dnd.py",
             *(f"loader/{manifest}" for _, manifest in KNOWN_STOCK_BUILDS.values()),
         }
 

@@ -301,8 +301,8 @@ refusing a loadout with no surviving mod or chainload.
   dependency. [Versioned dependencies](#versioned-dependencies)
 - [x] Add a declarative way to require a registered service version.
   [Native service requirements](#native-service-requirements)
-- [ ] Look into keeping multiple versions of a mod installed and choosing the
-  right one per profile and game build.
+- [x] Retain exact package revisions and select them per profile and verified
+  game build. [Exact package revisions](mod-library.md#exact-package-revisions-in-profiles)
 - [x] Extend conflict reporting to verified native hook overlaps. [Native hook overlap report](#native-hook-overlap-report)
 - [x] Roll back a failed Apply with game and profile before-images.
 - [x] Preview the last applied loadout after a game update and stage it with

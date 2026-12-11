@@ -275,6 +275,7 @@ def _pack_inspection_to_dict(insp: Any) -> dict[str, Any]:
             "status": mi.status,
             "local_version": mi.local_version,
             "local_sha256": mi.local_sha256,
+            "local_revision_sha256": mi.local_revision_sha256,
             "local_from_kit": bool(mi.local_from_kit),
             "overwrite_risk": bool(mi.overwrite_risk),
             "bundled_bytes": int(mi.bundled_bytes),

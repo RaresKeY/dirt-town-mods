@@ -131,10 +131,19 @@ class TestProfileRevisions(unittest.TestCase):
         self.assertEqual(plan.safe_ids, (package.id,))
         self.assertEqual(plan.revision_pins, ((package.id, digest),))
 
-        (retained.root_dir / "retained.dll").write_bytes(b"modified retained bytes")
+        retained_dll = retained.root_dir / "retained.dll"
+        original = retained_dll.read_bytes()
+        retained_dll.write_bytes(b"modified retained bytes")
         blocked = core.inspect_loadout_recovery(self.game, [active, recent], LOADER_DIR, data_dir=self.data)
         self.assertEqual(blocked.safe_ids, ())
         self.assertIn("Pinned revision unavailable", core.format_loadout_recovery(blocked))
+
+        retained_dll.write_bytes(original)
+        self._cli("apply", "--without-recent", "--game", str(self.game), "--skip-depot-verify", "--no-save-backup")
+        receipt = json.loads((self.game / core.STATE_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(receipt["mod_revisions"], {package.id: digest})
+        self.assertEqual((self.game / "mods/vehicle/retained.dll").read_bytes(), original)
+        self.assertFalse((self.game / "mods/recent").exists())
 
     def _apply(self, mods, expected):
         return core.deploy_to_steam(self.game, mods, self.kit, self.data, LOADER_DIR, verify_depot=False,
