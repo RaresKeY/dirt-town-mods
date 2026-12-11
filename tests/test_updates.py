@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import nullcontext, redirect_stdout
 from io import BytesIO, StringIO, TextIOWrapper
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import tempfile
 import unittest
 from unittest.mock import call, patch
@@ -73,11 +73,70 @@ class TestUpdatePreview(unittest.TestCase):
             self.assertEqual(core.discover_mods(kit, data)[0].version, "1.9.0")
             self.assertEqual(sorted(p.name for p in game.iterdir()), ["dirttown.exe"])
 
+    def test_extracted_standalone_mod_folder_previews_through_cli_without_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, source = root / "data", root / "extracted"
+            previous, candidate = root / "previous.zip", root / "update.zip"
+            write_zip(previous, plugin_entries("1.0.0", "a" * 64))
+            core.import_mod_zip(previous, data)
+            write_zip(candidate, plugin_entries("1.0.1", "a" * 64))
+            with zipfile.ZipFile(candidate) as archive:
+                archive.extractall(source)
+            source_bytes = {path.name: path.read_bytes() for path in source.iterdir()}
+            output = StringIO()
+            with (patch.object(core, "can_import_direct_archives", return_value=False),
+                  patch.object(core, "open_mod_archive_as_zip") as open_archive,
+                  redirect_stdout(output)):
+                result = main.main(["--kit", str(root), "--data", str(data), "updates", str(source)])
+            self.assertEqual(result, 0)
+            open_archive.assert_not_called()
+            self.assertIn("Provided mod checksums checked", output.getvalue())
+            self.assertIn("1.0.0 → 1.0.1 (newer)", output.getvalue())
+            self.assertEqual({path.name: path.read_bytes() for path in source.iterdir()}, source_bytes)
+            self.assertEqual(core.discover_mods(root, data)[0].version, "1.0.0")
+
+    def test_extracted_dtml_folder_uses_standalone_validation_before_mod_collection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, data = root / "dtml-update", root / "data"
+            updater = PurePosixPath("mods/mod_loader/loader/version.dll")
+            (source / updater).parent.mkdir(parents=True)
+            dll = make_synthetic_win64_dll(b"DTML fixture")
+            (source / "version.dll").write_bytes(dll)
+            (source / updater).write_bytes(dll)
+            digest = sha256_bytes(dll)
+            with (patch.object(core, "_DTML_240_DLL_SHA256", digest),
+                  patch.object(core, "_DTML_240_COMPANIONS", {updater: digest})):
+                report = preview_updates(source, root, data, LOADER_DIR)
+                self.assertIn("Dirt Town Mod Loader (DTML) (dtml-update) · Not in library → 2.4.0", report)
+                self.assertEqual((source / updater).read_bytes(), dll)
+                (source / updater).write_bytes(b"damaged copy")
+                with self.assertRaisesRegex(ValueError, "DTML 2.4.0 companion .* is missing, unsafe, or changed"):
+                    preview_updates(source, root, data, LOADER_DIR)
+            self.assertFalse(data.exists())
+
+    def test_extracted_folder_reports_malformed_root_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, data = root / "extracted", root / "data"
+            (source / "mods").mkdir(parents=True)
+            manifest = source / "mod.json"
+            manifest.write_text('{"schema": 1}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unsupported mod.json schema 1"):
+                preview_updates(source, root, data, LOADER_DIR)
+            manifest.unlink()
+            manifest.mkdir()
+            with self.assertRaisesRegex(ValueError, "Missing or non-regular file.*mod.json"):
+                preview_updates(source, root, data, LOADER_DIR)
+            self.assertFalse(data.exists())
+
     def test_downloads_scan_ignores_partial_files_and_reports_bad_zips(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "unfinished.zip.part").write_bytes(b"download in progress")
             (root / "invalid.zip").write_bytes(b"not a zip")
+            (root / "version.dll").write_bytes(b"unrelated download")
             write_zip(root / "example.zip", plugin_entries("0.2.0", "a" * 64))
             destination = root / "data"
             output = StringIO()

@@ -20,6 +20,7 @@ from verify import sha256_file, verify_win64_dll
 _LOADER = "loader/main.py"
 _RUNTIME = "runtime/version.dll"
 _RECEIPT = "SHA256SUMS"
+_MOD_FOLDER_MARKERS = ("mod.json", "mod.toml", core.CHAINLOAD_MANIFEST_FILENAME, core.PKG_META_FILENAME)
 _MAX_FILES = 8192
 _MAX_BYTES = 2 << 30
 _MAX_ARCHIVES = 128
@@ -212,6 +213,16 @@ def _candidate_mods(root: Path) -> tuple[list[core.ModPackage], set[str]]:
     return mods, files
 
 
+def _standalone_folder_marker(source: Path) -> str | None:
+    for name in _MOD_FOLDER_MARKERS:
+        if os.path.lexists(source / name):
+            return name
+    if (os.path.lexists(source / core.HOST_DLL_NAME)
+            and os.path.lexists(source / core._DTML_COMPANION_ROOT)):
+        return core.HOST_DLL_NAME
+    return None
+
+
 def _version(text: str) -> tuple[int, ...] | None:
     match = _NUMERIC_VERSION.fullmatch(text)
     return tuple(int(item) for item in (match[1].split(".") + ["0"] * 4)[:4]) if match else None
@@ -303,11 +314,17 @@ def _archive_lines(
                 _stage_bundle(archive, entries, scratch)
                 return _bundle_lines(scratch, installed, kit_dir, loader_dir, game_dir, set(entries) - {_RECEIPT})
         mod = core.import_mod_zip(zip_source, scratch, _source_name=source.name)
-        checked = (mod.root_dir / _RECEIPT).is_file()
-        return [
-            "Provided mod checksums checked" if checked else "No mod checksums supplied",
-            *_mod_lines([mod], installed, game_dir, loader_dir),
-        ]
+        return _imported_mod_lines(mod, installed, loader_dir, game_dir)
+
+
+def _imported_mod_lines(
+    mod: core.ModPackage, installed: dict[str, core.ModPackage], loader_dir: Path, game_dir: Path | None,
+) -> list[str]:
+    checked = (mod.root_dir / _RECEIPT).is_file()
+    return [
+        "Provided mod checksums checked" if checked else "No mod checksums supplied",
+        *_mod_lines([mod], installed, game_dir, loader_dir),
+    ]
 
 
 def preview_updates(
@@ -321,6 +338,11 @@ def preview_updates(
     if source.is_dir() and ((source / _LOADER).is_file() or (source / _RUNTIME).is_file()):
         sums = _validate_directory_receipt(source)
         lines.extend(_bundle_lines(source, installed, kit_dir, loader_dir, game_dir, set(sums)))
+    elif source.is_dir() and (marker := _standalone_folder_marker(source)) is not None:
+        _directory_member(source, marker)
+        with tempfile.TemporaryDirectory(prefix="dt-update-preview-") as tmp:
+            mod = core.import_mod_source(source, Path(tmp))
+            lines.extend(_imported_mod_lines(mod, installed, loader_dir, game_dir))
     elif source.is_dir() and (source.name.lower() == "mods" or (source / "mods").is_dir()):
         root = source if source.name.lower() == "mods" else source / "mods"
         mods, _ = _candidate_mods(root)

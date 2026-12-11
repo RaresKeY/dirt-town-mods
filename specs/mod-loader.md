@@ -806,7 +806,9 @@ run on an unrecognized build, use **Uninstall (Vanilla)** for that installation.
 page on request and previews a local mod archive, bundle ZIP, or directory.
 Use **Scan Downloads** or choose a different directory to inspect completed
 ZIPs and, on Linux with direct import available, `.7z` and `.rar` archives.
-A directory can also be an extracted bundle or its `mods/` folder.
+Choose the extracted standalone mod folder when a compressed format requires
+manual extraction. A directory can also be an extracted bundle or its `mods/`
+folder.
 The offline CLI equivalent is `updates [SOURCE] [--game GAME]`.
 
 Update previews show matching library versions, changed content, game build
