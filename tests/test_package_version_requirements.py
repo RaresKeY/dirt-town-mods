@@ -1,4 +1,4 @@
-"""Headless author checks for versioned mod dependencies."""
+"""Headless author checks for mod dependency constraints."""
 
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
@@ -19,10 +19,11 @@ import main as cli
 import package_check
 
 
-def _package(mod_id, *, requires=(), floors=()):
+def _package(mod_id, *, requires=(), floors=(), provides_services=(), requires_services=()):
     return SimpleNamespace(
         id=mod_id, name=mod_id.title(), version="1.0.0", kind="plugin",
         requires=requires, requires_versions=floors, conflicts=(), providers=(),
+        provides_services=provides_services, requires_services=requires_services,
         is_native=True, supported_builds=(), steam_build_id="", steam_app_id="5275590",
     )
 
@@ -90,6 +91,35 @@ class TestPackageVersionRequirements(unittest.TestCase):
         self.assertTrue(any(message.startswith("Dependency cycle: ") for message in report["errors"]))
         self.label.assert_any_call(provider, "shared", shared)
         self.assertEqual(self.check_builds.call_args.args[0], [self.consumer, provider, shared])
+
+    def test_service_advertisements_and_requirements_in_text_and_json(self):
+        consumer = _package(
+            "consumer", requires=("dep",), provides_services=(("dt.consumer", 3),),
+            requires_services=(("dep", "dt.input", 2),),
+        )
+        provider = _package("dep", provides_services=(("dt.input", 2),))
+        self.import_package.side_effect = (consumer, provider, consumer, provider)
+        code, output, error = self._invoke("--dependency", "dep.zip", "--json")
+        self.assertEqual((code, error), (0, ""))
+        report = json.loads(output)
+        self.assertEqual(report["provides_services"], [["dt.consumer", 3]])
+        self.assertEqual(report["requires_services"], [["dep", "dt.input", 2]])
+        code, output, error = self._invoke("--dependency", "dep.zip")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("Advertises native service dt.consumer v3.", output)
+        self.assertIn("Requires native service dt.input v2 or later from dep.", output)
+
+    def test_reports_the_shared_service_requirement_failure(self):
+        consumer = _package("consumer", requires=("dep",), requires_services=(("dep", "dt.input", 2),))
+        provider = _package("dep", provides_services=(("dt.input", 1),))
+        self.import_package.side_effect = (consumer, provider)
+        self.label.return_value = "dep (dt.input >= 2, advertised 1)"
+        code, output, error = self._invoke("--dependency", "dep.zip", "--json")
+        self.assertEqual((code, error), (1, ""))
+        self.label.assert_called_once_with(consumer, "dep", provider)
+        self.assertEqual(json.loads(output)["errors"], [
+            "consumer requires dep (dt.input >= 2, advertised 1). Supply a compatible package with --dependency.",
+        ])
 
 
 if __name__ == "__main__":

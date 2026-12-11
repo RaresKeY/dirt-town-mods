@@ -31,6 +31,8 @@ class PackageCheck:
     kind: str = ""
     requires: tuple[str, ...] = ()
     requires_versions: tuple[tuple[str, str], ...] = ()
+    provides_services: tuple[tuple[str, int], ...] = ()
+    requires_services: tuple[tuple[str, str, int], ...] = ()
     providers: list[str] = field(default_factory=list)
     untrusted_dlls: list[core.UntrustedDllEntry] = field(default_factory=list)
     builds: list[BuildCheck] = field(default_factory=list)
@@ -152,6 +154,8 @@ def check_package(
         report.version, report.kind = primary.version, primary.kind
         report.requires = primary.requires
         report.requires_versions = primary.requires_versions
+        report.provides_services = primary.provides_services
+        report.requires_services = primary.requires_services
         selected = _required_packages(primary, packages, report.errors)
         report.providers = [
             f"{mod.id}: {provider.filename} ({'required' if provider.required else 'optional'}, SHA-256 {provider.sha256})"

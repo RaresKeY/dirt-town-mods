@@ -940,6 +940,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     floors = dict(report.requires_versions)
                     requirements = [f"{dep} >= {floors[dep]}" if dep in floors else dep for dep in report.requires]
                     print(f"Requires {', '.join(requirements)}.")
+                for service, version in report.provides_services:
+                    print(f"Advertises native service {service} v{version}.")
+                for provider, service, minimum in report.requires_services:
+                    print(f"Requires native service {service} v{minimum} or later from {provider}.")
                 _print_cli_trust_warnings(report.untrusted_dlls, "Package check")
                 for provider in report.providers:
                     print(f"External provider • {provider}")
