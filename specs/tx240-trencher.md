@@ -51,14 +51,21 @@ the two older builds. [TX240 listing and requirements](https://www.nexusmods.com
 · [Nexus discussion](https://www.nexusmods.com/dirttown/mods/156?tab=posts)
 · [v0.6.4 source](https://github.com/RaresKeY/dirt-town-mods/tree/v0.6.4)
 
+The retained v0.6.4 packaging run on `27290801` completed host bootstrap
+and registered `dt_trencher_tx240` with Vehicle Framework. The TX240 and
+Vehicle Framework DLLs on that copied installation match the checksummed
+v0.6.4 archives. The card uses Vehicle Framework's safe spawn pad search.
+Disassembly of the v0.6.4 Framework DLL confirms that its Staging terrain
+call passes four arguments. The Framework DLL in v0.6.6 and v0.6.9 supplies
+the writable terrain normal buffer as the fifth argument. The player's
+loaded DLL hashes and crash stack remain unknown.
+
 - [ ] **Reproduce the card click and verify the later Staging fixes.** On a
   copied `27290801` profile, compare the reported TX240 revision with a matched
   `0.6.4` runtime and Vehicle Framework set, then with a matched newer set.
-  Confirm the loaded build, DLL hashes, pack registration, and crash stack.
-  The card click calls the safe spawn pad search with the terrain query.
-  `v0.6.6` includes the Staging terrain normal output fix in that path.
-  Check whether the crash matches that call before attributing the report to
-  it. Verify spawn, recall, and stow with TX240 and Vehicle Framework alone,
+  Confirm the loaded build, DLL hashes, and crash stack, then compare the
+  fault with the spawn pad terrain call. Verify spawn, recall, and stow with
+  TX240 and Vehicle Framework alone,
   then add Asset and TOML Overlay, Core Optimizations, and Temporal FSR one
   at a time. Repeat the card path on Public `27184849`.
   [Vehicle Framework](https://www.nexusmods.com/dirttown/mods/128)
@@ -71,8 +78,8 @@ the two older builds. [TX240 listing and requirements](https://www.nexusmods.com
   and required package revisions with the usable combinations.
   [Small Loop Works runtime and desktop loader](https://www.nexusmods.com/dirttown/mods/77)
 - [ ] **Check TX240 discovery in the F10 spawner.** Record which loader owns
-  F10 in the reproduction. Vehicle Framework draws its own board card
-  and registers the pack in `dt.vehicle_framework`. Verify whether the
+  F10 in the reproduction. TX240 calls `register_vehicle_pack` through
+  `dt.vehicle_framework`, which provides its Forward Station card. Verify whether the
   DTML spawner can see that registration and assess a catalog bridge if
   the two catalogs need to share entries.
   [DTML and community mod compatibility](mod-loader.md#dtml-and-community-mod-compatibility)
