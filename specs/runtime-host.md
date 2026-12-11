@@ -55,7 +55,13 @@ The ABI v1 optional tail exposes `read_mod_choice(index, out)`, `save_mod_choice
 Check `struct_size` / `DT_HOST_HAS_FIELD` before using these callbacks.
 The host owns the installed mod list and validates the complete checkbox selection
 against symmetric manifest conflicts (`DT_MOD_ERR_CONFLICT = 4`) and missing required
-dependencies (`DT_MOD_ERR_MISSING_REQUIREMENT = 9`). The saved selection lives in `dt_mods.ingame.toml`
+dependencies (`DT_MOD_ERR_MISSING_REQUIREMENT = 9`). A `requires_versions` minimum
+is evaluated on the corresponding hard dependency during planning, in-game
+selection validation and initialization. A provider with an absent or
+unparseable version cannot satisfy a minimum. The manifest field does not
+change the `DtHostApi` ABI. [Manifest version rules](mod-loader.md#versioned-dependencies)
+
+The saved selection lives in `dt_mods.ingame.toml`
 (both `[enabled]` and optional `[chainload]` overrides) and is linked to the SHA-256 of the desktop
 configuration (if `dt_mods.toml` could not be read at startup, in-game choice saving fails safely with
 `DT_MOD_ERR_STALE_CONFIGURATION` instead of writing an empty hash).

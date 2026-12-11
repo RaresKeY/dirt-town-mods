@@ -1,0 +1,111 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tests.test_loader import LOADER_DIR, make_synthetic_win64_dll
+
+import core
+
+
+class TestVersionedDependencies(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.game = self.root / "game"
+        self.data = self.root / "data"
+        self.kit = self.root / "kit"
+        self.game.mkdir()
+        (self.kit / "runtime").mkdir(parents=True)
+        (self.kit / "runtime/version.dll").write_bytes(make_synthetic_win64_dll(core.OWN_HOST_SIGNATURE))
+        stock = self.game / "dirttown.exe"
+        stock.write_bytes(b"synthetic exe")
+        self.digest = core.sha256_file(stock)
+        stock_profiles = patch.object(core, "KNOWN_STOCK_BUILDS", {self.digest: ("27184849", "unused")})
+        stock_profiles.start()
+        self.addCleanup(stock_profiles.stop)
+
+    def _manifest(self, mod_id, **entries):
+        folder = self.root / "packages" / mod_id
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "native.dll").write_bytes(make_synthetic_win64_dll(mod_id.encode("ascii")))
+        manifest = {"schema": 2, "id": mod_id, "name": mod_id, "steam_app_id": "5275590",
+                    "steam_build_id": "27184849", "stock_exe_sha256": self.digest,
+                    "plugin": {"dll": "native.dll", "abi_version": 1}, **entries}
+        path = folder / "mod.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return path
+
+    def _mod(self, mod_id, **entries):
+        return core.load_mod_manifest(self._manifest(mod_id, **entries).parent)
+
+    def _apply(self, mods):
+        return core.deploy_to_steam(self.game, mods, self.kit, self.data, LOADER_DIR,
+                                    verify_depot=False, backup_saves=False)
+
+    def test_minimum_blocks_apply_recovery_and_checkbox_without_enabling_incompatible_provider(self):
+        old = self._mod("framework", version="0.8.9")
+        child = self._mod("toolkit", requires=["framework"], requires_versions={"framework": "0.9.0"})
+        user = self._mod("machine", requires=["toolkit"])
+        active = [old, child, user]
+
+        with self.assertRaisesRegex(ValueError, r"framework >= 0\.9\.0 \(found 0\.8\.9\)"):
+            self._apply(active)
+        self.assertEqual({path.name for path in self.game.iterdir()}, {"dirttown.exe"})
+        checked, notes = core.reconcile_mod_selection(active, {"machine"}, "machine", True)
+        self.assertFalse(checked)
+        self.assertIn("framework >= 0.9.0 (found 0.8.9)", notes[0])
+        self.assertEqual(core.reconcile_mod_selection(active, {mod.id for mod in active})[0], {"framework"})
+
+        compatibility = {row.mod_id: row for row in core.mod_build_compatibility(active, self.digest, "27184849", None)}
+        self.assertIn("found 0.8.9", compatibility[child.id].detail)
+        self.assertTrue(compatibility[child.id].excluded)
+        self.assertTrue(compatibility[user.id].excluded)
+
+        exact = self._mod("framework", version="0.9.0")
+        core.check_mod_requirements([exact, child, user])
+        newer = self._mod("framework", version="0.10.0")
+        ready, _ = core.reconcile_mod_selection([newer, child, user], {"machine"}, "machine", True)
+        self.assertEqual(ready, {"machine", "toolkit", "framework"})
+        self.assertEqual(set(self._apply([newer, child, user])["enabled_mods"]), ready)
+
+    def test_unknown_legacy_version_only_blocks_a_constrained_dependency(self):
+        old = self._mod("framework")
+        same_id = self._mod("native-addon", requires=["framework"])
+        newer = self._mod("new-addon", requires=["framework"], requires_versions={"framework": "0.0.0"})
+        self.assertEqual(old.version, "0.0.0")
+        self.assertIsNone(old.declared_version)
+        core.check_mod_requirements([old, same_id])
+        with self.assertRaisesRegex(ValueError, "installed version is unknown"):
+            core.check_mod_requirements([old, newer])
+
+    def test_invalid_floors_are_rejected_at_manifest_import(self):
+        for floors in (None, [], {"missing": "1.0.0"}, {"framework": "01.0.0"},
+                       {"framework": "1.0"}, {"framework": "1.0.0-rc1"}, {"framework": "65536.0.0"}):
+            with self.subTest(floors=floors), self.assertRaises(ValueError):
+                self._mod("native-addon", requires=["framework"], requires_versions=floors)
+        path = self._manifest("native-addon", requires=["framework"], requires_versions={"framework": "1.0.0"})
+        raw = path.read_text(encoding="utf-8").replace('"framework": "1.0.0"',
+                                                       '"framework": "1.0.0", "framework": "0.0.1"')
+        path.write_text(raw, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Duplicate fields"):
+            core.load_mod_manifest(path.parent)
+
+    def test_status_uses_installed_version_for_saved_ingame_choices(self):
+        framework = self._mod("framework", version="1.0.0")
+        addon = self._mod("native-addon", requires=["framework"], requires_versions={"framework": "1.0.0"})
+        self._apply([framework, addon])
+        base = self.game / core.CONFIG_FILENAME
+        override = self.game / core.INGAME_CONFIG_FILENAME
+        override.write_text(f'{core.INGAME_HEADER}{core.sha256_file(base)}\n[enabled]\n'
+                            '"native-addon" = true\n"framework" = true\n', encoding="utf-8")
+        self.assertIn(addon.id, core.inspect_game(self.game, self.kit, LOADER_DIR, data_dir=self.data).active_mods)
+
+        installed = self.game / "mods/framework/mod.json"
+        raw = json.loads(installed.read_text(encoding="utf-8"))
+        raw["version"] = "0.9.0"
+        installed.write_text(json.dumps(raw), encoding="utf-8")
+        self.assertEqual(core.inspect_game(self.game, self.kit, LOADER_DIR, data_dir=self.data).active_mods,
+                         (framework.id,))

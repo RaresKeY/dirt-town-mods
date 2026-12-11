@@ -121,3 +121,7 @@ Every mod under `mods/<slug>/` is an independent Win64 freestanding PE DLL (`ker
   `dxgi.dll` after the plain Wine start exited before host initialization.
   Both build families still need loaded tow and winch scenes, controlled
   timing, save/reload, native Windows D3D12 gameplay, and live Steam co-op.
+- An input-free normal start of Public in isolated Wine initialized the host,
+  Core, and Multiplayer. The game then reported that Steam must be running and
+  signed in to an account that owns Dirt Town. This run stopped before D3D12
+  initialization or world loading.

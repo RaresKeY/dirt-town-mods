@@ -251,8 +251,10 @@ refusing a loadout with no surviving mod or chainload.
   [Installed mod inventory](#installed-mod-inventory)
 - [ ] Look into adapters that deploy a third-party loader with its companion
   DLLs, configs, and assets together and can remove them as a unit.
-- [ ] Look into versioned dependencies and shared capabilities so mods can
-  ask for a compatible library or service version.
+- [x] Let native packages require a minimum version of an existing hard
+  dependency. [Versioned dependencies](#versioned-dependencies)
+- [ ] Add a declarative way to require a registered service version. The SDK
+  already lets native plugins query service versions at runtime.
 - [ ] Look into keeping multiple versions of a mod installed and choosing the
   right one per profile and game build.
 - [x] Extend conflict reporting to verified native hook overlaps. [Native hook overlap report](#native-hook-overlap-report)
@@ -261,6 +263,26 @@ refusing a loadout with no surviving mod or chainload.
   recently added mods disabled. [Review after a game update](#review-after-a-game-update)
 - [x] Add an author package checker for missing files, dependencies, and build
   compatibility gaps. [Package check](#package-check)
+
+### Versioned dependencies
+
+Native `mod.json` schema 2 supports an optional `requires_versions` object.
+Each key also appears in `requires`. For example, a package with
+`"requires": ["vehicle-framework"]` can declare
+`"requires_versions": {"vehicle-framework": "0.2.1"}`.
+
+Each value is an inclusive minimum in `MAJOR.MINOR.PATCH` form. Components
+are decimal numbers from 0 through 65535 with no leading zeros. The object
+can contain up to 16 dependency IDs. Older providers with an absent or
+unparseable version still satisfy a plain ID requirement. A versioned edge
+requires a known version at or above its minimum. When a native DLL declares
+the floor, its dependency must also supply a native DLL.
+
+Compatibility, package checks, selection, and Apply all evaluate the same
+minimum. A blocked dependency can also block its dependents. The desktop shows
+the minimum and the version found. The updated native host checks floors
+when building the initialization order and validating in-game selections.
+Older hosts continue to enforce the existing plain `requires` list.
 
 ### Native hook overlap report
 

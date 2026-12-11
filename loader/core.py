@@ -121,6 +121,8 @@ PROTON_VERSION_KEY_RE = re.compile(r'^"version"\s*=\s*"([^"]*)"\s*$', re.IGNOREC
 PROTON_VERSION_OVERRIDE_VALUE = "native,builtin"
 PROTON_VERSION_OVERRIDE_LINE = f'"version"="{PROTON_VERSION_OVERRIDE_VALUE}"'
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+NATIVE_VERSION_RE = re.compile(r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}")
+MAX_VERSION_REQUIREMENTS = 16
 HOST_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,62}$")
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
 SAFE_DIRNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
@@ -403,6 +405,8 @@ class ModPackage:
     deploy_meta: dict[str, Any] = field(default_factory=dict, hash=False)
     media: ModMedia | None = None
     multiplayer: MultiplayerCompat = field(default_factory=lambda: MultiplayerCompat(scope="all_players", declared=False))
+    declared_version: tuple[int, int, int] | None = None
+    requires_versions: tuple[tuple[str, str], ...] = ()
 
     @property
     def is_plugin(self) -> bool:
@@ -2071,11 +2075,73 @@ def summarize_selection_multiplayer(enabled_mods: list[ModPackage]) -> dict[str,
     }
 
 
+def parse_native_version(value: Any) -> tuple[int, int, int] | None:
+    if not isinstance(value, str) or NATIVE_VERSION_RE.fullmatch(value) is None:
+        return None
+    major, minor, patch = map(int, value.split("."))
+    if max(major, minor, patch) > 65535:
+        return None
+    return major, minor, patch
+
+
+def parse_requirement_versions(raw: Any, requires: Collection[str], context: str) -> tuple[tuple[str, str], ...]:
+    if not isinstance(raw, dict) or len(raw) > MAX_VERSION_REQUIREMENTS:
+        raise ValueError(f"Expected up to {MAX_VERSION_REQUIREMENTS} entries in requires_versions in {context}")
+    for mod_id, minimum in raw.items():
+        if not isinstance(mod_id, str) or not ID_PATTERN.fullmatch(mod_id) or mod_id not in requires:
+            raise ValueError(f"Version requirement {mod_id!r} must name a mod in requires in {context}")
+        if parse_native_version(minimum) is None:
+            raise ValueError(f"Invalid minimum version {minimum!r} for {mod_id} in {context}. Use MAJOR.MINOR.PATCH.")
+    return tuple(raw.items())
+
+
+def _below_minimum_version(version: tuple[int, int, int] | None, minimum: str) -> bool:
+    floor = parse_native_version(minimum)
+    return version is None or floor is None or version < floor
+
+
+def mod_requirement_label(consumer: ModPackage, dependency_id: str, provider: ModPackage | None) -> str | None:
+    """Describe one unmet hard requirement, including a version floor if declared."""
+    floor = dict(consumer.requires_versions).get(dependency_id)
+    if floor is None:
+        return dependency_id if provider is None else None
+    label = f"{dependency_id} >= {floor}"
+    if provider is None:
+        return label
+    if consumer.is_plugin and not provider.is_plugin:
+        return f"{label} (a native DLL provider is required)"
+    if provider.declared_version is None:
+        return f"{label} (installed version is unknown)"
+    if _below_minimum_version(provider.declared_version, floor):
+        return f"{label} (found {provider.version})"
+    return None
+
+
+def _unmet_mod_requirements(
+    mod: ModPackage, by_id: dict[str, ModPackage], enabled_ids: Collection[str],
+) -> tuple[str, ...]:
+    missing = []
+    for dep in mod.requires:
+        issue = mod_requirement_label(mod, dep, by_id.get(dep) if dep in enabled_ids else None)
+        if issue is not None:
+            missing.append(issue)
+    return tuple(missing)
+
+
+def _unique_manifest_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate fields in native mod manifest")
+    return result
+
+
 def load_mod_manifest(mod_dir: Path) -> ModPackage:
     manifest_path = mod_dir / "mod.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
         raise ValueError(f"Missing mod.json in {mod_dir}")
-    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_manifest_members)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected an object in {manifest_path}")
     if raw.get("schema") != 2:
         raise ValueError(f"Unsupported mod.json schema {raw.get('schema')!r} (expected 2) in {manifest_path}")
     mod_id = raw.get("id", "")
@@ -2206,6 +2272,7 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
             raise ValueError(f"Invalid required mod id {rid!r} in {manifest_path}")
         if rid != mod_id and rid not in requires:
             requires.append(rid)
+    requires_versions = parse_requirement_versions(raw.get("requires_versions", {}), requires, str(manifest_path))
 
     recommended: list[str] = []
     for recid in raw.get("recommended", []):
@@ -2312,6 +2379,8 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         deploy_meta={},
         media=media,
         multiplayer=multiplayer,
+        declared_version=parse_native_version(raw.get("version")),
+        requires_versions=requires_versions,
     )
 
 
@@ -2414,6 +2483,7 @@ def load_pkg_metadata(mod_dir: Path) -> ModPackage:
         deploy_meta=deploy_meta,
         media=media,
         multiplayer=multiplayer,
+        declared_version=parse_native_version(raw.get("version")),
     )
 
 
@@ -2472,7 +2542,8 @@ def format_mod_summary(
     enabled_ids: set[str] | None = None,
 ) -> str:
     """Format a uniform multi-line mod details summary shared by Qt and Tk UIs."""
-    req_txt = f" · Requires: {', '.join(mod.requires)}" if mod.requires else ""
+    requires_text = [mod_requirement_label(mod, dep, None) or dep for dep in mod.requires]
+    req_txt = f" · Requires: {', '.join(requires_text)}" if requires_text else ""
     rec_txt = f" · Recommended: {', '.join(mod.recommended)}" if mod.recommended else ""
     author_txt = f" · by {mod.author}" if mod.author else ""
     if mod.kind in ("plugin", "shader_pack"):
@@ -2574,7 +2645,7 @@ def reconcile_mod_selection(
 
     Returns (updated_enabled_ids, log_messages).
     - When `toggled_id` is enabled: enables its transitive `requires` closure (rejecting
-      cleanly if any required mod is missing or internally conflicts), then unchecks any
+      cleanly if any required mod is missing, incompatible or internally conflicts), then unchecks any
       mod conflicting with the enabled closure and prunes orphaned dependents.
     - When `toggled_id` is disabled: unchecks `toggled_id` and transitively unchecks every
       enabled mod whose `requires` chain depends on it.
@@ -2595,7 +2666,7 @@ def reconcile_mod_selection(
             for m in mods:
                 if m.id not in result:
                     continue
-                missing = [dep for dep in m.requires if dep not in result]
+                missing = _unmet_mod_requirements(m, by_id, result)
                 if missing:
                     result.remove(m.id)
                     notes.append(reason_fmt.format(mod=m.name, deps=", ".join(missing)))
@@ -2608,20 +2679,25 @@ def reconcile_mod_selection(
             closure: list[str] = []
             seen: set[str] = set()
             stack = [chosen.id]
+
+            def reject(detail: str) -> tuple[set[str], list[str]]:
+                notes.append(f"Cannot enable {chosen.name}: {detail}")
+                result.discard(chosen.id)
+                prune_unsatisfied("Unchecked {mod} (missing required {deps}).")
+                return result, notes
+
             while stack:
                 cur = stack.pop()
                 if cur in seen:
                     continue
                 if cur not in by_id:
-                    notes.append(
-                        f"Cannot enable {chosen.name}: required mod '{cur}' is not imported."
-                    )
-                    result.discard(chosen.id)
-                    prune_unsatisfied("Unchecked {mod} (missing required {deps}).")
-                    return result, notes
+                    return reject(f"required mod '{cur}' is not imported.")
                 seen.add(cur)
                 closure.append(cur)
                 for dep in by_id[cur].requires:
+                    problem = mod_requirement_label(by_id[cur], dep, by_id.get(dep))
+                    if problem is not None and problem != dep:
+                        return reject(f"{by_id[cur].name} requires {problem}.")
                     if dep not in seen:
                         stack.append(dep)
 
@@ -2629,12 +2705,7 @@ def reconcile_mod_selection(
             for idx, a_id in enumerate(closure):
                 for b_id in closure[idx + 1:]:
                     if conflicts(a_id, b_id):
-                        notes.append(
-                            f"Cannot enable {chosen.name}: dependency {by_id[a_id].name} conflicts with {by_id[b_id].name}."
-                        )
-                        result.discard(chosen.id)
-                        prune_unsatisfied("Unchecked {mod} (missing required {deps}).")
-                        return result, notes
+                        return reject(f"dependency {by_id[a_id].name} conflicts with {by_id[b_id].name}.")
 
             for cid in closure:
                 if cid not in result:
@@ -3775,25 +3846,42 @@ def _check_stock_files(
     return bad
 
 
+@dataclass(frozen=True)
+class _InstalledModRelations:
+    requires: tuple[str, ...] = ()
+    conflicts: tuple[str, ...] = ()
+    version: tuple[int, int, int] | None = None
+    version_floors: tuple[tuple[str, str], ...] = ()
+    has_plugin: bool = False
+    valid: bool = True
+
+
 def _read_installed_mod_manifest_relations(
     game_dir: Path,
     mod_id: str,
     preferred_roots: tuple[str, ...] = (NATIVE_ISOLATED_MODS_DIR, "mods"),
-) -> tuple[list[str], list[str]]:
-    """Read (requires, conflicts) from an installed mod.json under dt_mods/ or mods/."""
+) -> _InstalledModRelations:
+    """Read dependency facts from the installed manifest, independent of the library."""
     if not HOST_SAFE_ID_RE.fullmatch(mod_id) or ".." in mod_id:
-        return [], []
+        return _InstalledModRelations(valid=False)
     for root_name in preferred_roots:
         mpath = game_dir / root_name / mod_id / "mod.json"
         if mpath.is_file() and not mpath.is_symlink():
             try:
-                raw_m = json.loads(mpath.read_text(encoding="utf-8"))
-                reqs = [r for r in raw_m.get("requires", []) if isinstance(r, str)]
-                confs = [c for c in raw_m.get("conflicts", []) if isinstance(c, str)]
-                return reqs, confs
-            except (OSError, json.JSONDecodeError):
-                return [], []
-    return [], []
+                raw_m = json.loads(mpath.read_text(encoding="utf-8"), object_pairs_hook=_unique_manifest_members)
+                if not isinstance(raw_m, dict):
+                    return _InstalledModRelations(valid=False)
+                reqs = tuple(r for r in raw_m.get("requires", []) if isinstance(r, str))
+                confs = tuple(c for c in raw_m.get("conflicts", []) if isinstance(c, str))
+                floors = parse_requirement_versions(raw_m.get("requires_versions", {}), reqs, str(mpath))
+                plugin = raw_m.get("plugin")
+                return _InstalledModRelations(
+                    reqs, confs, parse_native_version(raw_m.get("version")), floors,
+                    isinstance(plugin, dict) and bool(plugin.get("dll")),
+                )
+            except (OSError, ValueError, TypeError):
+                return _InstalledModRelations(valid=False)
+    return _InstalledModRelations()
 
 
 def _preserved_ui_preferences(game_dir: Path) -> list[str]:
@@ -3850,8 +3938,8 @@ def saved_ingame_choices(game_dir: Path) -> dict[str, bool]:
     active_ids = {mid for mid, is_on in enabled.items() if is_on}
     if len(active_ids) >= 2:
         for mid in active_ids:
-            _, confs = _read_installed_mod_manifest_relations(game_dir, mid)
-            if any(cid != mid and cid in active_ids for cid in confs):
+            relations = _read_installed_mod_manifest_relations(game_dir, mid)
+            if any(cid != mid and cid in active_ids for cid in relations.conflicts):
                 return {}
     return enabled
 
@@ -3983,30 +4071,27 @@ def inspect_game(
                 ]
                 # Cross-domain consistency: validate symmetric conflicts and transitive requires
                 # across merged in-game choices so inspect_game() matches host startup resolution.
-                req_map: dict[str, list[str]] = {}
-                conf_map: dict[str, set[str]] = {}
                 roots_order = (native_mods_dir_name, NATIVE_ISOLATED_MODS_DIR, "mods")
-                for mid in active_native:
-                    reqs, confs = _read_installed_mod_manifest_relations(game_dir, mid, roots_order)
-                    req_map[mid] = reqs
-                    conf_map[mid] = set(confs)
+                relations = {mid: _read_installed_mod_manifest_relations(game_dir, mid, roots_order)
+                             for mid in active_native}
                 has_conflict = any(
-                    (b in conf_map.get(a, ()) or a in conf_map.get(b, ()))
+                    (b in relations[a].conflicts or a in relations[b].conflicts)
                     for idx, a in enumerate(active_native)
                     for b in active_native[idx + 1:]
                 )
                 if has_conflict:
                     active_native = [mid for mid in active if mid not in non_native_set]
-                    req_map = {}
-                    for mid in active_native:
-                        reqs, _ = _read_installed_mod_manifest_relations(game_dir, mid, roots_order)
-                        req_map[mid] = reqs
+                    relations = {mid: _read_installed_mod_manifest_relations(game_dir, mid, roots_order)
+                                 for mid in active_native}
                 active_set = set(active_native)
                 changed = True
                 while changed:
                     changed = False
                     for mid in list(active_set):
-                        if any(dep not in active_set for dep in req_map.get(mid, ())):
+                        requirements = relations[mid]
+                        if (not requirements.valid or not active_set.issuperset(requirements.requires)
+                                or any(not relations[dep].has_plugin or _below_minimum_version(relations[dep].version, floor)
+                                       for dep, floor in requirements.version_floors)):
                             active_set.remove(mid)
                             changed = True
                 active = [mid for mid in active_native if mid in active_set] + [
@@ -4973,10 +5058,10 @@ def check_mod_conflicts(enabled_mods: list[ModPackage]) -> None:
 
 
 def check_mod_requirements(enabled_mods: list[ModPackage]) -> None:
-    """Reject enabling a mod when any mod listed in its manifest 'requires' is not enabled."""
-    enabled_ids = {mod.id for mod in enabled_mods}
+    """Reject a selection with absent or incompatible hard dependencies."""
+    by_id = {mod.id: mod for mod in enabled_mods}
     for mod in enabled_mods:
-        missing = [dep for dep in mod.requires if dep not in enabled_ids]
+        missing = _unmet_mod_requirements(mod, by_id, by_id.keys())
         if missing:
             needed = ", ".join(missing)
             raise ValueError(
@@ -4986,16 +5071,16 @@ def check_mod_requirements(enabled_mods: list[ModPackage]) -> None:
 
 
 def _blocked_mod_requirements(mods: Sequence[ModPackage], excluded_ids: set[str]) -> dict[str, tuple[str, ...]]:
-    available = {mod.id for mod in mods} - excluded_ids
+    by_id = {mod.id: mod for mod in mods}
+    available = by_id.keys() - excluded_ids
+    excluded = {}
     while True:
-        blocked = {mod.id for mod in mods if mod.id in available and not available.issuperset(mod.requires)}
+        blocked = {mod.id: missing for mod in mods if mod.id in available
+                   if (missing := _unmet_mod_requirements(mod, by_id, available))}
         if not blocked:
-            break
+            return excluded
+        excluded.update(blocked)
         available.difference_update(blocked)
-    return {
-        mod.id: tuple(dep for dep in mod.requires if dep not in available)
-        for mod in mods if mod.id not in available and mod.id not in excluded_ids
-    }
 
 
 def mod_build_compatibility(
