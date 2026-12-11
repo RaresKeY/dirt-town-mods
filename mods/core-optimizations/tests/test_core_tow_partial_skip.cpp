@@ -1,11 +1,40 @@
 #include "../src/tow_chain_opt.cpp"
+#include "../../../host/host_core.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstring>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
+
+// Compile the real initializer without interposing its freestanding CRT or Win32
+// imports on the native test executable.
+#pragma push_macro("__declspec")
+#pragma push_macro("__stdcall")
+#undef __declspec
+#undef __stdcall
+#define __declspec(attribute)
+#define __stdcall
+#define _fltused test_core_fltused
+#define memcpy test_core_memcpy
+#define memset test_core_memset
+#define memmove test_core_memmove
+#define DisableThreadLibraryCalls test_core_disable_thread_notifications
+#define GetEnvironmentVariableA test_core_get_environment
+#define DllMain test_core_dll_main
+#include "../src/plugin_main.cpp"
+#undef DllMain
+#undef GetEnvironmentVariableA
+#undef DisableThreadLibraryCalls
+#undef memmove
+#undef memset
+#undef memcpy
+#undef _fltused
+#pragma pop_macro("__stdcall")
+#pragma pop_macro("__declspec")
 
 extern "C" {
 void dt_chain_build_base() {}
@@ -39,6 +68,13 @@ using dt_core_opt::init_tow_chain_opt;
 
 constexpr CpuFeatures kAvx2Fma{true, true, false};
 constexpr uint32_t kImageSize = 0x1c00000u;
+constexpr uint32_t kGrainGpuWrite = 1;
+constexpr uint32_t kCpuSimulationWrite = 2;
+constexpr uint32_t kShaderPsoWrite = 3;
+constexpr uint8_t kStockMarker = 0;
+constexpr uint8_t kCoreMarker = 0x5au;
+bool core_off = false;
+bool tow_off = false;
 
 void** const kFallbacks[] = {
     &dt_ptr_dt_chain_alloc,
@@ -66,11 +102,14 @@ struct MockHost {
     std::vector<uint8_t> image = std::vector<uint8_t>(kImageSize);
     std::vector<Site> sites;
     std::vector<uint32_t> resolved;
+    std::vector<uint32_t> core_writes;
     std::string last_log;
     const TowBuildTable& profile;
     size_t write_count = 0;
     size_t fail_at_write = 0;
+    uint32_t write_error = DT_MOD_ERR_LIMIT_REACHED;
     uint32_t missing_rva = 0u;
+    dt_host::HookTransaction* transaction = nullptr;
     bool seeding = true;
 
     explicit MockHost(const TowBuildTable& table) : profile(table) {
@@ -81,6 +120,7 @@ struct MockHost {
         DtHostApi result{};
         result.api_version = DT_HOST_API_VERSION;
         result.struct_size = sizeof(result);
+        result.exe_base = reinterpret_cast<uintptr_t>(image.data());
         result.exe_image_size = kImageSize;
         result.resolve_rva = &resolve;
         result.patch_bytes = &patch_bytes;
@@ -92,9 +132,11 @@ struct MockHost {
 
     void reset() {
         resolved.clear();
+        core_writes.clear();
         last_log.clear();
         write_count = 0;
         fail_at_write = 0;
+        write_error = DT_MOD_ERR_LIMIT_REACHED;
         missing_rva = 0u;
         for (void** ptr : kFallbacks)
             *ptr = nullptr;
@@ -118,10 +160,26 @@ struct MockHost {
                 assert(std::find(resolved.begin(), resolved.end(), expected.rva) != resolved.end());
             }
         }
-        return ++write_count == fail_at_write ? DT_MOD_ERR_LIMIT_REACHED : DT_MOD_OK;
+        if (++write_count == fail_at_write)
+            return write_error;
+        if (transaction)
+            write_byte(site.rva, image[site.rva] ^ 0xffu);
+        return DT_MOD_OK;
+    }
+
+    void write_byte(uint32_t rva, uint8_t value) {
+        transaction->record_write(&image[rva], &image[rva], 1);
+        assert(!transaction->overflowed);
+        image[rva] = value;
     }
 
     static uint32_t patch_bytes(uint32_t rva, const uint8_t* stock, const uint8_t* patch, size_t size) {
+        if (rva >= kGrainGpuWrite && rva <= kShaderPsoWrite) {
+            assert(current->transaction && size == 1 && current->image[rva] == *stock);
+            current->core_writes.push_back(rva);
+            current->write_byte(rva, *patch);
+            return DT_MOD_OK;
+        }
         return current->mutate({rva, {stock, stock + size}, {patch, patch + size}, false});
     }
 
@@ -146,6 +204,93 @@ struct MockHost {
     }
 };
 
+struct StartupResult {
+    uint32_t status;
+    size_t transaction_writes;
+    bool multiplayer_eligible;
+};
+
+StartupResult run_startup(MockHost& host, const DtHostApi& api) {
+    dt_host::HookTransaction transaction{};
+    transaction.begin(0, 0, 0, 0, 0, 0, false, nullptr);
+    host.transaction = &transaction;
+    const uint32_t status = dt_mod_init(&api);
+    host.transaction = nullptr;
+    const size_t transaction_writes = transaction.write_count;
+    if (status != DT_MOD_OK) {
+        for (size_t i = transaction.write_count; i > 0; --i) {
+            const auto& write = transaction.writes[i - 1];
+            std::memcpy(write.dst, write.orig_bytes, write.len);
+        }
+    }
+    transaction.commit();
+
+    dt_host::DiscoveredPlugin plugins[2]{};
+    dt_host::cstr_copy(plugins[0].id, sizeof(plugins[0].id), "core-optimizations");
+    dt_host::cstr_copy(plugins[1].id, sizeof(plugins[1].id), "multiplayer-optimizations");
+    dt_host::cstr_copy(plugins[1].requires_list, sizeof(plugins[1].requires_list), "[\"core-optimizations\"]");
+    plugins[0].enabled = plugins[1].enabled = true;
+    const uint8_t runtime_active[] = {static_cast<uint8_t>(status == DT_MOD_OK), 0};
+    char detail[64]{};
+    const bool multiplayer_eligible = dt_host::requires_satisfied_against(
+        plugins[1], plugins, std::size(plugins), runtime_active, detail, sizeof(detail));
+    if (!multiplayer_eligible)
+        assert(std::strcmp(detail, "core-optimizations") == 0);
+    return {status, transaction_writes, multiplayer_eligible};
+}
+
+void test_exported_startup(MockHost& host, const DtHostApi& api) {
+    const std::vector<uint32_t> stages{kGrainGpuWrite, kCpuSimulationWrite, kShaderPsoWrite};
+    const auto expect_core_writes = [&](const StartupResult& result) {
+        assert(result.status == DT_MOD_OK && result.multiplayer_eligible);
+        assert(result.transaction_writes == stages.size() && host.core_writes == stages);
+        assert(host.write_count == 0);
+        for (uint32_t rva : stages) {
+            assert(host.image[rva] == kCoreMarker);
+            host.image[rva] = kStockMarker;
+        }
+    };
+
+    core_off = true;
+    const StartupResult global_skip = run_startup(host, api);
+    assert(global_skip.status == DT_MOD_OK && global_skip.multiplayer_eligible);
+    assert(global_skip.transaction_writes == 0 && host.core_writes.empty() && host.resolved.empty());
+    core_off = false;
+
+    tow_off = true;
+    expect_core_writes(run_startup(host, api));
+    assert(host.resolved.empty());
+    tow_off = false;
+    host.reset();
+
+    const CpuFeatures cpu = dt_core_opt::detect_cpu_features();
+    if (!cpu.has_avx2 || !cpu.has_fma) {
+        expect_core_writes(run_startup(host, api));
+        assert(host.resolved.empty());
+        host.reset();
+        std::printf("Build %u: mutation scenarios require AVX2+FMA.\n", host.profile.build_id);
+        return;
+    }
+
+    const uint32_t last_site = host.sites.back().rva;
+    host.image[last_site] ^= 1u;
+    expect_core_writes(run_startup(host, api));
+    assert(host.resolved.size() == host.sites.size());
+    host.image[last_site] ^= 1u;
+
+    host.reset();
+    const auto stock_image = host.image;
+    host.fail_at_write = 3;
+    host.write_error = DT_MOD_ERR_CONFLICT;
+    const StartupResult failed = run_startup(host, api);
+    assert(failed.status == DT_MOD_ERR_CONFLICT && !failed.multiplayer_eligible);
+    assert(host.core_writes == stages && host.write_count == host.fail_at_write);
+    assert(failed.transaction_writes == stages.size() + host.fail_at_write - 1);
+    assert(host.image == stock_image);
+    host.reset();
+    std::printf("Build %u passed Core startup, rollback and Multiplayer dependency tests.\n", host.profile.build_id);
+}
+
 void expect_tow_skip(const MockHost& host) {
     assert(host.write_count == 0);
     for (void** ptr : kFallbacks)
@@ -153,12 +298,15 @@ void expect_tow_skip(const MockHost& host) {
     assert(dt_chain_state.line_tail_delta == 0);
 }
 
-void test_profile(GameBuild build, const TowBuildTable& profile, size_t site_count) {
+void test_profile(GameBuild build, const TowBuildTable& profile, const char* exe_sha, size_t site_count) {
     MockHost host(profile);
     DtHostApi api = host.api();
     assert(configure_tow_hooks(&api, &profile, TowPass::Apply) == DT_MOD_OK);
     assert(host.sites.size() == site_count);
     host.seeding = false;
+    api.exe_sha256 = exe_sha;
+    host.reset();
+    test_exported_startup(host, api);
 
     for (const CpuFeatures cpu : {CpuFeatures{}, CpuFeatures{true, false, false}}) {
         host.reset();
@@ -218,9 +366,40 @@ void test_profile(GameBuild build, const TowBuildTable& profile, size_t site_cou
 
 } // namespace
 
+extern "C" int32_t test_core_disable_thread_notifications(void*) {
+    return 1;
+}
+
+extern "C" uint32_t test_core_get_environment(const char* name, char* value, uint32_t capacity) {
+    const bool disabled = (std::strcmp(name, "DT_CORE_OPT") == 0 && core_off)
+        || (std::strcmp(name, "DT_TOW_OPT") == 0 && tow_off);
+    if (!disabled)
+        return 0;
+    assert(capacity >= 4);
+    std::memcpy(value, "off", 4);
+    return 3;
+}
+
+namespace dt_core_opt {
+
+uint32_t init_grain_gpu_opt(const DtHostApi* api, const CpuFeatures&) {
+    return api->patch_bytes(kGrainGpuWrite, &kStockMarker, &kCoreMarker, 1);
+}
+
+uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures&) {
+    return api->patch_bytes(kCpuSimulationWrite, &kStockMarker, &kCoreMarker, 1);
+}
+
+uint32_t init_shader_compile_opt(const DtHostApi* api) {
+    return api->patch_bytes(kShaderPsoWrite, &kStockMarker, &kCoreMarker, 1);
+}
+
+} // namespace dt_core_opt
+
 int main() {
-    test_profile(GameBuild::Build27140130, kBuild27140130, 29);
-    test_profile(GameBuild::Build27184849, kBuild27184849, 29);
-    test_profile(GameBuild::Build27267753, kBuild27267753, 6);
-    test_profile(GameBuild::Build27290801, kBuild27290801, 6);
+    using namespace dt_core_opt;
+    test_profile(GameBuild::Build27140130, kBuild27140130, kBuild27140130Sha, 29);
+    test_profile(GameBuild::Build27184849, kBuild27184849, kBuild27184849Sha, 29);
+    test_profile(GameBuild::Build27267753, kBuild27267753, kBuild27267753Sha, 6);
+    test_profile(GameBuild::Build27290801, kBuild27290801, kBuild27290801Sha, 6);
 }
