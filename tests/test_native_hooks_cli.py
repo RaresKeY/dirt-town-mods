@@ -31,8 +31,8 @@ class TestNativeHooksCLI(unittest.TestCase):
         self.data = Path("Loader data").resolve()
         self.first = SimpleNamespace(id="first", conflicts=("second",))
         self.second = SimpleNamespace(id="second", conflicts=("first",))
-        self.integrated = SimpleNamespace(id="core-optimizations", conflicts=("tow-optimization",))
-        self.legacy = SimpleNamespace(id="tow-optimization", conflicts=())
+        self.integrated = SimpleNamespace(id="core-optimizations", conflicts=("tow-optimization",), revision_sha256=None)
+        self.legacy = SimpleNamespace(id="tow-optimization", conflicts=(), revision_sha256=None)
         self.mods = [self.first, self.second, self.integrated, self.legacy]
         self.report = Report(self.game, ("first", "second"))
         self.inspect = Mock(return_value=self.report)

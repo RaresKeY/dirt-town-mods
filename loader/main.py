@@ -23,6 +23,7 @@ if str(LOADER_DIR) not in sys.path:
 from core import (  # noqa: E402
     INGAME_CONTROL_ID,
     MOD_KIND_LABELS,
+    ModPackage,
     UntrustedDllEntry,
     _order_overlay_mods,
     collect_untrusted_dll_entries,
@@ -48,10 +49,12 @@ from core import (  # noqa: E402
     migrate_tow_profile_selection,
     mod_build_compatibility,
     reconcile_mod_selection,
+    resolve_profile_revisions,
     restore_game_backup,
     restore_loader_backup,
     save_overlay_order,
     save_profile,
+    set_profile_revision,
     uninstall_from_steam,
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle  # noqa: E402
@@ -201,7 +204,7 @@ def _resolve_pack_export_inputs(
     data_dir: Path,
     *,
     allow_default_name: bool = False,
-) -> tuple[str, list[str], list[str] | None, list[str] | None]:
+) -> tuple[str, list[str], list[str] | None, list[str] | None, list[ModPackage]]:
     if args.profile and args.mod:
         raise ValueError("Use either --profile or --mod, not both.")
     if args.profile:
@@ -209,12 +212,13 @@ def _resolve_pack_export_inputs(
         if args.profile not in profiles:
             raise ValueError(f"Profile not found: {args.profile}")
         rec = profiles[args.profile]
+        mods, _ = resolve_profile_revisions(mods, rec, data_dir, args.game, LOADER_DIR)
         chosen = select_mods(mods, rec["enabled_ids"])
         enabled_ids = [m.id for m in chosen]
         overlay_order = list(args.order) if args.order else (list(rec.get("overlay_order") or ()) or None)
         chainload_dlls = list(args.chainload) if args.chainload else (list(rec.get("chainload_dlls") or ()) or None)
         pack_name = (args.name or "").strip() or args.profile
-        return pack_name, enabled_ids, overlay_order, chainload_dlls
+        return pack_name, enabled_ids, overlay_order, chainload_dlls, mods
 
     pack_name = (args.name or "").strip()
     if not pack_name:
@@ -230,7 +234,7 @@ def _resolve_pack_export_inputs(
     enabled_ids = [m.id for m in chosen]
     overlay_order = list(args.order) if args.order else (load_overlay_order(data_dir) or None)
     chainload_dlls = list(args.chainload) if args.chainload else None
-    return pack_name, enabled_ids, overlay_order, chainload_dlls
+    return pack_name, enabled_ids, overlay_order, chainload_dlls, mods
 
 
 def _serialize_json_item(value: Any) -> Any:
@@ -392,7 +396,7 @@ def _handle_pack_export(
     _require_packs()
     mods = discover_mods(kit_dir, data_dir)
     mode = force_mode or args.mode
-    pack_name, enabled_ids, overlay_order, chainload_dlls = _resolve_pack_export_inputs(
+    pack_name, enabled_ids, overlay_order, chainload_dlls, mods = _resolve_pack_export_inputs(
         args,
         mods,
         kit_dir,
@@ -529,6 +533,10 @@ def _handle_pack_import(args: argparse.Namespace, kit_dir: Path, data_dir: Path)
 
     if args.apply:
         mods = discover_mods(kit_dir, data_dir)
+        imported_profile = load_profiles(data_dir).get(res.profile_name)
+        if imported_profile is None:
+            raise ValueError(f"Imported profile is no longer available: {res.profile_name}")
+        mods, expected_exe = resolve_profile_revisions(mods, imported_profile, data_dir, game_dir, LOADER_DIR)
         by_id = {m.id for m in mods}
         unavailable = [mid for mid in res.enabled_ids if mid not in by_id]
         if unavailable:
@@ -559,6 +567,7 @@ def _handle_pack_import(args: argparse.Namespace, kit_dir: Path, data_dir: Path)
             chainload_dlls=list(res.chainload_dlls),
             overlay_order=list(res.overlay_order) or None,
             profile_dir=profile_dir,
+            expected_profile_exe_sha256=expected_exe,
         )
         print(
             f"Applied profile '{res.profile_name}' ({len(state['enabled_mods'])} mod(s) active) "
@@ -803,6 +812,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_pload.add_argument("--skip-depot-verify", action="store_true", help="Check only dirttown.exe hash")
     p_pload.add_argument("--switch-saves", action="store_true", help="Resume the matching save set with --game")
 
+    p_rev = prof_sub.add_parser("revisions", help="List retained revisions and archived sources for a mod")
+    p_rev.add_argument("mod", help="Mod ID")
+
+    p_retain = prof_sub.add_parser("retain", help="Retain the active or archived package as an exact revision")
+    p_retain.add_argument("mod", help="Mod ID")
+    p_retain.add_argument("--archive", type=Path, help="Exact archived package path shown by profile revisions")
+
+    p_pin = prof_sub.add_parser("pin", help="Select a retained revision in a saved profile")
+    p_pin.add_argument("name", help="Profile name")
+    p_pin.add_argument("mod", help="Mod ID")
+    p_pin.add_argument("sha256", help="Exact digest shown by profile revisions")
+    p_pin.add_argument("--build", help="Use this revision on the specified verified Steam build")
+
+    p_unpin = prof_sub.add_parser("unpin", help="Clear a saved revision selection")
+    p_unpin.add_argument("name", help="Profile name")
+    p_unpin.add_argument("mod", help="Mod ID")
+    p_unpin.add_argument("--build", help="Clear only the revision for this Steam build")
+
     p_pdel = prof_sub.add_parser("delete", help="Delete a saved mod profile")
     p_pdel.add_argument("name", help="Profile name")
 
@@ -844,6 +871,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ord = sub.add_parser("order", help="View or set overlay load order and check for TOML/file collisions")
     p_ord.add_argument("mod_ids", nargs="*", help="Overlay mod IDs in ascending priority order (later overrides earlier)")
     p_ord.add_argument("--profile", help="Inspect or update overlay_order inside a named profile")
+    p_ord.add_argument("--game", type=Path, help="Resolve build-specific revisions against this Dirt Town folder")
     p_ord.add_argument("--json", action="store_true", help="Report all conflicts and setting-key winners as JSON")
 
     p_diag = sub.add_parser(
@@ -1050,6 +1078,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 profile = load_profiles(data_dir).get(args.profile)
                 if profile is None:
                     raise ValueError(f"Profile not found: {args.profile}")
+                mods, _ = resolve_profile_revisions(mods, profile, data_dir, args.game, LOADER_DIR)
                 enabled_ids, migration = migrate_tow_profile_selection(mods, profile["enabled_ids"])
                 if migration:
                     print(migration, file=sys.stderr)
@@ -1086,6 +1115,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             chainload_dlls = args.chainload
             chainload_mods_dirs = args.chainload_mods_dir or None
             omitted: set[str] = set()
+            expected_exe = None
             if args.without_recent:
                 from core import format_loadout_recovery, inspect_loadout_recovery
 
@@ -1097,6 +1127,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     detail = " ".join(plan.blockers) or "No suitable recovery loadout was recorded for this game update."
                     raise ValueError(f"Cannot apply without recent mods. {detail}")
                 _print_console_report(format_loadout_recovery(plan))
+                if plan.revision_pins:
+                    recovery_profile = {"enabled_ids": plan.safe_ids, "revision_pins": {
+                        mod_id: {"default": digest} for mod_id, digest in plan.revision_pins
+                    }}
+                    mods, expected_exe = resolve_profile_revisions(mods, recovery_profile, data_dir, args.game, LOADER_DIR)
+                    if expected_exe != plan.current_exe_sha256:
+                        raise ValueError("Dirt Town changed since the last loadout review. Review the loadout again.")
                 chosen = select_mods(mods, list(plan.safe_ids))
                 omitted = set(plan.omitted_ids)
                 eff_order = list(plan.overlay_order)
@@ -1142,6 +1179,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 backup_saves=not args.no_save_backup,
                 omitted_mod_ids=omitted,
                 switch_saves=args.switch_saves,
+                expected_profile_exe_sha256=expected_exe,
             )
             host_label = "version.dll host + " if state.get("host_dll") else ""
             print(f"Deployed {host_label}{len(state['enabled_mods'])} mod(s) into {args.game.expanduser().resolve()}")
@@ -1292,6 +1330,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rec = profiles[args.name]
                 if args.game:
                     mods = discover_mods(kit_dir, data_dir)
+                    mods, expected_exe = resolve_profile_revisions(mods, rec, data_dir, args.game, LOADER_DIR)
                     enabled_ids, migration = migrate_tow_profile_selection(mods, rec["enabled_ids"])
                     if migration:
                         print(migration, file=sys.stderr)
@@ -1322,6 +1361,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         overlay_order=rec["overlay_order"] or None,
                         profile_dir=args.profile_dir,
                         switch_saves=args.switch_saves,
+                        expected_profile_exe_sha256=expected_exe,
                     )
                     print(f"Loaded and applied profile '{args.name}' ({len(state['enabled_mods'])} mod(s) active).")
                     _print_save_switch(state)
@@ -1335,6 +1375,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if rec.get("chainload_mods_dirs"):
                         iso_str = ", ".join(f"{d} -> {r}" for d, r in sorted(rec["chainload_mods_dirs"].items()))
                         print(f"IAT mods/   : {iso_str}")
+                    if "revision_pins" in rec:
+                        print("Revisions   : " + json.dumps(rec["revision_pins"], sort_keys=True))
+            elif args.profile_action in ("revisions", "retain"):
+                from library import list_archived
+                from revisions import list_revisions, retain_revision
+
+                if args.profile_action == "revisions" or args.archive is not None:
+                    archived = [entry.mod for entry in list_archived(kit_dir, data_dir) if entry.mod.id == args.mod]
+                if args.profile_action == "revisions":
+                    for digest, package in list_revisions(data_dir, args.mod):
+                        print(f"{digest}\t{package.version}")
+                    for package in archived:
+                        print(f"Archive\t{package.version}\t{package.root_dir}")
+                else:
+                    if args.archive is None:
+                        package, = select_mods(discover_mods(kit_dir, data_dir), [args.mod])
+                    else:
+                        source = args.archive.expanduser().absolute()
+                        package = next((mod for mod in archived if mod.root_dir == source), None)
+                        if package is None:
+                            raise ValueError(f"Archive does not contain {args.mod} at the supplied path.")
+                    print(retain_revision(data_dir, package))
+            elif args.profile_action in ("pin", "unpin"):
+                digest = args.sha256 if args.profile_action == "pin" else None
+                set_profile_revision(data_dir, args.name, args.mod, digest, build=args.build)
+                scope = f"build {args.build}" if args.build is not None else "default selection"
+                if digest is None:
+                    print(f"Cleared {args.mod} in '{args.name}' for {scope}.")
+                else:
+                    print(f"Pinned {args.mod} to {digest} in '{args.name}' for {scope}.")
             elif args.profile_action == "delete":
                 if not delete_profile(data_dir, args.name):
                     raise ValueError(f"Profile not found: {args.name}")
@@ -1351,13 +1421,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError(f"Unsupported pack action: {args.pack_action}")
         elif args.command == "order":
             mods = discover_mods(kit_dir, data_dir)
-            overlay_mods = [m for m in mods if m.kind == "overlay"]
-            overlay_ids = {m.id for m in overlay_mods}
             profile = None
             if args.profile:
                 profile = load_profiles(data_dir).get(args.profile)
                 if profile is None:
                     raise ValueError(f"Profile not found: {args.profile}")
+                mods, _ = resolve_profile_revisions(mods, profile, data_dir, args.game, LOADER_DIR)
+            overlay_mods = [m for m in mods if m.kind == "overlay"]
+            overlay_ids = {m.id for m in overlay_mods}
             current_order = profile["overlay_order"] if profile is not None else load_overlay_order(data_dir)
 
             if args.mod_ids:

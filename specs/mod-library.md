@@ -22,9 +22,7 @@ Both desktop loader UIs offer **Library… → Remove from Library** and
   directory to `archived-mods/`, preserving local files and edits even when both
   copies have the same version label. Recover the previous package in
   **Archived Mods**. This applies to direct imports, replacements approved
-  during bundled pack import, and DLLs imported from the game folder. Profiles
-  continue selecting the active copy by mod ID. Per-profile and per-build
-  version selection remains open.
+  during bundled pack import, and DLLs imported from the game folder.
 - Library moves and imports share the loader's operation lock with Apply.
   When a move fails, the loader attempts to return all moved packages to their
   original folders and reports any archive location that still needs recovery.
@@ -33,3 +31,26 @@ The focused tests cover bundled and imported copies, duplicate IDs, dependent
 mods and saved profiles, preservation of local edits during replacement,
 managed deployment cleanup, and rollback after failed moves or import
 validation.
+
+## Exact package revisions in profiles
+
+Use `profile revisions <mod-id>` to list retained revisions and archived
+package paths. `profile retain <mod-id>` captures the active package. Pass
+`--archive <path>` to capture one of its archived copies. The snapshot keeps
+the full package and local edits in the loader's `mod-revisions/` directory.
+Identical snapshots share a digest. Two packages with the same version label
+can have different digests.
+
+Use `profile pin <name> <mod-id> <sha256>` for a profile's default revision.
+Add `--build <Steam-build-id>` to override it for a stock executable identified
+by its SHA-256. Profiles use the default pin when the verified game build has
+no override and follow the active library copy when the mod has neither pin.
+`profile unpin` clears the matching default or build-specific selection.
+Saving ordinary profile selections preserves its pins.
+
+Apply verifies the selected snapshot, checks its compatibility, and records
+its digest in the deployment receipt. A changed, missing, or incompatible
+pinned revision is reported without substituting the active library copy.
+Recovery after a game update uses the recorded revision if it is still
+available and compatible. Edit configurations in the deployed game or
+profile, or edit a library copy and retain it as another revision.

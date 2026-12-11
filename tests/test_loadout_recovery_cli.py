@@ -30,6 +30,7 @@ class Preview:
     chainload_mods_dirs: tuple[tuple[str, str], ...] = (("third-party.dll", "dt_loader_mods/third-party"),)
     profile_dir: Path | None = Path("Recorded profile").resolve()
     blockers: tuple[str, ...] = ()
+    revision_pins: tuple[tuple[str, str], ...] = ()
 
     @property
     def can_stage(self):
@@ -111,6 +112,7 @@ class TestLoadoutRecoveryCLI(unittest.TestCase):
             chainload_dlls=self.plan.chainload_dlls, chainload_mods_dirs=dict(self.plan.chainload_mods_dirs),
             preserve_foreign_host=True, overlay_order=["overlay"], profile_dir=self.plan.profile_dir,
             allow_unknown_build_survival=False, backup_saves=False, omitted_mod_ids=omitted, switch_saves=False,
+            expected_profile_exe_sha256=None,
         )
 
     def test_empty_recovery_selection_stays_empty_and_keeps_explicit_save_switch(self):

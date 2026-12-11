@@ -418,6 +418,7 @@ class ModPackage:
     requires_versions: tuple[tuple[str, str], ...] = ()
     provides_services: tuple[tuple[str, int], ...] = ()
     requires_services: tuple[tuple[str, str, int], ...] = ()
+    revision_sha256: str | None = None
 
     @property
     def is_plugin(self) -> bool:
@@ -482,6 +483,7 @@ class LoadoutRecoveryPreview:
     profile_dir: Path | None = None
     blockers: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    revision_pins: tuple[tuple[str, str], ...] = ()
 
     @property
     def can_stage(self) -> bool:
@@ -2897,6 +2899,8 @@ def migrate_tow_profile_selection(
 ) -> tuple[list[str], str | None]:
     """Apply the Tow consolidation to a loaded profile while preserving its saved IDs."""
     if LEGACY_TOW_ID not in requested_ids or not any(_includes_tow_optimizer(mod) for mod in mods):
+        return requested_ids, None
+    if any(mod.id in (LEGACY_TOW_ID, CORE_OPTIMIZATIONS_ID) and mod.revision_sha256 for mod in mods):
         return requested_ids, None
     remaining = [mid for mid in requested_ids if mid != LEGACY_TOW_ID]
     if CORE_OPTIMIZATIONS_ID in requested_ids:
@@ -5593,14 +5597,27 @@ def inspect_loadout_recovery(
     target_profile, profile_error = _recovery_profile(state, profile_dir)
 
     packages = {mod.id: mod for mod in mods}
+    recorded_revisions = _recorded_file_digests(state, "mod_revisions")
+    revision_errors = {}
+    if "mod_revisions" in state and recorded_revisions != state["mod_revisions"]:
+        return LoadoutRecoveryPreview(blockers=("The last Apply has invalid package revision records.",))
+    for mod_id, digest in recorded_revisions.items():
+        if mod_id not in applied:
+            continue
+        try:
+            packages[mod_id] = _load_retained_mod(data_dir, mod_id, digest)
+        except ValueError as exc:
+            packages.pop(mod_id, None)
+            revision_errors[mod_id] = str(exc)
     applied_packages = [packages[mod_id] for mod_id in applied if mod_id in packages]
     report = mod_build_compatibility(applied_packages, exe_sha, detected_build, branch)
     report.extend(ModBuildCompatibility(
-        mod_id, mod_id, "Missing from library", "Import this package again to use it.",
+        mod_id, mod_id, "Pinned revision unavailable" if mod_id in revision_errors else "Missing from library",
+        revision_errors.get(mod_id, "Import this package again to use it."),
     ) for mod_id in applied if mod_id not in packages)
 
     available = {entry.mod_id for entry in report if not entry.excluded and entry.mod_id in packages}
-    reduced, selection_notes = reconcile_mod_selection(list(mods), available - recent_lookup)
+    reduced, selection_notes = reconcile_mod_selection(list(packages.values()), available - recent_lookup)
     safe_ids = tuple(mod_id for mod_id in applied if mod_id in reduced)
     omitted_ids = tuple(mod_id for mod_id in applied if mod_id not in reduced)
     chainloads, isolation, notes = _recovery_chainloads(game, state, [packages[mod_id] for mod_id in safe_ids])
@@ -5624,6 +5641,7 @@ def inspect_loadout_recovery(
         overlay_order=tuple(mod_id for mod_id in order if mod_id in reduced),
         chainload_dlls=chainloads, chainload_mods_dirs=isolation, profile_dir=target_profile,
         blockers=tuple(blockers), notes=tuple(notes),
+        revision_pins=tuple((mod_id, recorded_revisions[mod_id]) for mod_id in safe_ids if mod_id in recorded_revisions),
     )
 
 
@@ -6265,6 +6283,7 @@ def deploy_to_steam(
     chainload_mods_dirs: dict[str, str] | Sequence[str] | None = None,
     omitted_mod_ids: Collection[str] = (),
     switch_saves: bool = False,
+    expected_profile_exe_sha256: str | None = None,
 ) -> dict:
     """Deploy the selected loadout and undo recorded installation writes if Apply fails."""
     game_dir = game_dir.expanduser().resolve()
@@ -6284,11 +6303,16 @@ def deploy_to_steam(
     if data_dir.is_relative_to(game_dir) or game_dir.is_relative_to(data_dir):
         raise ValueError("Choose loader storage outside the Steam game directory")
 
-    check_mod_requirements(enabled_mods)
-
     with operation_lock(data_dir), ExitStack() as locks:
         _check_no_pending_apply(data_dir, game_dir)
         now_ns = time.time_ns()
+        selected_revisions = {mod.id: mod.revision_sha256 for mod in enabled_mods if mod.revision_sha256 is not None}
+        if selected_revisions:
+            enabled_mods = [
+                _load_retained_mod(data_dir, mod.id, mod.revision_sha256) if mod.revision_sha256 is not None else mod
+                for mod in enabled_mods
+            ]
+        check_mod_requirements(enabled_mods)
 
         # Read previous deployment state up front so stock/provider/file fingerprints and stale cleanup carry forward.
         prev_native_mods: set[str] = set()
@@ -6369,8 +6393,10 @@ def deploy_to_steam(
             prev_stock_fps,
             stock_fps_out,
             now_ns=now_ns,
-            full_verify=full_verify,
+            full_verify=full_verify or expected_profile_exe_sha256 is not None or bool(selected_revisions),
         )
+        if expected_profile_exe_sha256 is not None and exe_hash != expected_profile_exe_sha256:
+            raise ValueError("Dirt Town changed since the profile was resolved. Load the profile again for this build.")
         stock_digests["dirttown.exe"] = exe_hash
         detected_build, manifest_name = detect_stock_build(exe_hash, loader_dir)
         steam_branch, steam_manifest_build = steam.detect_steam_branch(game_dir)
@@ -6380,6 +6406,10 @@ def deploy_to_steam(
 
         # Determine whether update-safe survival mode applies on an unrecognized build.
         candidate_surviving = [mod for mod in enabled_mods if mod.supports_exe(exe_hash)]
+        incompatible_pins = [mod.id for mod in enabled_mods if mod.id in selected_revisions
+                             and not _pinned_revision_fits(mod, exe_hash, detected_build, steam_branch)]
+        if incompatible_pins:
+            raise ValueError(f"Pinned revisions do not support this Dirt Town executable: {', '.join(sorted(incompatible_pins))}.")
         can_survive_unknown = (
             detected_build is None
             and allow_unknown_build_survival
@@ -7653,6 +7683,9 @@ def deploy_to_steam(
         }
         if effective_profile_dir is not None:
             state["profile_dir"] = str(effective_profile_dir)
+        if selected_revisions:
+            state["mod_revisions"] = {mod_id: digest for mod_id, digest in selected_revisions.items()
+                                      if mod_id in all_enabled_ordered}
         if new_proxy_version_digests:
             state["proxy_version_alias_sha256"] = new_proxy_version_digests
         if new_winmm_digests:
@@ -8256,9 +8289,10 @@ def discover_mod_config_files(
     def add_if_valid(p: Path) -> None:
         try:
             if p.is_file() and not p.is_symlink() and p.suffix.lower() in ALLOWED_CONFIG_EXTENSIONS:
-                if p.name == PKG_META_FILENAME:
+                resolved = p.resolve()
+                if p.name == PKG_META_FILENAME or (mod.revision_sha256 and resolved.is_relative_to(mod.root_dir)):
                     return
-                candidates.append(p.resolve())
+                candidates.append(resolved)
         except OSError:
             return
 
@@ -8446,7 +8480,123 @@ def load_profiles(data_dir: Path) -> dict[str, dict[str, Any]]:
             "chainload_dlls": [x for x in entry.get("chainload_dlls", []) if isinstance(x, str)],
             "chainload_mods_dirs": clean_iso_p,
         }
+        if "revision_pins" in entry:
+            out[name]["revision_pins"] = entry["revision_pins"]
     return out
+
+
+def _profile_revision_pins(raw: object) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        raise ValueError("Profile revision pins must be an object keyed by mod ID.")
+    result: dict[str, dict[str, Any]] = {}
+    for mod_id, pin in raw.items():
+        if not isinstance(mod_id, str) or not ID_PATTERN.fullmatch(mod_id) or not isinstance(pin, dict):
+            raise ValueError(f"Invalid profile revision pin for {mod_id!r}.")
+        if pin.keys() - {"default", "builds"}:
+            raise ValueError(f"Invalid revision pin fields for {mod_id}.")
+        default = _read_recorded_digest(pin.get("default"))
+        if "default" in pin and default is None:
+            raise ValueError(f"Invalid default revision digest for {mod_id}.")
+        builds = pin.get("builds", {})
+        if not isinstance(builds, dict) or any(
+            not isinstance(build, str) or re.fullmatch(r"[0-9]+", build) is None or _read_recorded_digest(digest) is None
+            for build, digest in builds.items()
+        ):
+            raise ValueError(f"Invalid game build revision pins for {mod_id}.")
+        if default is not None or builds:
+            result[mod_id] = {"builds": dict(builds)}
+            if default is not None:
+                result[mod_id]["default"] = default
+    return result
+
+
+def _load_retained_mod(data_dir: Path, mod_id: str, digest: str) -> ModPackage:
+    from revisions import load_revision
+
+    try:
+        package = load_revision(data_dir, mod_id, digest)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot use pinned revision {digest} of {mod_id}. {exc}") from exc
+    return replace(package, revision_sha256=digest)
+
+
+def _pinned_revision_fits(package: ModPackage, exe_sha: str, build: str | None, steam_branch: str | None) -> bool:
+    if package.kind == "official":
+        expected_format = expected_official_format_for_build(build, steam_branch)
+        return expected_format is None or (expected_format != 0 and official_mod_format(package) == expected_format)
+    return package.supports_exe(exe_sha)
+
+
+def resolve_profile_revisions(
+    mods: list[ModPackage], profile: dict[str, Any], data_dir: Path, game_dir: Path | None, loader_dir: Path,
+) -> tuple[list[ModPackage], str | None]:
+    """Resolve enabled package revisions against an inspected executable without changing the library."""
+    configured = _profile_revision_pins(profile.get("revision_pins", {}))
+    pins = {mod_id: configured[mod_id] for mod_id in profile["enabled_ids"] if mod_id in configured}
+    if not pins:
+        return mods, None
+
+    exe_sha = None
+    build = None
+    steam_branch = None
+    if game_dir is not None:
+        exe = game_dir.expanduser() / "dirttown.exe"
+        try:
+            if exe.is_symlink() or not exe.is_file():
+                raise ValueError(f"Choose a Dirt Town folder with a regular {exe.name} to resolve package revisions.")
+            exe_sha = sha256_file(exe)
+        except OSError as exc:
+            raise ValueError(f"Could not read {exe.name} to resolve package revisions. {exc}") from exc
+        build, _ = detect_stock_build(exe_sha, loader_dir)
+        steam_branch, _ = steam.detect_steam_branch(game_dir)
+    if build is None and any(pin["builds"] for pin in pins.values()):
+        raise ValueError("Choose a known stock Dirt Town build to resolve this profile's build-specific revisions.")
+
+    resolved = {mod.id: mod for mod in mods}
+    for mod_id, pin in pins.items():
+        digest = pin["builds"].get(build, pin.get("default"))
+        if digest is None:
+            continue
+        package = _load_retained_mod(data_dir, mod_id, digest)
+        if exe_sha is not None and not _pinned_revision_fits(package, exe_sha, build, steam_branch):
+            raise ValueError(f"Pinned revision {digest} of {mod_id} does not support Dirt Town build {build or 'unknown'}.")
+        resolved[mod_id] = package
+    return sorted(resolved.values(), key=lambda mod: (-mod.default_priority, mod.name.lower(), mod.id)), exe_sha
+
+
+def _write_profiles(data_dir: Path, profiles: dict[str, dict[str, Any]]) -> None:
+    payload = {"schema": 1, "profiles": {key: profiles[key] for key in sorted(profiles)}}
+    atomic_write(data_dir / PROFILES_FILENAME, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+
+
+def set_profile_revision(
+    data_dir: Path, name: str, mod_id: str, digest: str | None, *, build: str | None = None,
+) -> None:
+    """Update one default or build-specific pin under the profile operation lock."""
+    if not ID_PATTERN.fullmatch(mod_id) or (build is not None and re.fullmatch(r"[0-9]+", build) is None):
+        raise ValueError("Use a valid mod ID and numeric Dirt Town build ID.")
+    if digest is not None and _read_recorded_digest(digest) is None:
+        raise ValueError("Use the full 64-character lowercase SHA-256 of a retained revision.")
+    data_dir = data_dir.expanduser().resolve()
+    with operation_lock(data_dir):
+        profiles = load_profiles(data_dir)
+        if name not in profiles:
+            raise ValueError(f"Profile not found: {name}")
+        profile = profiles[name]
+        pins = _profile_revision_pins(profile.get("revision_pins", {}))
+        rule = pins.setdefault(mod_id, {"builds": {}})
+        target, key = (rule, "default") if build is None else (rule["builds"], build)
+        if digest is None:
+            target.pop(key, None)
+        else:
+            _load_retained_mod(data_dir, mod_id, digest)
+            target[key] = digest
+        pins = _profile_revision_pins(pins)
+        if pins:
+            profile["revision_pins"] = pins
+        else:
+            profile.pop("revision_pins", None)
+        _write_profiles(data_dir, profiles)
 
 
 def save_profile(
@@ -8456,6 +8606,8 @@ def save_profile(
     overlay_order: list[str] | tuple[str, ...] | None = None,
     chainload_dlls: list[str] | tuple[str, ...] | None = None,
     chainload_mods_dirs: dict[str, str] | Sequence[str] | None = None,
+    *,
+    revision_pins: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Save or update a named mod profile atomically in `<data_dir>/profiles.json`."""
     clean_name = (name or "").strip()
@@ -8493,9 +8645,15 @@ def save_profile(
     }
     with operation_lock(data_dir):
         profiles = load_profiles(data_dir)
+        previous = profiles.get(clean_name, {})
+        if revision_pins is not None:
+            pins = _profile_revision_pins(revision_pins)
+            if pins:
+                record["revision_pins"] = pins
+        elif "revision_pins" in previous:
+            record["revision_pins"] = previous["revision_pins"]
         profiles[clean_name] = record
-        payload = {"schema": 1, "profiles": {k: profiles[k] for k in sorted(profiles)}}
-        atomic_write(data_dir / PROFILES_FILENAME, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+        _write_profiles(data_dir, profiles)
     return record
 
 
@@ -8508,8 +8666,7 @@ def delete_profile(data_dir: Path, name: str) -> bool:
         if clean_name not in profiles:
             return False
         del profiles[clean_name]
-        payload = {"schema": 1, "profiles": {k: profiles[k] for k in sorted(profiles)}}
-        atomic_write(data_dir / PROFILES_FILENAME, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+        _write_profiles(data_dir, profiles)
         return True
 
 
