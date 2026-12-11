@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "tx240-trencher",
   "name": "STRATA TX240 Tracked Rock Trencher",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "summary": "Standalone 24-tonne hydrostatic tracked rock trencher mod (47-part QH4M v2 CAD mesh with +0.72 m elevating ROPS cab, symmetric twin coaxial lift cylinders, articulated crumber shoe, elevated 4.1 m shiftable cross-conveyor, 4 closed-spline track/chain/conveyor loops, real Ground trench excavation across materials.toml IDs, ballistic rooster-tail spoil arc, 17-WAV 6.8L I6 turbo-diesel bank, and 14 spatial mechanical/cab SFX) powered by Dirt Town Vehicle Framework.",
   "multiplayer": {
     "scope": "all_players",

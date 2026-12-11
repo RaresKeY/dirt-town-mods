@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "baja-buggy",
   "name": "Class-1 Baja 1-Seater Turbo Buggy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "summary": "Standalone Class-1 Baja 1-Seater Turbo Buggy vehicle mod (43-part QH4M v2 CAD mesh with 4-corner articulated double wishbones, coilovers, 29-inch forged beadlock tyres, front 20m winch, 17-WAV 900cc turbo I3 CVT engine bank, and 12 spatial off-road suspension/turbo-flutter/drift SFX) powered by Dirt Town Vehicle Framework.",
   "multiplayer": {
     "scope": "all_players",

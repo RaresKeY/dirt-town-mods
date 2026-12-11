@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "qh400-helicopter",
   "name": "Dirt Town Quartz QH-400 Utility Helicopter",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "summary": "Flyable Quartz QH-400 twin-turbine utility helicopter with 6-DOF rotor aerodynamics, obstacle/rotor-strike physics, fuel flameout & ground refueling, Dirt Town-inspired Dual-Hand/Farm-Sim Mouse/Classic WASD/Gamepad controls, 48 articulated CAD/PBR parts (61,544 triangles, live 3D cockpit gauges & contact shadow), 16-heli co-op & co-pilot support, Dirt Town 3-band vehicle shading, temporal motion vectors, vanilla paper HUD, and 48 kHz stereo spatial audio.",
   "multiplayer": {
     "scope": "all_players",

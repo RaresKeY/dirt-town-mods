@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "s70-skidsteer",
   "name": "S70 Compact Skid-Steer Loader",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "summary": "Standalone S70 Compact Skid-Steer vehicle mod (repaired 36-part QH4M v2 PBR/bucket/cab CAD mesh, 22-link continuous tracks + TyreU wheel deflation, hollow bucket collision, Vehicle Framework 2.0 Jolt Dynamic physics, 17-WAV 2.4L I4 hydrostatic turbo-diesel bank, and 15 spatial hydraulic/bucket/cab SFX) powered by Dirt Town Vehicle Framework.",
   "multiplayer": {
     "scope": "all_players",

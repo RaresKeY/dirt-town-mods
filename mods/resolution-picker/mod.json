@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "resolution-picker",
   "name": "Dirt Town Resolution Picker",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "summary": "Adds a Settings -> Graphics -> Resolution selector supporting fullscreen display modes (persisted to settings.fullscreen.dat) and centered windowed presets.",
   "multiplayer": {
     "scope": "client_only",

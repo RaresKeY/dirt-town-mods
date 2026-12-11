@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "multiplayer-optimizations",
   "name": "Dirt Town Multiplayer Optimizations & 16-Player Co-op",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "summary": "Reworked multiplayer networking pipeline and 16-player co-op expansion. Includes stock-safe 16-bit P2P link sync (0xF1), 16-slot bed deposit sequence sync (0xF2), terrain backpressure, pooled compression, adaptive ghost updates, higher send limits, cached connection info, and tow-chain ownership handoff. Requires Core Optimizations, which includes the optional tow-chain solver.",
   "multiplayer": {
     "scope": "all_players",

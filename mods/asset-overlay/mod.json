@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "asset-overlay",
   "name": "Dirt Town Asset & TOML Overlay",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "summary": "Non-destructive data.pack loose-file override, ordered overlay roots (dt_overlays/order.toml), full-.toml key-level merger, in-memory [[site_edit]] patching, and unknown-build AOB survival mode; exposes the dt.asset_overlay v1 service API without touching stock data.pack on disk.",
   "multiplayer": {
     "scope": "client_only",

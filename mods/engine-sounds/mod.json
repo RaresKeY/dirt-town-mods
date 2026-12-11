@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "engine-sounds",
   "name": "Dirt Town Engine Sounds",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "summary": "Client-only 48 kHz stereo 3D stock vehicle engine audio overhaul & clean-room sound bank library (13 calibrated Dirt Town, UTV, motocross & hydrostatic V8 dozer profiles across 12 WAV banks + 5 shared wheeled/tracked undercarriage WAVs), equal-power panning, bounded Doppler, dual-build stock voice replace/blend with zero reverb bleed (defaulting to Replace Stock), and the dt.engine_sounds v1 stock-bank service API.",
   "multiplayer": {
     "scope": "client_only",

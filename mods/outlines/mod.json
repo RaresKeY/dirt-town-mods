@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "outlines",
   "name": "Dirt Town Outline Toggle",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "summary": "Defaults world black ink outlines to Off (zero-cost O(1) pass bypass) and optimizes the core GPU outline pass (in-place premultiplied blend, scalar-SSA hover gate, 1-px SM 6.2 quad shuffle) with exact visual parity.",
   "multiplayer": {
     "scope": "client_only",
