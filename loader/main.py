@@ -54,6 +54,7 @@ from core import (  # noqa: E402
     uninstall_from_steam,
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle  # noqa: E402
+from package_check import check_package, known_build_ids  # noqa: E402
 try:
     from packs import (  # noqa: E402
         PACK_ZIP_SUFFIX,
@@ -650,6 +651,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--game", type=Path, help="Steam Dirt Town folder (optional; used for pack build checks/configs)")
     p_imp.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (optional; used with --import-configs)")
 
+    p_check = sub.add_parser("check-package", help="Validate a mod package before publishing")
+    p_check.add_argument("path", type=Path, help="Path to the mod ZIP, extracted folder or loose DLL")
+    p_check.add_argument("--dependency", type=Path, action="append", default=[], metavar="PATH",
+                         help="Supply a required mod package (repeatable)")
+    p_check.add_argument("--build", choices=known_build_ids(), action="append", default=[],
+                         help="Require compatibility with a known Steam build (repeatable)")
+    p_check.add_argument("--json", action="store_true", help="Print the result as JSON")
+
     p_stat = sub.add_parser("status", help="Inspect Steam game runtime host and active mod status")
     p_stat.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_stat.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (<AppData>/Dirt Town/<account_id>)")
@@ -873,6 +882,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"  Summary : {pkg.summary}")
                 if pkg.requires:
                     print(f"  Requires: {', '.join(pkg.requires)}")
+        elif args.command == "check-package":
+            report = check_package(args.path, args.dependency, args.build, LOADER_DIR)
+            if args.json:
+                print(json.dumps({"valid": report.valid, **asdict(report)}, indent=2))
+            else:
+                if report.mod_id:
+                    print(f"{report.name} v{report.version} ({report.mod_id})")
+                _print_cli_trust_warnings(report.untrusted_dlls, "Package check")
+                for provider in report.providers:
+                    print(f"External provider • {provider}")
+                for build in report.builds:
+                    for row in build.compatibility:
+                        print(f"{build.label} · {row.mod_id} · {row.status}. {row.detail}")
+                    for gap in build.missing_shader_patches:
+                        print(f"  {gap}")
+                for error in report.errors:
+                    print(f"Error • {error}", file=sys.stderr)
+                print("Package check passed." if report.valid else "Package check failed.")
+            return 0 if report.valid else 1
         elif args.command == "status":
             st = inspect_game(
                 args.game, kit_dir, LOADER_DIR,

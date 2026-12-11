@@ -25,7 +25,7 @@ The loader makes zero network requests, performs no auto-updates, and never down
 ### 3. Universal Mod Archive Classification & Import
 `import_mod_source()` accepts ZIPs, extracted folders, and standalone Win64 DLLs. Qt and Tk expose **Import Mod / Pack…**, **Import Folder…**, and drag-and-drop. The CLI accepts `import <path>`. Folder imports snapshot regular files, reject links, junctions and case-insensitive path collisions, and use the ZIP importer's classification, checksums and trust checks. New folder and loose DLL imports are staged unchecked. Extract `.7z` and `.rar` files before importing.
 
-`import_mod_zip()` rejects unsafe relative paths, symlink entries, nested ZIP/7z/RAR archives and oversized packages (`MAX_IMPORT_BYTES = 512 MiB`, `MAX_IMPORT_FILES = 2048`). It strips wrapper folders, validates `SHA256SUMS` when present, and classifies archives into `ModPackage.kind` values. Non-native packages get a normalized `.dt-pkg.json` sidecar so `discover_mods()` can load every kind:
+`import_mod_zip()` rejects unsafe relative paths, names reserved on Windows, case-insensitive path collisions, symlinks, nested ZIP/7z/RAR archives and oversized packages (`MAX_IMPORT_BYTES = 512 MiB`, `MAX_IMPORT_FILES = 2048`). It strips wrapper folders, validates `SHA256SUMS` when present, and classifies archives into `ModPackage.kind` values. Non-native packages get a normalized `.dt-pkg.json` sidecar so `discover_mods()` can load every kind:
 1. `plugin` / `shader_pack` (`Native` / `Native Shaders`) — Native `mod.json` schema v2 (`plugin.abi_version == 1`, Win64 PE32+ verified via `verify.verify_win64_dll`, `.dxilpatch`/`.dtmat` validated).
 2. `proxy_version` (`Chainload DLL`) — Foreign `version.dll` proxy (PE32+ verified, safely inspected without executing for `ModLoaderApi`/`ModLoaderMachineDisplay`/`DT-MOD-LOADER-VERSION=`, `DT_PROTECTED_PACKS`, and `Mod Menu Files` markers, while rejecting any build of Dirt Town Native Mod Loader's own runtime host via `OWN_HOST_SIGNATURE` so it can never be imported or self-chainloaded). `import_foreign_dll_from_game()` also converts an unmanaged foreign `<game_dir>/version.dll` or `<game_dir>/winmm.dll` into a managed proxy package in one click.
 3. `proxy_winmm` (`Proxy DLL`) — Foreign `winmm.dll` proxy (PE32+ verified) plus tracked companion files (`data/*.toml`, `mod_tools/*`, config files); any two `proxy_winmm` mods conflict symmetrically.
@@ -253,8 +253,30 @@ refusing a loadout with no surviving mod or chainload.
   conflict and whether changing load order would help.
 - [ ] Look into restoring the last working loadout after a failed Apply or
   a game update, including a way to start with recently added mods disabled.
-- [ ] Look into a package checker mod authors can run before publishing to catch
-  missing files, unsupported dependencies, and build compatibility gaps.
+- [x] Add an author package checker for missing files, dependencies, and build
+  compatibility gaps. [Package check](#package-check)
+
+### Package check
+
+Run `check-package <path>` from the loader CLI before publishing a single mod
+ZIP, extracted mod folder or standalone Win64 DLL. Supply required mod packages
+with repeatable `--dependency <path>`. Add `--build <id>` to require coverage of
+a known Steam build beyond the package's declared builds. Use `--json` for
+machine-readable results.
+
+The command runs the same importer as the desktop and CLI in a temporary
+library. It validates payload files and supplied checksums, resolves transitive
+requirements, checks conflicts and cycles, and reports external providers and
+DLL hashes that need trust review. For native packages it checks declared
+executable hashes and shipped shader deltas against the loader's stock
+profiles. Official packages are checked for their supported format. It reports
+unverified compatibility for formats that lack a build check. Missing or
+incompatible requirements, invalid payloads, and unsupported build claims
+return exit status 1.
+
+The check never loads a DLL or writes to the game, loader library, preferences
+or profiles. Results cover the supplied packages and the shipped stock
+profiles. Live gameplay and provider checks happen separately.
 
 ### Vanilla and modded save switching
 
@@ -267,11 +289,15 @@ refusing a loadout with no surviving mod or chainload.
   the loader offers the matching backup. Verify that restoring with the game
   closed and a compatible loadout preserves any current save before restoring
   progress.
-  The published v0.6.5 Windows CLI passed Apply, Uninstall, and backup
-  recovery on isolated copies in Wine. Recovery replayed a refusal log
-  against an actual Flower Hill backup and preserved distinct current
-  progress. Native Windows game load, a real refusal, live Steam Cloud,
-  and the next extracted bundle remain open.
+  The published v0.6.5 and v0.6.7 Windows All-in-One CLIs passed Apply,
+  Uninstall, and backup recovery on isolated Public copies in Wine. The
+  v0.6.7 check preserved a copied Flower Hill save through Apply and
+  Uninstall. A replayed refusal selected the original game backup and
+  restored it byte-for-byte after backing up newer progress. Two save-set
+  round trips restored the latest vanilla slots, a synthetic mod save and
+  sidecar, and added, edited and deleted managed map files. Live game
+  loading and repeated switches on native Windows, a game-generated refusal,
+  and Steam Cloud sync still need verification.
 
 Use **Advanced → Save sets** in either desktop loader or pass
 `--switch-saves` to `apply`, `profile load --game GAME`, or `uninstall`.

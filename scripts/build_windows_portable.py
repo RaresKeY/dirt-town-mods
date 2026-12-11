@@ -290,6 +290,7 @@ def build_portable_zip(
         "dxilpatch.py",
         "library.py",
         "main.py",
+        "package_check.py",
         "packs.py",
         "save_sets.py",
         "saves.py",

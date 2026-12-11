@@ -483,7 +483,7 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
         self.assertGreaterEqual(br_src.count('"win_dnd.py"'), 2)
 
         required_loader_files = {
-            "loader/library.py", "loader/save_sets.py", "loader/updates.py", "loader/win_dnd.py",
+            "loader/library.py", "loader/package_check.py", "loader/save_sets.py", "loader/updates.py", "loader/win_dnd.py",
             *(f"loader/{manifest}" for _, manifest in KNOWN_STOCK_BUILDS.values()),
         }
 

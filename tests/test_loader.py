@@ -23,7 +23,7 @@ sys.path.insert(0, str(LOADER_DIR))
 
 import core  # noqa: E402
 import steam  # noqa: E402
-from verify import sha256_bytes, sha256_file  # noqa: E402
+from verify import STOCK_EXE_27140130_SHA256, STOCK_EXE_27290801_SHA256, sha256_bytes, sha256_file  # noqa: E402
 
 
 def make_synthetic_win64_dll(tag: bytes) -> bytes:
@@ -1085,6 +1085,120 @@ class TestLoader(unittest.TestCase):
             # Missing dirs never crash.
             with patch.object(steam.sys, "platform", "linux"):
                 self.assertEqual(steam.discover_profile_dirs(root / "nonexistent/common/Dirt Town"), [])
+
+    def test_check_package_resolves_dependencies_without_using_the_installed_library(self):
+        import main as cli
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data = root / "data"
+            (data / "mods").mkdir(parents=True)
+            (data / "mods/marker").write_bytes(b"existing library")
+            check_zip = root / "main.zip"
+            required_zip = root / "required.zip"
+            folder = root / "Unpacked Main"
+            primary_sha = STOCK_EXE_27140130_SHA256
+            make_synthetic_plugin_zip(check_zip, "main-mod", "Main", "main.dll", primary_sha, requires=["required"])
+            make_synthetic_plugin_zip(required_zip, "required", "Required", "required.dll", primary_sha)
+            with zipfile.ZipFile(check_zip) as archive:
+                archive.extractall(folder)
+
+            def run(*args):
+                with redirect_stdout(io.StringIO()) as output:
+                    status = cli.main(["--data", str(data), "check-package", "--json", str(folder), *args])
+                return status, json.loads(output.getvalue())
+
+            status, result = run()
+            self.assertEqual(status, 1)
+            self.assertTrue(any("requires required" in message for message in result["errors"]))
+            status, result = run("--dependency", str(required_zip), "--build", "27140130")
+            self.assertEqual(status, 0)
+            self.assertTrue(result["valid"])
+            self.assertEqual(result["mod_id"], "main-mod")
+            self.assertEqual(len(result["untrusted_dlls"]), 2)
+            self.assertEqual([entry["build_id"] for entry in result["builds"]],
+                             sorted(build for build, _ in core.KNOWN_STOCK_BUILDS.values()))
+            self.assertEqual(list(data.iterdir()), [data / "mods"])
+            self.assertEqual(list((data / "mods").iterdir()), [data / "mods/marker"])
+            self.assertEqual((data / "mods/marker").read_bytes(), b"existing library")
+            self.assertFalse((folder / ".dt-pkg.json").exists())
+            status, result = run("--dependency", str(required_zip), "--build", "27290801")
+            self.assertEqual(status, 1)
+            self.assertIn("the manifest excludes", " ".join(result["errors"]).lower())
+
+            make_synthetic_plugin_zip(required_zip, "required", "Required", "required.dll", primary_sha,
+                                      requires=["main-mod"])
+            status, result = run("--dependency", str(required_zip))
+            self.assertEqual(status, 1)
+            self.assertTrue(any("Dependency cycle" in message for message in result["errors"]))
+            (folder / "main.dll").write_bytes(b"tampered")
+            status, result = run()
+            self.assertEqual(status, 1)
+            self.assertIn("checksum mismatch", result["errors"][0])
+
+    def test_check_package_reports_missing_assets_and_official_format_compatibility(self):
+        from package_check import check_package
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "broken.zip"
+            make_synthetic_plugin_zip(source, "bad-assets", "Broken", "mod.dll", STOCK_EXE_27140130_SHA256)
+            with zipfile.ZipFile(source) as archive:
+                manifest = json.loads(archive.read("mod.json"))
+                manifest["assets"] = ["assets/missing.bin"]
+                dll = archive.read("mod.dll")
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("mod.json", json.dumps(manifest))
+                archive.writestr("mod.dll", dll)
+            report = check_package(source, (), (), LOADER_DIR)
+            self.assertFalse(report.valid)
+            self.assertIn("Missing or invalid declared asset", report.errors[0])
+
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("assets/one.bin", b"one")
+                archive.writestr("Assets/two.bin", b"two")
+            report = check_package(source, (), (), LOADER_DIR)
+            self.assertFalse(report.valid)
+            self.assertIn("Conflicting archive paths", report.errors[0])
+
+            official = root / "Official"
+            official.mkdir()
+            (official / "mod.toml").write_text('format = 2\nid = "stock-mod"\nversion = 1\n')
+            self.assertTrue(check_package(official, (), ("27290801",), LOADER_DIR).valid)
+            report = check_package(official, (), ("27184849",), LOADER_DIR)
+            self.assertFalse(report.valid)
+            self.assertIn("does not load official machine packages", report.errors[0])
+
+    def test_check_package_requires_shader_deltas_for_claimed_builds(self):
+        from package_check import check_package
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "sample"
+            (source / "patches").mkdir(parents=True)
+            manifest = {
+                "schema": 2, "id": "shader-test", "name": "Shader Test",
+                "steam_build_id": "27184849", "stock_exe_sha256": core.STOCK_EXE_SHA256,
+                "supported_steam_builds": ["27290801"],
+                "supported_exe_sha256": [STOCK_EXE_27290801_SHA256],
+                "shader_pack": {"patches_dir": "patches", "mod_toml": "mod.toml"},
+            }
+            (source / "mod.json").write_text(json.dumps(manifest))
+            (source / "mod.toml").write_text("name = 'Shader Test'\n")
+            public_shader, staging_shader = b"stock public code", b"stock staging code"
+            (source / "patches/test_fs.dxilpatch").write_bytes(
+                core.dxilpatch.build_dxil_patch(public_shader, b"changed code"),
+            )
+            for _, (build, name) in core.KNOWN_STOCK_BUILDS.items():
+                digest = sha256_bytes(staging_shader if build == "27290801" else public_shader)
+                (root / name).write_text(f"{digest}  shaders/test_fs.dxil\n")
+            report = check_package(source, (), (), root)
+            self.assertFalse(report.valid)
+            self.assertIn("no patches/test_fs patch for Steam build 27290801", report.errors[0])
+            (source / "patches/test_fs.27290801.dxilpatch").write_bytes(
+                core.dxilpatch.build_dxil_patch(staging_shader, b"changed code"),
+            )
+            self.assertTrue(check_package(source, (), (), root).valid)
 
     def test_local_folder_import_checks_payload_before_replacing_the_installed_mod(self):
         with tempfile.TemporaryDirectory() as td:

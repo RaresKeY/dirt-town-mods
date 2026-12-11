@@ -3275,10 +3275,24 @@ def import_mod_zip(
             raise ValueError("Archive exceeds maximum uncompressed size limit")
 
         normalized: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
+        seen_paths: dict[str, PurePosixPath] = {}
+        file_paths: set[str] = set()
         for info in members:
             rel = _safe_relpath(info.filename)
-            if not _is_archive_junk(rel):
-                normalized.append((info, rel))
+            if _is_archive_junk(rel):
+                continue
+            for part in rel.parts:
+                _local_source_name(part)
+            for parent in rel.parents:
+                key = parent.as_posix().casefold()
+                if key in file_paths or seen_paths.setdefault(key, parent) != parent:
+                    raise ValueError(f"Conflicting archive paths: {info.filename}")
+            key = rel.as_posix().casefold()
+            if key in seen_paths:
+                raise ValueError(f"Conflicting archive paths: {info.filename}")
+            seen_paths[key] = rel
+            file_paths.add(key)
+            normalized.append((info, rel))
         if not normalized:
             raise ValueError("Archive contains no importable files")
 
