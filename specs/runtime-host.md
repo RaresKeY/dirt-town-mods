@@ -165,6 +165,12 @@ verification](mod-loader.md#verification)
   `1.2.0` was skipped while the provider at `1.1.0` initialized. Updating only
   the provider's manifest version to `1.2.0` let both initialize in dependency
   order. The provider and add-on DLLs were identical across the two runs.
+- Four additional isolated Public `--version` runs checked declared service
+  requirements against actual registrations. The Wine DLL trace showed that
+  the consumer loaded only when the named provider registered service version
+  `2`. It stayed unloaded when the service was absent, registered at version
+  `1`, or registered at version `2` by a different plugin. In the passing case,
+  the provider initialized first and the consumer read the registered service.
 - On Staging `27290801` in headless Proton at 1920×1080 and 125% UI scale,
   **Universal Mods** opened from the title screen. The Mods pager stayed put
   when hovering different entries. The Vehicle Framework SFX control changed
