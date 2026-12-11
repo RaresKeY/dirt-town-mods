@@ -406,12 +406,13 @@ It skips discovered linked directories. The command is read-only.
 Open **Steam Installation → Advanced → Storage Locations…** in either
 desktop loader or run `installed-mods --storage --game <folder>` to locate
 where the installation keeps mods and saved data. The view shows the kit
-and loader library (`--kit` and `--data`), deployment and recovery paths, and the selected
-profile's saves, player settings, backup folders, and save sets. For the runtime
-storage it lists settings and Vehicle Framework and standalone QH-400
-sidecars, including their `.bak` recovery copies. The current stock builds
+and loader library (`--kit` and `--data`), deployment and recovery paths,
+and the selected profile's saves, player settings, backup folders, and save
+sets. It also lists runtime settings and Vehicle Framework and standalone
+QH-400 sidecars, including their `.bak` recovery copies. The current stock builds
 normally use the numeric account profile when Steam is available. The
-game can fall back to its own local profile when Steam is unavailable.
+game can fall back to a profile inside the installation when its usual
+preferences path is unavailable, and uses the local profile without Steam.
 Files beside the account folders may also remain from older layouts.
 Use `--profile-dir` to select the profile whose saves you intend to inspect.
 
@@ -516,11 +517,18 @@ manual or rolling backup. The existing loader backup restore option
 covers Vehicle Framework primaries. Additional sidecars are stored in the
 backup's `sidecars` directory for manual recovery.
 
-Save sets use the explicitly selected profile and leave files beside it
-alone. Dirt Town can also use `out` → `home` → `local` inside the game
-installation as an offline profile. Deployment recovery currently requires
-separate game and profile directory trees, so that nested offline profile
-still needs a verified switching path.
+The Windows v0.6.9 CLI created legacy snapshots on copied Public
+installations. Under Proton, the updated loader resumed those snapshots,
+then switched back to newly captured modded and vanilla versions.
+Both the account profile with a custom map and the explicitly selected
+offline profile with a game-folder overlay passed three byte-for-byte
+checkpoints. Files beside the selected profile and the Steam Cloud marker
+kept their bytes.
+
+Dirt Town can use `out` → `home` → `local` inside the game installation
+as an offline profile. Deployments that write custom maps or official mods
+inside that profile still need separate recovery support for the nested
+game and profile directories.
 
 Presentation-only mods can share the active vanilla saves. A new map-only
 loadout can start with a copy of vanilla progress. A new site-changing
