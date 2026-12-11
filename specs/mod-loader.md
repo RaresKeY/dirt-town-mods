@@ -327,6 +327,110 @@ refusing a loadout with no surviving mod or chainload.
 - [x] Add an author package checker for missing files, dependencies, and build
   compatibility gaps. [Package check](#package-check)
 
+### Chainload import and removal
+
+The December 11 report describes a detected root `version.dll`, a disabled
+import button with a checkmark, and a DLL that remained in the desktop list.
+The checkmark is based on matching a library entry's file hash. The desktop
+supports managed import and automatic preservation. The in-game Chainload
+tab shows the host's DLL load result after launch.
+[Desktop setup](../README.md#option-a--desktop-mod-loader-recommended)
+· [Removal and troubleshooting](../README.md#verifying--troubleshooting-chainloading)
+[Nexus discussion](https://www.nexusmods.com/dirttown/mods/156?tab=posts)
+
+- [ ] **Keep manual selections separate from deployed chainload aliases.**
+  Qt and Tk copy the effective Apply result into the editable Advanced list.
+  With the synthetic deployment fixture, applying a managed proxy, then
+  unchecking it and applying with that stale explicit list deletes the DLL
+  while leaving its alias enabled in `dt_mods.toml`. A further Apply fails
+  with `Plugin DLL not found`. Cover uncheck and library removal, followed
+  by Apply, restart, and reapply in both UIs. Keep explicit user entries,
+  profiles, presets, and deployment rollback working.
+- [ ] **Expose disable, remove, and restore for each chainload source.**
+  Show which DLL came from the library, was entered manually, or was
+  auto-preserved from the root. Show which proxy will own `version.dll` and
+  distinguish imported, selected, applied, and runtime load states. Clearing
+  Advanced currently leaves the auto-preserved alias configured. Give that
+  alias an explicit disable action that keeps the restore copy. The same
+  fixture enabled two aliases for identical bytes when a managed import
+  retained the old auto-preserved alias in Advanced. Migrate to one
+  active copy. Test migration, disable, and uninstall with the original
+  bytes and unrelated player files preserved.
+
+### DTML and community mod compatibility
+
+DTML here means veilednet/keemm4's Dirt Town Mod Loader. Its upstream
+`2.4.0` release first lists support for executable `5c25db8fe242`
+(Steam build `27290801`), including F10 and the code and Luau APIs. Its
+documented standalone install owns the root `version.dll` and discovers
+packages in the game-local `mods/`. Our desktop supports moving the proxy
+behind our host. The reported DTML version and startup log are unknown.
+[DTML on Nexus](https://www.nexusmods.com/dirttown/mods/87)
+· [DTML 2.4.0 release](https://github.com/veilednet/DirtTownModLoader/releases/tag/v2.4.0)
+· [Upstream install and compatibility](https://github.com/veilednet/DirtTownModLoader/blob/main/docs/COMPATIBILITY.md)
+
+- [ ] **Verify DTML standalone and chainloaded on the exact executable.**
+  Use DTML `2.4.0` as the reference on `27290801`. Compare a clean
+  DTML-only profile with a chainloaded profile. Exercise both managed
+  import and automatic preservation. Inventory the upstream archive's
+  `mods/mod_loader/` companions and verify the install, restart, update,
+  and removal paths. Check that DTML's own update and restore behavior
+  leaves our host as the root DLL in chainloaded setups. Start with DTML's
+  default `mods/`, since isolation is applied after DLL load. Capture
+  `dt_mod_loader.log`, `mods/modloader.log`, the deployed roots and
+  versions, and the game mod log. Add our native plugins one at a time
+  if a coexistence failure appears.
+  [Host verification](runtime-host.md#third-party-startup-verification)
+- [ ] **Diagnose absent MJ-Series and VT-55 machines.** Test exact
+  package revisions from the report where available. Use MJ DT10 and
+  MJ DA45 as named DTML fixtures. Check the ZIP layout, DTML's mod
+  discovery, the executable allowlist, any `official/` payload and its
+  format, Forward Station registration, and F10 spawn. The VT-55 page
+  names the older `0.1.0` public executable as its target. Establish its
+  working baseline there and check for a supported format 2 revision
+  before attempting a Staging port. Add a reviewed provider or content
+  adapter where the package contract allows it.
+  [MJ DT10](https://www.nexusmods.com/dirttown/mods/90)
+  · [MJ DA45](https://www.nexusmods.com/dirttown/mods/145)
+  · [VT-55 Dozer](https://www.nexusmods.com/dirttown/mods/178)
+- [ ] **Verify the direct game-format controls.** Check the active profile's
+  `%APPDATA%/Dirt Town/<profile>/mods/` paths, manifest format, game log,
+  and Forward Station spawn with a format 2 machine. Check the reported
+  Portable bridge v1 and Liebherr R9400 separately. Record exact files
+  and verify the same controls with the chainload enabled, including F10
+  with the DTML spawner. The bridge's
+  listing describes an independent game-format install. The Liebherr
+  download's format still needs checking.
+  [Portable bridge v1](https://www.nexusmods.com/dirttown/mods/180)
+  · [Liebherr R9400](https://www.nexusmods.com/dirttown/mods/166)
+  · [Game-format install guidance](https://github.com/veilednet/DirtTownModLoader/blob/main/docs/OFFICIAL_MODS.md)
+- [ ] **Check Better Blasting as a DTML code mod.** On the same build,
+  compare its startup and grouped in-game blasts with DTML alone and
+  chainloaded. Record the mod version, build gate, and any rejected API
+  calls or hooks before adding other plugins. Use the results to identify
+  a package, provider, or coexistence fix.
+  [Better Blasting](https://www.nexusmods.com/dirttown/mods/153)
+- [ ] **Add provider-aware import and diagnostics.** Extend reviewed
+  chainload descriptors and community package metadata with a loader
+  identity, tested version and build ranges, required companions, and
+  discovery roots. Check those before Apply and distinguish missing or
+  incompatible providers from package rejection and runtime startup
+  failures. Cover game-format payloads and legacy catalog entries, code
+  mods, and DTML Luau extensions. Offer an official-format deployment
+  when a matching independent payload exists. Keep package support
+  tied to proved versions and executable hashes.
+  [Authored chainload companions](#authored-chainload-companions)
+  · [Upstream build matrix](https://github.com/veilednet/DirtTownModLoader/blob/main/docs/GAME_VERSIONS.md)
+- [ ] **Inventory adjacent loader integrations.** Evaluate DTMM as a
+  manager that deploys DTML, masterknack's ModLoader as an external
+  launcher, and Dirt Town Mod Menu's standalone proxy and DTML package
+  independently. Check install ownership, path and hotkey conflicts,
+  and any overlapping hooks on their advertised builds before listing
+  supported combinations.
+  [DTMM](https://www.nexusmods.com/dirttown/mods/54)
+  · [ModLoader](https://www.nexusmods.com/dirttown/mods/9)
+  · [Dirt Town Mod Menu](https://www.nexusmods.com/dirttown/mods/122?tab=description)
+
 ### Versioned dependencies
 
 Native `mod.json` schema 2 supports an optional `requires_versions` object.

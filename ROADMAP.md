@@ -68,6 +68,10 @@
   outward and the shared dismount path searches for a clear landing with
   bounded on-foot velocity. Check both cab heights.
   [TX240 playtest](specs/tx240-trencher.md#cab-door-and-dismount-verification)
+- [ ] **Investigate the TX240 trailer board crash on build `27290801`.**
+  Compare the reported `0.1.0-0.6.4` download with the later Vehicle
+  Framework fixes and verify the F10 catalog separately.
+  [TX240 crash follow-up](specs/tx240-trencher.md#forward-station-crash-on-build-27290801)
 - [ ] **Measure desktop loader startup.** A player reported waiting a few
   minutes for the window to open. The loader now defers game inspection until
   after opening and retains checksum results between runs. Linux and both
@@ -91,7 +95,10 @@
   Verify repeated in-game transitions and live Steam Cloud sync.
   [Save switching](specs/mod-loader.md#vanilla-and-modded-save-switching)
 - [ ] **Look into broader mod loader support.** Cover more package formats,
-  existing installs, and third-party loader setups. [Investigation list](specs/mod-loader.md#more-universal-loader-support)
+  existing installs, chainload removal, and provider-aware deployment of
+  DTML and its mods.
+  [Chainload import and removal](specs/mod-loader.md#chainload-import-and-removal)
+  · [DTML compatibility](specs/mod-loader.md#dtml-and-community-mod-compatibility)
 - **Two-lane strategy toward official supported modding ([design/official-modding-strategy.md](design/official-modding-strategy.md)).**
   As Dirt Town's official `format = 1` modding support (vehicles, attachments, custom maps, and upcoming Steam Workshop integration) evolves on `staging` and promotes to public builds, we keep two complementary lanes inside the Universal Mod Loader:
   - **Official Supported Lane (`<profile>/mods/` & `<profile>/sites/`):** custom maps, trailers/attachments, stock-style machines, and future Official Editions of our vehicles once required official primitives (such as custom track rendering, continuous-rotation joints, custom HUDs, and stabilized MP replication) ship.

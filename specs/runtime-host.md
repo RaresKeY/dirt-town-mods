@@ -152,6 +152,23 @@ launching with a replacement. Vendor DLLs are supplied locally.
     The three plugins supply the 16-byte normal output required by both
     Staging builds. Public and Legacy use the height-only call.
 
+## Third-party startup verification
+
+The Chainload tab reports `Loaded` when `LoadLibraryExW` succeeds.
+The host also records the available forwarded exports. DTML's own log
+reports its game build, initialization and package discovery.
+
+- [ ] **Verify the DTML initialization and mod discovery sequence.** With
+  DTML `2.4.0` on `27290801`, check DLL load, which exports forward,
+  a fresh DTML log for the correct executable, and a working
+  DTML-owned F10 or code mod feature. Compare the supported upstream
+  standalone setup before adding Asset and TOML Overlay or Vehicle
+  Framework. Check for duplicate initialization, overlapping file-read or
+  station hooks and failures to bind DTML's code API. Expose the Windows
+  load error for a failed DLL and enough detail to tell a mapped DLL
+  from a functioning provider.
+  [Desktop compatibility cases](mod-loader.md#dtml-and-community-mod-compatibility)
+
 ## Verification
 
 Run automated in-game UI and Proton tests in a headless compositor with a

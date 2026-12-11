@@ -1,6 +1,8 @@
 # STRATA TX240 Tracked Rock Trencher Mod (`tx240-trencher`)
 
-Committed implementation specification for the standalone **STRATA TX240 Tracked Rock Trencher** vehicle pack (`mods/tx240-trencher/`) and its generalized `vehicle-framework` extensions targeting **Dirt Town** Steam App `5275590`, Build `27184849` (backwards-compatible with Build `27140130`).
+The standalone **STRATA TX240 Tracked Rock Trencher** pack and Vehicle
+Framework manifests declare Dirt Town Steam App `5275590` builds
+`27290801`, `27267753`, `27184849`, and `27140130`.
 
 ## Architecture & Packaging
 
@@ -36,6 +38,44 @@ Committed implementation specification for the standalone **STRATA TX240 Tracked
 - **Engine Bank (`tx240_diesel_i6`, 17 WAVs):** 6.8L turbo-diesel I6 (`820..2200 RPM`, `mid_anchor = 1420`, `high_anchor = 2050`, `1520 RPM` working governor engage, `580 RPM` load surge, `24 psi` max boost, `turbo_spool = 3.4` / `spool_up = 3.6` / `engine_brake = 2.8`, `num_gears = 2` hydrostatic governor bark, `0.55` steer / `0.65` hyd / `0.90` tool throttle load weights, `top_speed_mps = 2.85`, binary steel-track contact audio `DT_ENG_CONTACT_STEEL_TRACKS`) registered lazily into `vehicle-framework`'s embedded 48 kHz engine synthesizer (zero dependency on `engine-sounds`).
 - **Spatial SFX (`assets/audio/sfx/tx240/`, 14 WAVs):** Driven at 48 kHz stereo by `VehicleSfxMixer` with 7 continuous loop channels (`chain_spin_idle`, `chain_dig_earth`, `conveyor_belt`, `hyd_boom_raise`, `hyd_boom_lower`, `hyd_relief_stall`, `backup_alarm_beep`) using smooth `0.14 s` attack / `0.50 s` release exponential envelopes (including smooth hydraulic audio during `+0.72 m` cab lift and crumber swing) and 7 spatial one-shots (`chain_clutch_engage`, `boom_ground_thud`, `cab_door_open/close`, `safety_lock_latch`, `wiper_sweep`, `tx240_horn`), tuned via `assets/audio/tx240_audio.toml` (including runtime TOML emitter/offset overrides).
 - **Cameras, Controls, Cab Instrumentation & HUD:** Vanilla-matched Chase (`11.4 m / 4.6 m / 68°`), elevating 1st-person Cab (`80°` FOV, `±145°` look, declarative `Drive_Dozer` `SeatIkDef` with dynamic forearms on joysticks & pedals), and Rear-Left Trench Work cameras; full native **Settings → Controls → EDIT** rebinding via `"dt.controls_ui"` v1 + one-handed KB+M controls (`R`/`E` boom alongside `Up`/`Down`/`KP8`/`KP2`, `T` cab lift, `B` crumber fold, `Q`/`Shift+Q` chain, `G` conveyor dir, `L` lights/beacon, `1`/`2`/`3` ranges) and complete Gamepad parity (`Y` Enter/Exit, `RB` chain, `X` lights, `B` depth hold, `LB+D-Up/Dn/L/R` cab lift/crumber/layout/horn, `LB+X/Y/RB` door/lock/wiper, `Back` HUD); streamlined 6-row cream-paper status card (`RANGE`, `DEPTH`, `CHAIN`, `CONV`, `LOAD`, `LIGHTS` + `CAB UP`/`LOCKED`/`GRADE` badges and pad-reactive `[LB+Y]` lock banner) and layout-reactive 10-row `[H]` controls card in `vf_hud.h`; dedicated TX240 `CabDisplayPS` `panel_mode` `2`/`3` inside `rops_cab` (`2200 RPM` redline, `1.5000`/`1.3704` aspect, worklight bit 4, numeric trench depth, side-profile trench/boom/crumber schematic, rock-saw load bar, conveyor dir/shift rail, and `+0.72 m` cab elevation bar) plus 3-cascade CSM shadow casting & receiving via `vehicle-framework`.
+
+## Forward Station crash on build 27290801
+
+On December 11, 2026, a player reported that the TX240 card appeared on the
+Forward Station trailer board, clicking it crashed the game, and it was
+absent from F10. The download history supplied with the report shows TX240
+`0.1.0-0.6.4` (Public-Staging). The tagged `v0.6.4` TX240 and Vehicle
+Framework manifests both list `27290801`. The installed runtime and Vehicle
+Framework revisions are unknown. The indexed Nexus description lists only
+the two older builds. [TX240 listing and requirements](https://www.nexusmods.com/dirttown/mods/156)
+· [Nexus discussion](https://www.nexusmods.com/dirttown/mods/156?tab=posts)
+· [v0.6.4 source](https://github.com/RaresKeY/dirt-town-mods/tree/v0.6.4)
+
+- [ ] **Reproduce the card click and verify the later Staging fixes.** On a
+  copied `27290801` profile, compare the reported TX240 revision with a matched
+  `0.6.4` runtime and Vehicle Framework set, then with a matched newer set.
+  Confirm the loaded build, DLL hashes, pack registration, and crash stack.
+  The card click calls the safe spawn pad search with the terrain query.
+  `v0.6.6` includes the Staging terrain normal output fix in that path.
+  Check whether the crash matches that call before attributing the report to
+  it. Verify spawn, recall, and stow with TX240 and Vehicle Framework alone,
+  then add Asset and TOML Overlay, Core Optimizations, and Temporal FSR one
+  at a time. Repeat the card path on Public `27184849`.
+  [Vehicle Framework](https://www.nexusmods.com/dirttown/mods/128)
+  · [Asset and TOML Overlay](https://www.nexusmods.com/dirttown/mods/132)
+  · [Core Optimizations](https://www.nexusmods.com/dirttown/mods/96)
+  · [Temporal FSR](https://www.nexusmods.com/dirttown/mods/84)
+- [ ] **Reconcile the Nexus file labels and requirements.** Check the
+  distributed TX240, runtime, and Vehicle Framework files against the
+  manifests and verified spawn results. Align the advertised build IDs
+  and required package revisions with the usable combinations.
+  [Small Loop Works runtime and desktop loader](https://www.nexusmods.com/dirttown/mods/77)
+- [ ] **Check TX240 discovery in the F10 spawner.** Record which loader owns
+  F10 in the reproduction. Vehicle Framework draws its own board card
+  and registers the pack in `dt.vehicle_framework`. Verify whether the
+  DTML spawner can see that registration and assess a catalog bridge if
+  the two catalogs need to share entries.
+  [DTML and community mod compatibility](mod-loader.md#dtml-and-community-mod-compatibility)
 
 ## Cab door and dismount verification
 
