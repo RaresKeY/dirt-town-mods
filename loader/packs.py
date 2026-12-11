@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 import datetime as dt
 import hashlib
@@ -201,6 +201,9 @@ class PackModInspection:
     source_label: str = ""
     source_url: str = ""
     required_for_coop: bool = False
+    local_revision_sha256: str = ""
+    retained_requires: tuple[str, ...] = ()
+    ambiguous_retained_match: bool = False
 
 
 PackModStatus = PackModInspection
@@ -1734,6 +1737,34 @@ def _scan_pack_zip(
     return manifest, mod_entries, config_entries, mod_has_dll, untrusted_ids, mod_bytes, computed_mod_hashes
 
 
+def _matching_pack_revisions(data_dir: Path, entry: PackModEntry) -> list[tuple[str, ModPackage]]:
+    from revisions import list_revisions
+
+    matches = []
+    for revision_sha, mod in list_revisions(data_dir, entry.id):
+        try:
+            if compute_mod_content_sha256(mod.root_dir) == entry.content_sha256:
+                matches.append((revision_sha, mod))
+                if len(matches) > 1:
+                    break
+        except (OSError, ValueError):
+            continue
+    return matches
+
+
+def _load_retained_pack_revision(data_dir: Path, match: PackModInspection) -> ModPackage:
+    from revisions import load_revision
+
+    mid = match.entry.id
+    try:
+        mod = load_revision(data_dir, mid, match.local_revision_sha256)
+        if compute_mod_content_sha256(mod.root_dir) != match.entry.content_sha256:
+            raise ValueError("Retained revision no longer matches pack content.")
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Retained revision for mod '{mid}' changed or disappeared. Reopen the pack and try again.") from exc
+    return mod
+
+
 def inspect_pack(
     source: Path | str,
     kit_dir: Path,
@@ -1789,6 +1820,8 @@ def inspect_pack(
     bundled_dll_ids: list[str] = []
     missing_ids: list[str] = []
     mismatched_ids: list[str] = []
+    retained_ids: list[str] = []
+    ambiguous_revision_ids: list[str] = []
 
     for entry in mod_entries:
         effective_dll = entry.contains_dll or mod_has_dll.get(entry.id, False)
@@ -1798,11 +1831,26 @@ def inspect_pack(
             bundled_dll_ids.append(entry.id)
 
         local = local_by_id.get(entry.id)
-        if not entry.bundled and effective_dll and (local is None or collect_untrusted_dll_entries(enabled_mods=[local])):
+        local_sha = compute_mod_content_sha256(local.root_dir) if local is not None else ""
+        revision_sha = ""
+        ambiguous_retained_match = False
+        if entry.content_sha256 and local_sha != entry.content_sha256:
+            matches = _matching_pack_revisions(data_dir, entry)
+            if len(matches) == 1:
+                revision_sha, local = matches[0]
+                local_sha = entry.content_sha256
+                effective_dll = effective_dll or _mod_contains_dll(local)
+                retained_ids.append(entry.id)
+            elif matches:
+                ambiguous_retained_match = True
+                ambiguous_revision_ids.append(entry.id)
+
+        if (not entry.bundled or revision_sha) and effective_dll and (
+            local is None or collect_untrusted_dll_entries(enabled_mods=[local])
+        ):
             untrusted_ids.add(entry.id)
         if local is not None:
             local_ver = local.version
-            local_sha = compute_mod_content_sha256(local.root_dir)
             local_resolved = local.root_dir.resolve()
             in_kit = local_resolved.is_relative_to(kit_mods_root)
             in_data = local_resolved.is_relative_to(data_mods_root)
@@ -1854,6 +1902,9 @@ def inspect_pack(
                 source_label=dl_source.label,
                 source_url=dl_source.url,
                 required_for_coop=req_coop,
+                local_revision_sha256=revision_sha,
+                retained_requires=local.requires if revision_sha and local is not None else (),
+                ambiguous_retained_match=ambiguous_retained_match,
             )
         )
 
@@ -1910,6 +1961,10 @@ def inspect_pack(
             f"{len(mismatched_ids)} mod(s) differ from your local copy ({', '.join(mismatched_ids)}). "
             "Official 0.2.0+ multiplayer requires matching content hashes across all players."
         )
+    if retained_ids:
+        warnings.append(f"Exact retained revisions are available for: {', '.join(retained_ids)}.")
+    if ambiguous_revision_ids:
+        warnings.append(f"Multiple retained revisions match the pack content for: {', '.join(ambiguous_revision_ids)}.")
     pack_build = manifest.get("game_build", "")
     cur_build = (current_game_build or "").strip()
     if cur_build and pack_build and cur_build != pack_build:
@@ -2281,6 +2336,7 @@ def _write_pack_config_safely(
     game_dir: Path | None,
     profile_dir: Path | None,
     local_by_id: dict[str, ModPackage],
+    retained_mod_ids: Collection[str],
     warnings: list[str],
 ) -> str | None:
     rel = _validate_config_relpath(cfg.relpath)
@@ -2312,6 +2368,9 @@ def _write_pack_config_safely(
             return None
         label = f"profile:{rel.as_posix()}"
     elif cfg.target == "mod":
+        if cfg.mod_id in retained_mod_ids:
+            warnings.append(f"Skipped mod config '{cfg.mod_id}/{rel.as_posix()}' for an exact retained revision.")
+            return None
         local_mod = local_by_id.get(cfg.mod_id)
         if local_mod is None:
             warnings.append(f"Skipped mod config '{cfg.mod_id}/{rel.as_posix()}' (mod not installed locally).")
@@ -2360,6 +2419,10 @@ def apply_pack_import(
     warnings: list[str] = []
 
     entry_by_id = {mi.entry.id: mi.entry for mi in inspection.mods}
+    requires_by_id = {
+        mi.entry.id: mi.retained_requires if mi.local_revision_sha256 else mi.entry.requires
+        for mi in inspection.mods
+    }
     selected_filter = set(selected_mod_ids) if selected_mod_ids is not None else None
     base_ids = [
         mi.entry.id for mi in inspection.mods
@@ -2382,7 +2445,7 @@ def apply_pack_import(
             if cur in desired_set:
                 continue
             desired_set.add(cur)
-            for dep in entry_by_id[cur].requires:
+            for dep in requires_by_id[cur]:
                 if dep in allowed_pool and dep not in desired_set:
                     stack.append(dep)
 
@@ -2396,7 +2459,7 @@ def apply_pack_import(
             if cur in full_scope_set:
                 continue
             full_scope_set.add(cur)
-            for dep in entry_by_id[cur].requires:
+            for dep in requires_by_id[cur]:
                 if dep in entry_by_id and dep not in full_scope_set:
                     full_stack.append(dep)
         scope_missing_ids = {mi.entry.id for mi in inspection.missing_mods if mi.entry.id in full_scope_set}
@@ -2412,6 +2475,8 @@ def apply_pack_import(
         mid = mi.entry.id
         if mid not in desired_set:
             continue
+        if mi.ambiguous_retained_match:
+            warnings.append(f"Multiple retained revisions match the pack content for '{mid}'.")
         if mi.status == "exact_match":
             exact_match_ids.append(mid)
         elif mi.status == "version_mismatch":
@@ -2440,6 +2505,15 @@ def apply_pack_import(
             f"Cannot import pack '{inspection.name}' while mods are missing (allow_partial=False): {missing_desc}"
         )
 
+    retained_matches = {
+        mi.entry.id: mi for mi in inspection.mods
+        if mi.entry.id in desired_set and mi.local_revision_sha256
+    }
+    retained_mods = {
+        mid: _load_retained_pack_revision(data_dir_resolved, mi)
+        for mid, mi in retained_matches.items()
+    }
+
     pack_zip_path: Path | None = None
     pack_zip_prefix: tuple[str, ...] = ()
     if inspection.source_kind == "pack_zip":
@@ -2457,6 +2531,9 @@ def apply_pack_import(
     # Re-discover local mods after any bundled extractions.
     all_local_mods = discover_mods(kit_dir, data_dir_resolved)
     local_by_id = {m.id: m for m in all_local_mods}
+    if retained_mods:
+        local_by_id.update(retained_mods)
+        all_local_mods = sorted(local_by_id.values(), key=lambda m: (-m.default_priority, m.name.lower(), m.id))
 
     pack_enabled_set = {mid for mid in desired_set if mid in local_by_id}
     # Pull in already-installed local transitive requires unless explicitly excluded by selected_mod_ids.
@@ -2498,12 +2575,22 @@ def apply_pack_import(
         profile_name if profile_name is not None and profile_name.strip() else inspection.name,
         overwrite_profile=overwrite_profile,
     )
+    revision_pins = {
+        mid: {"default": retained_matches[mid].local_revision_sha256, "builds": {}}
+        for mid in enabled_ids if mid in retained_matches
+    }
+    if revision_pins:
+        with operation_lock(data_dir_resolved):
+            for mid in revision_pins:
+                _load_retained_pack_revision(data_dir_resolved, retained_matches[mid])
+        warnings.append(f"Pinned exact retained revisions for: {', '.join(revision_pins)}.")
     save_profile(
         data_dir_resolved,
         target_profile_name,
         list(enabled_ids),
         overlay_order=list(final_overlay_order),
         chainload_dlls=list(final_chainload),
+        revision_pins=revision_pins,
     )
 
     # Track or clear pending share-code resume state for partial preset/share-code imports.
@@ -2588,6 +2675,7 @@ def apply_pack_import(
                         game_dir=game_dir,
                         profile_dir=profile_dir,
                         local_by_id=local_by_id,
+                        retained_mod_ids=retained_mods.keys(),
                         warnings=warnings,
                     )
                     if written_lbl is not None:
@@ -2605,6 +2693,7 @@ def apply_pack_import(
                     game_dir=game_dir,
                     profile_dir=profile_dir,
                     local_by_id=local_by_id,
+                    retained_mod_ids=retained_mods.keys(),
                     warnings=warnings,
                 )
                 if written_lbl is not None:
