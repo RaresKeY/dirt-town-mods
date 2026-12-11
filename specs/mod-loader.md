@@ -79,6 +79,17 @@ overlapping stock files, loader control paths, or another managed deployment
 is rejected before writes. Apply can reuse an identical unmanaged file while
 leaving its ownership with the player.
 
+The official DTML `2.4.0` archive also works without an authored descriptor.
+The loader recognizes the root DLL and the seven files under
+`mods/mod_loader/` by their exact SHA-256 hashes. It chainloads the root
+DLL through the library alias and installs the companion tree at its upstream
+paths. Only this reviewed payload can place the companion
+`mods/mod_loader/loader/version.dll`. A DLL trust confirmation still applies.
+Local imports of just `version.dll` leave the companions unmanaged. Import
+the full upstream archive to manage them through Apply and Uninstall.
+If an existing companion has different bytes, Apply reports the conflict
+before writing.
+
 ### 4. Install Health & Migration Report (`inspect_game()`)
 `inspect_game()` extends `GameStatus` with `steam_branch`, `steam_manifest_build`, `profile_dir`, `foreign_host_kind` (`"modloader-api"`, `"componentopierce-sideloader"`, `"jewaldt-mod-menu"`, or `"foreign-version-dll"`), `active_non_native`, standalone `dt_chainload_*.dll` auto-discovery awareness, and structured `GameHealthIssue(severity, code, title, detail, action)` records covering:
 - Disk-modified `dirttown.exe` (manifest reports a known stock build whose SHA-256 no longer matches — recommends Steam file verification).
@@ -393,11 +404,11 @@ behind our host. The reported DTML version and startup log are unknown.
 · [Upstream install and compatibility](https://github.com/veilednet/DirtTownModLoader/blob/main/docs/COMPATIBILITY.md)
 
 - [ ] **Verify DTML standalone and chainloaded on the exact executable.**
-  Use DTML `2.4.0` as the reference on `27290801`. Compare a clean
-  DTML-only profile with a chainloaded profile. Exercise both managed
-  import and automatic preservation. Inventory the upstream archive's
-  `mods/mod_loader/` companions and verify the install, restart, update,
-  and removal paths. Check that DTML's own update and restore behavior
+  With DTML `2.4.0` on `27290801`, the private startup comparison passed
+  DTML initialization in both lanes. File-level checks exercised managed
+  import and automatic preservation, including the original
+  `mods/mod_loader/` companions, a fresh loader process and Uninstall.
+  Check that DTML's own update and restore behavior
   leaves our host as the root DLL in chainloaded setups. Start with DTML's
   default `mods/`, since isolation is applied after DLL load. Capture
   `dt_mod_loader.log`, `mods/modloader.log`, the deployed roots and

@@ -108,6 +108,18 @@ LEGACY_TOW_ID = "tow-optimization"
 INGAME_HEADER = "# Base SHA-256: "
 HOST_DLL_NAME = "version.dll"
 WINMM_DLL_NAME = "winmm.dll"
+_DTML_240_DLL_SHA256 = "4a2563fe027e668fec244db45d37be26f2847be96d38b2cd0392b3ca8ff88898"
+_DTML_COMPANION_ROOT = PurePosixPath("mods/mod_loader")
+_DTML_UPDATE_DLL = _DTML_COMPANION_ROOT / "loader/version.dll"
+_DTML_240_COMPANIONS = {
+    _DTML_UPDATE_DLL: _DTML_240_DLL_SHA256,
+    _DTML_COMPANION_ROOT / "INSPECTOR.txt": "dc8f23a4313ef3310440174ad8c505c753afd55112ece8f8b0a18f38029d46ee",
+    _DTML_COMPANION_ROOT / "LUAU.txt": "4d9d387dd48c8820cb2712100f39d601ed9491a6646acc2bf8e248f81d7dca27",
+    _DTML_COMPANION_ROOT / "MODDER_MODE.txt": "036ef61eb03c3b4f52e83c16edfc9410cdb19f6e157d7135fda27f7cc3716f75",
+    _DTML_COMPANION_ROOT / "MOD_FORMAT.txt": "c1b5e8da9c20a33ebd7ff96a7be1df0bd0676848e33597f0e8d93e06558ec0c5",
+    _DTML_COMPANION_ROOT / "README.txt": "8e75f5c4b2bd6e7307518a8ae527e13f1a9fc6fad44d856c2ae2fe7bd4bc4ffe",
+    _DTML_COMPANION_ROOT / "sdk/modloader.h": "f51233417b8ae58f9961a2e16b4d2ddf2763454963a57512d2f8bbd07f92e795",
+}
 PRESERVED_FOREIGN_HOST_NAME = "dt_chainload_version.dll"
 RESTORE_ONLY_FOREIGN_HOST_NAME = "dt_backup_version.dll"
 PRESERVED_FOREIGN_WINMM_NAME = "dt_backup_winmm.dll"
@@ -3219,6 +3231,7 @@ def _classify_and_normalize_staged(
         ver_rel = sorted(lower_by_name[HOST_DLL_NAME], key=lambda p: (len(p.parts), p.as_posix()))[0]
         ver_path = staged / ver_rel
         verify_win64_dll(ver_path)
+        dll_sha = sha256_file(ver_path)
         foreign_kind, ver_marker = _inspect_foreign_host_dll(ver_path)
         if foreign_kind == "own-runtime-host" or (adapter is not None and is_our_runtime_host_dll(ver_path)):
             raise ValueError(
@@ -3227,7 +3240,10 @@ def _classify_and_normalize_staged(
             )
         mod_id = adapter[0] if adapter is not None else _slugify_id(wrapper_hint or zip_stem, fallback="proxy-version")
         name = fallback_name
-        if foreign_kind == "modloader-api" and not wrapper_hint and mod_id in ("version", "proxy-version"):
+        if adapter is None and ver_rel.as_posix() == HOST_DLL_NAME and dll_sha == _DTML_240_DLL_SHA256:
+            _reviewed_dtml_companions(staged, dll_sha)
+            name, ver_marker = "Dirt Town Mod Loader (DTML)", "2.4.0"
+        elif foreign_kind == "modloader-api" and not wrapper_hint and mod_id in ("version", "proxy-version"):
             name = "Community Mod Loader (version.dll)"
         summary = (
             f"Chainloaded {HOST_DLL_NAME} runtime ({foreign_kind})"
@@ -3252,7 +3268,7 @@ def _classify_and_normalize_staged(
                 "foreign_kind": foreign_kind or "foreign-version-dll",
                 "has_modloader_api": foreign_kind == "modloader-api",
                 "loader_version_marker": ver_marker or "",
-                "dll_sha256": sha256_file(ver_path),
+                "dll_sha256": dll_sha,
             },
         })
         return load_pkg_metadata(staged)
@@ -3811,6 +3827,22 @@ def _chainload_companion_source_info(root: Path, relative: PurePosixPath) -> os.
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"Expected a regular chainload companion file: {relative}")
     return info
+
+
+def _reviewed_dtml_companions(root: Path, primary_digest: str) -> dict[PurePosixPath, str]:
+    if primary_digest != _DTML_240_DLL_SHA256 or not os.path.lexists(root / _DTML_COMPANION_ROOT):
+        return {}
+    for path, digest in _DTML_240_COMPANIONS.items():
+        try:
+            _chainload_companion_source_info(root, path)
+            if _file_digest(root / path) != digest:
+                raise ValueError("SHA-256 mismatch")
+        except (OSError, ValueError) as error:
+            raise ValueError(
+                f"DTML 2.4.0 companion {path} is missing, unsafe, or changed. "
+                "Reimport the complete upstream DTML 2.4.0 archive."
+            ) from error
+    return _DTML_240_COMPANIONS
 
 
 def _check_chainload_companion_aliases(paths: Collection[PurePosixPath]) -> None:
@@ -6319,6 +6351,7 @@ def _recorded_chainload_companions(state: object) -> dict[PurePosixPath, tuple[s
         return {}
     owners = {owner for owner in enabled if isinstance(owner, str)}
     alias_names = {alias.casefold() for alias in aliases if isinstance(alias, str)}
+    alias_digests = _recorded_file_digests(state, "proxy_version_alias_sha256")
     claims = {}
     for name, record in records.items():
         if not isinstance(name, str) or not isinstance(record, dict):
@@ -6328,8 +6361,14 @@ def _recorded_chainload_companions(state: object) -> dict[PurePosixPath, tuple[s
                 and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
             continue
         try:
-            if _proxy_version_target_name(owner).casefold() in alias_names:
-                claims[_chainload_companion_destination(name)] = owner, digest
+            alias = _proxy_version_target_name(owner)
+            if alias.casefold() in alias_names:
+                if (name == _DTML_UPDATE_DLL.as_posix() and digest == _DTML_240_DLL_SHA256
+                        and alias_digests.get(alias) == _DTML_240_DLL_SHA256):
+                    target = _DTML_UPDATE_DLL
+                else:
+                    target = _chainload_companion_destination(name)
+                claims[target] = owner, digest
         except ValueError:
             continue
     return claims
@@ -6394,7 +6433,8 @@ def _should_copy_chainload_companion(
 
 
 def _plan_chainload_companions(
-    game: Path, adapters: list[ModPackage], previous: dict[PurePosixPath, tuple[str, str]],
+    game: Path, adapters: list[ModPackage], reviewed: list[_ChainloadCompanion],
+    previous: dict[PurePosixPath, tuple[str, str]],
     protected: set[PurePosixPath],
 ) -> list[_ChainloadCompanion]:
     claims = {PurePosixPath(path.as_posix().casefold()) for path in protected}
@@ -6410,20 +6450,22 @@ def _plan_chainload_companions(
             raise ValueError(f"Chainload adapter declaration no longer matches {mod.id}. Import the package again.")
         for source, destination in declaration[1].items():
             target = _chainload_companion_destination(destination.as_posix())
-            if _chainload_has_collision(target, claims, parents):
-                raise ValueError(f"Chainload companion destination {target} conflicts with another installation path.")
-            for parent in target.parents:
-                if spellings.setdefault(parent.as_posix().casefold(), {parent}) != {parent}:
-                    raise ValueError(f"Case-colliding chainload companion destination {target}.")
-            folded = PurePosixPath(target.as_posix().casefold())
-            claims.add(folded)
-            parents.update(folded.parents)
             source_path = mod.root_dir / source
             if source.suffix.lower() == ".dll":
                 verify_win64_dll(source_path)
-            companion = _ChainloadCompanion(mod.id, mod.root_dir, source, target, sha256_file(source_path))
-            _should_copy_chainload_companion(game, companion, previous.get(target))
-            plan.append(companion)
+            plan.append(_ChainloadCompanion(mod.id, mod.root_dir, source, target, sha256_file(source_path)))
+    plan.extend(reviewed)
+    for companion in plan:
+        target = companion.destination
+        if _chainload_has_collision(target, claims, parents):
+            raise ValueError(f"Chainload companion destination {target} conflicts with another installation path.")
+        for parent in target.parents:
+            if spellings.setdefault(parent.as_posix().casefold(), {parent}) != {parent}:
+                raise ValueError(f"Case-colliding chainload companion destination {target}.")
+        folded = PurePosixPath(target.as_posix().casefold())
+        claims.add(folded)
+        parents.update(folded.parents)
+        _should_copy_chainload_companion(game, companion, previous.get(target))
     return plan
 
 
@@ -6930,6 +6972,7 @@ def deploy_to_steam(
         # Pre-validate proxy DLLs, community DLLs, winmm companions, providers, and shader packs BEFORE mutating game_dir.
         proxy_version_payloads: list[tuple[str, Path, str]] = []  # (target_dll_name, src_path, sha256)
         new_proxy_version_dlls: set[str] = set()
+        reviewed_companions: list[_ChainloadCompanion] = []
         for pmod in proxy_version_mods:
             dll_rel = _safe_relpath(str(pmod.deploy_meta.get("dll_rel", HOST_DLL_NAME)))
             src_dll = pmod.root_dir / dll_rel
@@ -6940,6 +6983,22 @@ def deploy_to_steam(
                     "own runtime host and would bootstrap plugins twice."
                 )
             p_sha = sha256_file(src_dll) if full_verify else cached_sha256_file(src_dll, now_ns=now_ns)
+            if (dll_rel.as_posix() == HOST_DLL_NAME and p_sha == _DTML_240_DLL_SHA256
+                    and pmod.source_format != CHAINLOAD_ADAPTER_SOURCE_FORMAT):
+                reviewed_dtml = _reviewed_dtml_companions(pmod.root_dir, p_sha)
+                reviewed_companions.extend(
+                    _ChainloadCompanion(pmod.id, pmod.root_dir, path, path, digest)
+                    for path, digest in reviewed_dtml.items()
+                )
+                if not reviewed_dtml:
+                    warnings.append(
+                        "DTML 2.4.0 was imported as a standalone DLL. Import the full upstream archive "
+                        "to manage its companion files."
+                    )
+                if active_build != "27290801":
+                    warnings.append(
+                        f"DTML 2.4.0 startup has been checked on Staging 27290801. Installed build is {active_build}."
+                    )
             target_name = _proxy_version_target_name(pmod.id)
             if target_name in new_proxy_version_dlls:
                 raise ValueError(f"Multiple selected version proxies target {target_name}.")
@@ -7332,11 +7391,11 @@ def deploy_to_steam(
                 if target.exists() or target.is_symlink():
                     raise ValueError(f"An unmanaged overlay control file already exists at {target}.")
 
-        adapters = [mod for mod in proxy_version_mods if mod.source_format == "chainload_adapter_v1"]
+        adapters = [mod for mod in proxy_version_mods if mod.source_format == CHAINLOAD_ADAPTER_SOURCE_FORMAT]
         previous_companions = _recorded_chainload_companions(old)
         protected_companions: set[PurePosixPath] = set()
         chainload_companion_plan: list[_ChainloadCompanion] = []
-        if adapters or previous_companions:
+        if adapters or reviewed_companions or previous_companions:
             winmm_paths = (path.as_posix() for path, _, _, _ in proxy_winmm_payload[2]) if proxy_winmm_payload else ()
             protected_companions = _chainload_protected_paths(loader_dir, (
                 *_chainload_game_receipt_paths(old), *providers, *effective_chainloads, *effective_iso_dirs.values(),
@@ -7344,7 +7403,7 @@ def deploy_to_steam(
                 *(f"mods/{mod.id}" for mod in installed_native),
             ))
             chainload_companion_plan = _plan_chainload_companions(
-                game_dir, adapters, previous_companions, protected_companions,
+                game_dir, adapters, reviewed_companions, previous_companions, protected_companions,
             )
 
         cleanup_profile = prev_profile_dir
@@ -7643,6 +7702,8 @@ def deploy_to_steam(
                     full_verify=full_verify or (previous is not None and previous[1] != companion.sha256),
                     tag="chainload_companion",
                 )
+                if _file_digest(game_dir / relative) != companion.sha256:
+                    raise ValueError(f"Chainload companion {relative} changed during Apply. Retry Apply.")
                 new_chainload_companions[name] = {"owner": companion.owner, "sha256": companion.sha256}
         retained_companions = {companion.destination for companion in chainload_companion_plan}
         preserved_adapters = _remove_chainload_companions(game_dir, previous_companions, retained_companions, protected_companions)
@@ -9397,6 +9458,14 @@ def collect_untrusted_dll_entries(
                         source=f"Mod: {mod.name} ({mod.id})",
                         sha256=digest,
                     ))
+                    if (dll_rel.as_posix() == HOST_DLL_NAME and mod.source_format != CHAINLOAD_ADAPTER_SOURCE_FORMAT
+                            and _DTML_UPDATE_DLL in _reviewed_dtml_companions(mod.root_dir, digest)):
+                        collected.append(UntrustedDllEntry(
+                            filename=_DTML_UPDATE_DLL.as_posix(),
+                            classification="DTML 2.4.0 companion DLL",
+                            source=f"Mod: {mod.name} ({mod.id})",
+                            sha256=digest,
+                        ))
                 if mod.source_format == CHAINLOAD_ADAPTER_SOURCE_FORMAT:
                     adapter = read_chainload_companions(mod.root_dir)
                     if adapter is not None and adapter[0] == mod.id:

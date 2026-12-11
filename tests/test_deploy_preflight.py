@@ -18,7 +18,7 @@ from tests.test_loader import LOADER_DIR, make_synthetic_plugin_zip, make_synthe
 import core
 import save_sets
 from deployment_journal import pending_deployment
-from verify import sha256_file
+from verify import sha256_bytes, sha256_file
 
 
 def _write(root: Path, path: str, data: bytes) -> Path:
@@ -111,6 +111,25 @@ class TestDeployPreflight(unittest.TestCase):
         package = self._package(name, entries)
         self.descriptors[package.root_dir] = package.id, mapping
         return replace(package, source_format=core.CHAINLOAD_ADAPTER_SOURCE_FORMAT)
+
+    def _dtml_files(self) -> tuple[bytes, dict[PurePosixPath, bytes]]:
+        primary = make_synthetic_win64_dll(b"ModLoaderApi\x00DT-MOD-LOADER-VERSION=2.4.0\x00")
+        self.assertEqual(core._DTML_UPDATE_DLL, PurePosixPath("mods/mod_loader/loader/version.dll"))
+        companions = {
+            core._DTML_UPDATE_DLL: primary,
+            PurePosixPath("mods/mod_loader/README.md"): b"Reviewed package documentation",
+        }
+        self.enterContext(patch.object(core, "_DTML_240_DLL_SHA256", sha256_bytes(primary)))
+        self.enterContext(patch.object(core, "_DTML_240_COMPANIONS", {
+            name: sha256_bytes(data) for name, data in companions.items()
+        }))
+        return primary, companions
+
+    def _dtml_archive(self, primary: bytes, companions: dict[PurePosixPath, bytes]) -> core.ModPackage:
+        return self._package("dtml-2.4.0", {
+            "version.dll": primary,
+            **{name.as_posix(): data for name, data in companions.items()},
+        })
 
     def _apply(self, *mods: core.ModPackage, **options):
         return core.deploy_to_steam(
@@ -936,6 +955,112 @@ class TestDeployPreflight(unittest.TestCase):
         self.assertFalse(pending_deployment(self.data, self.game))
         self._apply(next_version)
         self.assertEqual((self.game / name).read_bytes(), b"updated bytes")
+
+    def test_reviewed_dtml_archive_deploys_and_removes_only_its_reviewed_companions(self) -> None:
+        primary, companions = self._dtml_files()
+        extra = PurePosixPath("mods/mod_loader/unreviewed.txt")
+        package = self._dtml_archive(primary, {**companions, extra: b"Unreviewed archive file"})
+        metadata = package.root_dir / core.PKG_META_FILENAME
+        stored_metadata = metadata.read_bytes()
+        self.assertEqual(package.source_format, "proxy_version_dll")
+        self.assertIsNone(core.read_chainload_companions(package.root_dir))
+        reopened = core.load_pkg_metadata(package.root_dir)
+        self.assertEqual(reopened.deploy_meta, package.deploy_meta)
+        trust = core.collect_untrusted_dll_entries(enabled_mods=[reopened])
+        self.assertIn((core._DTML_UPDATE_DLL.as_posix(), sha256_bytes(primary)),
+                      {(entry.filename, entry.sha256) for entry in trust})
+        unmanaged = _write(self.game, "mods/mod_loader/player-options.toml", b"User settings")
+
+        state = self._apply(reopened)
+        alias, = state["managed_proxy_version_dlls"]
+        self.assertEqual((self.game / alias).read_bytes(), primary)
+        self.assertEqual(state["managed_chainload_companions"], {
+            name.as_posix(): {"owner": package.id, "sha256": sha256_bytes(data)}
+            for name, data in companions.items()
+        })
+        self.assertEqual({name: (self.game / name).read_bytes() for name in companions}, companions)
+        self.assertFalse((self.game / extra).exists())
+        self.assertEqual(metadata.read_bytes(), stored_metadata)
+        self.assertEqual(self._apply(reopened)["managed_chainload_companions"], state["managed_chainload_companions"])
+
+        core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertFalse((self.game / alias).exists())
+        self.assertTrue(all(not (self.game / name).exists() for name in companions))
+        self.assertEqual(unmanaged.read_bytes(), b"User settings")
+
+    def test_reviewed_dtml_root_only_import_leaves_existing_companions_unmanaged(self) -> None:
+        primary, companions = self._dtml_files()
+        root = _write(self.game, "version.dll", primary)
+        installed = _write(self.game, core._DTML_UPDATE_DLL.as_posix(), companions[core._DTML_UPDATE_DLL])
+        package = core.import_foreign_dll_from_game(self.game, self.data)
+
+        self.assertEqual(package.source_format, "proxy_version_dll")
+        self.assertFalse((package.root_dir / core._DTML_UPDATE_DLL).exists())
+        state = self._apply(package)
+        alias, = state["managed_proxy_version_dlls"]
+        self.assertEqual((self.game / alias).read_bytes(), primary)
+        self.assertNotIn("managed_chainload_companions", state)
+
+        core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertEqual(root.read_bytes(), primary)
+        self.assertEqual(installed.read_bytes(), primary)
+
+    def test_reviewed_dtml_reuses_identical_preexisting_companions_without_owning_them(self) -> None:
+        primary, companions = self._dtml_files()
+        package = self._dtml_archive(primary, companions)
+        for name, data in companions.items():
+            _write(self.game, name.as_posix(), data)
+        tree = self.game / core._DTML_UPDATE_DLL.parent.parent
+        before = _image(tree)
+
+        self.assertNotIn("managed_chainload_companions", self._apply(package))
+        self.assertEqual(_image(tree), before)
+        core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertEqual(_image(tree), before)
+
+    def test_reviewed_dtml_rejects_changed_source_and_destination_before_writing(self) -> None:
+        primary, companions = self._dtml_files()
+        package = self._dtml_archive(primary, companions)
+        alternate = core._DTML_UPDATE_DLL.as_posix()
+        changed = make_synthetic_win64_dll(b"Different nested DLL")
+        _write(package.root_dir, alternate, changed)
+        self._expect_no_writes(r"DTML 2\.4\.0 companion .*version\.dll", package)
+        _write(package.root_dir, alternate, primary)
+
+        installed = _write(self.game, alternate, changed)
+        self._expect_no_writes("An unmanaged or changed chainload companion already exists", package)
+        self.assertEqual(installed.read_bytes(), changed)
+        installed.unlink()
+        self._apply(package)
+        installed.write_bytes(changed)
+        self._expect_no_writes("An unmanaged or changed chainload companion already exists", package)
+
+    def test_reviewed_dtml_uninstall_ignores_a_different_digest_for_the_protected_dll(self) -> None:
+        primary, companions = self._dtml_files()
+        package = self._dtml_archive(primary, companions)
+        state = self._apply(package)
+        alternate = core._DTML_UPDATE_DLL.as_posix()
+        replacement = make_synthetic_win64_dll(b"Locally managed nested DLL")
+        target = _write(self.game, alternate, replacement)
+        state["managed_chainload_companions"][alternate]["sha256"] = sha256_bytes(replacement)
+        _write(self.game, core.STATE_FILENAME, json.dumps(state).encode("utf-8"))
+
+        core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertEqual(target.read_bytes(), replacement)
+        for name in companions.keys() - {core._DTML_UPDATE_DLL}:
+            self.assertFalse((self.game / name).exists())
+
+    def test_reviewed_dtml_rejects_a_generic_descriptor_for_the_nested_version_dll(self) -> None:
+        primary, _ = self._dtml_files()
+        alternate = core._DTML_UPDATE_DLL.as_posix()
+        with self.assertRaisesRegex(ValueError, "[Pp]rotected chainload companion destination"):
+            self._package("dtml-custom-declaration", {
+                "version.dll": primary,
+                "payload/update.dll": primary,
+                core.CHAINLOAD_MANIFEST_FILENAME: json.dumps({
+                    "schema": 1, "id": "ordinary-adapter", "companions": {"payload/update.dll": alternate},
+                }),
+            })
 
     def test_late_apply_failure_restores_game_profile_and_receipt(self) -> None:
         previous = self._native("previous")
