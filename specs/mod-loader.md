@@ -273,7 +273,8 @@ Each key also appears in `requires`. For example, a package with
 
 Each value is an inclusive minimum in `MAJOR.MINOR.PATCH` form. Components
 are decimal numbers from 0 through 65535 with no leading zeros. The object
-can contain up to 16 dependency IDs. Older providers with an absent or
+can contain up to 16 dependency IDs. A versioned `requires` list must fit the
+host's 1,023-byte limit for quoted IDs and comma separators. Older providers with an absent or
 unparseable version still satisfy a plain ID requirement. A versioned edge
 requires a known version at or above its minimum. When a native DLL declares
 the floor, its dependency must also supply a native DLL.

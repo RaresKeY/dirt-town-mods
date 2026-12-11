@@ -123,6 +123,7 @@ PROTON_VERSION_OVERRIDE_LINE = f'"version"="{PROTON_VERSION_OVERRIDE_VALUE}"'
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 NATIVE_VERSION_RE = re.compile(r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}")
 MAX_VERSION_REQUIREMENTS = 16
+MAX_VERSIONED_REQUIRES_BYTES = 1023
 HOST_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,62}$")
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
 SAFE_DIRNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
@@ -2087,8 +2088,14 @@ def parse_native_version(value: Any) -> tuple[int, int, int] | None:
 def parse_requirement_versions(raw: Any, requires: Collection[str], context: str) -> tuple[tuple[str, str], ...]:
     if not isinstance(raw, dict) or len(raw) > MAX_VERSION_REQUIREMENTS:
         raise ValueError(f"Expected up to {MAX_VERSION_REQUIREMENTS} entries in requires_versions in {context}")
+    if any(not isinstance(dep, str) or not ID_PATTERN.fullmatch(dep) for dep in requires):
+        raise ValueError(f"Versioned dependencies require valid mod IDs in requires in {context}")
+    required_ids = set(requires)
+    encoded_size = sum(len(dep) + 2 for dep in required_ids) + max(0, len(required_ids) - 1)
+    if encoded_size > MAX_VERSIONED_REQUIRES_BYTES:
+        raise ValueError(f"Versioned requires exceeds the {MAX_VERSIONED_REQUIRES_BYTES}-byte host limit in {context}")
     for mod_id, minimum in raw.items():
-        if not isinstance(mod_id, str) or not ID_PATTERN.fullmatch(mod_id) or mod_id not in requires:
+        if not isinstance(mod_id, str) or not ID_PATTERN.fullmatch(mod_id) or mod_id not in required_ids:
             raise ValueError(f"Version requirement {mod_id!r} must name a mod in requires in {context}")
         if parse_native_version(minimum) is None:
             raise ValueError(f"Invalid minimum version {minimum!r} for {mod_id} in {context}. Use MAJOR.MINOR.PATCH.")
@@ -2140,8 +2147,11 @@ def parse_native_manifest_json(text: str, context: str | Path) -> dict[str, Any]
     if not isinstance(raw, dict):
         raise ValueError(f"Expected a native mod manifest object in {context}")
     schema = raw.get("schema")
-    if "requires_versions" in raw and (type(schema) is not int or schema != 2):
-        raise ValueError(f"requires_versions requires native mod manifest schema 2 in {context}")
+    if "requires_versions" in raw:
+        if type(schema) is not int or schema != 2:
+            raise ValueError(f"requires_versions requires native mod manifest schema 2 in {context}")
+        if not isinstance(raw.get("requires", []), list):
+            raise ValueError(f"Versioned dependencies require a list in requires in {context}")
     return raw
 
 
@@ -2280,7 +2290,9 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
             raise ValueError(f"Invalid required mod id {rid!r} in {manifest_path}")
         if rid != mod_id and rid not in requires:
             requires.append(rid)
-    requires_versions = parse_requirement_versions(raw.get("requires_versions", {}), requires, str(manifest_path))
+    requires_versions = ()
+    if "requires_versions" in raw:
+        requires_versions = parse_requirement_versions(raw["requires_versions"], requires, str(manifest_path))
 
     recommended: list[str] = []
     for recid in raw.get("recommended", []):
@@ -3879,7 +3891,10 @@ def _read_installed_mod_manifest_relations(
                 raw_m = parse_native_manifest_json(mpath.read_text(encoding="utf-8"), mpath)
                 reqs = tuple(r for r in raw_m.get("requires", []) if isinstance(r, str))
                 confs = tuple(c for c in raw_m.get("conflicts", []) if isinstance(c, str))
-                floors = parse_requirement_versions(raw_m.get("requires_versions", {}), reqs, str(mpath))
+                floors = ()
+                if "requires_versions" in raw_m:
+                    declared_requires = [dep for dep in raw_m.get("requires", []) if dep != mod_id]
+                    floors = parse_requirement_versions(raw_m["requires_versions"], declared_requires, str(mpath))
                 plugin = raw_m.get("plugin")
                 return _InstalledModRelations(
                     reqs, confs, parse_native_version(raw_m.get("version")), floors,

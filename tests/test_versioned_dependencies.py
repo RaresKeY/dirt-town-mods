@@ -96,6 +96,14 @@ class TestVersionedDependencies(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "schema 2"):
             core.load_mod_manifest(path.parent)
 
+    def test_native_versioned_dependency_list_fits_the_host_buffer(self):
+        requirements = [f"dep-{index:02d}-" + "a" * 41 for index in range(20)] + ["x"]
+        floors = {"x": "1.0.0"}
+        self.assertEqual(self._mod("addon", requires=requirements, requires_versions=floors).requires_versions,
+                         (("x", "1.0.0"),))
+        with self.assertRaisesRegex(ValueError, "1023-byte host limit"):
+            self._mod("addon", requires=[*requirements, "y"], requires_versions=floors)
+
     def test_status_uses_installed_version_for_saved_ingame_choices(self):
         framework = self._mod("framework", version="1.0.0")
         addon = self._mod("native-addon", requires=["framework"], requires_versions={"framework": "1.0.0"})
