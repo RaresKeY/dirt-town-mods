@@ -19,6 +19,7 @@ from uuid import uuid4
 
 
 JOURNAL_DIR_NAME = "deployment-journals"
+_OFFLINE_PROFILE_PATH = Path("out", "home", "local")
 _PROTECTED_GAME_ROOTS = frozenset({
     "dirttown.exe", "data.pack", "steam_api64.dll", "third-party-licenses.md", "shaders",
     "backup", "saves", "player", "dt_save_backups", "out", "userdata", "steamapps", "compatdata",
@@ -89,6 +90,21 @@ def _check_directories(path: Path, *, root: Path | None = None, allow_missing: b
         if info is None or not stat.S_ISDIR(info.st_mode):
             raise ValueError(f"Deployment recovery requires a regular directory: {part}")
     return True
+
+
+def validate_offline_profile(game_dir: Path, profile_dir: Path) -> Path:
+    """Require the stock offline profile path with regular directories below the game."""
+    game = _absolute(game_dir)
+    profile = _absolute(profile_dir)
+    if profile != game / _OFFLINE_PROFILE_PATH:
+        raise ValueError("Choose the exact offline profile at out/home/local under this game.")
+    _check_directories(profile, root=game)
+    return profile
+
+
+def _check_offline_file(path: Path, info: os.stat_result | None) -> None:
+    if info is not None and stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+        raise ValueError(f"Deployment recovery rejects a hard-linked offline profile file: {path}")
 
 
 def _sync_directory(path: Path) -> None:
@@ -278,10 +294,14 @@ def _layout(data_dir: Path, game_dir: Path) -> tuple[Path, Path, Path]:
     return game, store / key, store / f"{key}.lock"
 
 
-def _roots(journal: Path, game: Path, profile_dirs: Sequence[Path]) -> dict[str, Path]:
+def _roots(
+    journal: Path, game: Path, profile_dirs: Sequence[Path], offline_profile: Path | None,
+) -> dict[str, Path]:
     roots = {_identity(game): game}
     for supplied in profile_dirs:
         profile = _absolute(supplied)
+        if profile == offline_profile:
+            continue
         _check_directories(profile)
         key = _identity(profile)
         if key in roots:
@@ -293,6 +313,8 @@ def _roots(journal: Path, game: Path, profile_dirs: Sequence[Path]) -> dict[str,
         if any(canonical_profile.is_relative_to(root) or root.is_relative_to(canonical_profile) for root in other_roots):
             raise ValueError("Deployment recovery requires disjoint game, profile and loader storage.")
         roots[key] = profile
+    if offline_profile is not None:
+        roots[_identity(offline_profile)] = offline_profile
     return roots
 
 
@@ -303,15 +325,26 @@ def _root_identity(root: Path) -> list[int]:
     return [info.st_dev, info.st_ino]
 
 
-def _recover(journal: Path, game: Path, roots: dict[str, Path]) -> int:
+def _recover(journal: Path, game: Path, roots: dict[str, Path], offline_profile: Path | None) -> int:
     data_dir = journal.parent.parent
     _check_directories(journal / "records", root=data_dir)
     _check_directories(journal / "images", root=data_dir)
     descriptor = _read_record(journal / "game.json")
     identities = descriptor.get("roots")
-    if (descriptor.get("schema") != 1 or descriptor.get("game") != _identity(game)
-            or not isinstance(identities, dict) or identities.get(_identity(game)) != _root_identity(game)):
+    game_key = _identity(game)
+    if (descriptor.get("schema") != 1 or descriptor.get("game") != game_key
+            or not isinstance(identities, dict) or identities.get(game_key) != _root_identity(game)):
         raise ValueError("Deployment recovery journal belongs to a different installation.")
+
+    offline_key = os.path.normcase(str(Path(game_key) / _OFFLINE_PROFILE_PATH))
+    if "offline_profile" in descriptor or offline_key in identities:
+        if descriptor.get("offline_profile") != offline_key or offline_key not in identities:
+            raise ValueError("Invalid deployment recovery offline profile scope.")
+        if offline_profile is None:
+            raise ValueError("Recovery requires explicit authorization for the exact offline profile.")
+        validate_offline_profile(game, offline_profile)
+        if identities[offline_key] != _root_identity(offline_profile):
+            raise ValueError(f"Deployment recovery root has changed: {offline_profile}")
 
     entries: list[tuple[_Entry, Path]] = []
     known_paths: set[Path] = set()
@@ -324,6 +357,8 @@ def _recover(journal: Path, game: Path, roots: dict[str, Path]) -> int:
         entry = _read_entry(record, roots, game)
         if identities.get(_identity(entry.root)) != _root_identity(entry.root):
             raise ValueError(f"Deployment recovery root has changed: {entry.root}")
+        if entry.root == offline_profile and _check_directories(entry.path.parent, root=entry.root, allow_missing=True):
+            _check_offline_file(entry.path, _path_info(entry.path))
         if entry.path in known_paths:
             raise ValueError(f"Duplicate deployment recovery target: {entry.path}")
         known_paths.add(entry.path)
@@ -334,7 +369,7 @@ def _recover(journal: Path, game: Path, roots: dict[str, Path]) -> int:
 
     directories = {entry.path: entry for entry, _ in entries if entry.kind == "directory"}
     for entry, image in reversed(entries):
-        _restore(entry, image, directories)
+        _restore(entry, image, directories, offline=entry.root == offline_profile)
     # Restoring child files changes parent timestamps. Finish directory metadata
     # after all content has been restored.
     for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
@@ -346,7 +381,7 @@ def _recover(journal: Path, game: Path, roots: dict[str, Path]) -> int:
     return len(entries)
 
 
-def _restore(entry: _Entry, image: Path, directories: dict[Path, _Entry]) -> None:
+def _restore(entry: _Entry, image: Path, directories: dict[Path, _Entry], *, offline: bool) -> None:
     path = entry.path
     missing_parents = []
     parent = path.parent
@@ -365,6 +400,8 @@ def _restore(entry: _Entry, image: Path, directories: dict[Path, _Entry]) -> Non
             raise ValueError(f"Recovery found an unexpected parent directory: {parent}")
 
     info = _path_info(path)
+    if offline:
+        _check_offline_file(path, info)
     if entry.kind == "missing":
         if info is not None:
             if stat.S_ISDIR(info.st_mode):
@@ -395,7 +432,9 @@ def pending_deployment(data_dir: Path, game_dir: Path) -> bool:
     return _check_directories(journal, root=journal.parent.parent, allow_missing=True)
 
 
-def recover_deployment(data_dir: Path, game_dir: Path, profile_dirs: Sequence[Path] = ()) -> int:
+def recover_deployment(
+    data_dir: Path, game_dir: Path, profile_dirs: Sequence[Path] = (), *, offline_profile: Path | None = None,
+) -> int:
     """Restore an interrupted Apply, returning the number of before-images replayed."""
     game, journal, lock = _layout(data_dir, game_dir)
     try:
@@ -404,7 +443,9 @@ def recover_deployment(data_dir: Path, game_dir: Path, profile_dirs: Sequence[Pa
         with _exclusive_lock(lock):
             if not _check_directories(journal, root=journal.parent.parent, allow_missing=True):
                 return 0
-            return _recover(journal, game, _roots(journal, game, profile_dirs))
+            if offline_profile is not None:
+                offline_profile = validate_offline_profile(game, offline_profile)
+            return _recover(journal, game, _roots(journal, game, profile_dirs, offline_profile), offline_profile)
     except (OSError, ValueError) as error:
         raise DeploymentRecoveryError(f"Could not recover the interrupted Apply: {error}") from error
 
@@ -418,12 +459,25 @@ class DeploymentJournal:
     the restored file. Retrying uses the same before-images.
     """
 
-    def __init__(self, data_dir: Path, game_dir: Path, profile_dirs: Sequence[Path] = ()) -> None:
+    def __init__(
+        self, data_dir: Path, game_dir: Path, profile_dirs: Sequence[Path] = (), *, offline_profile: Path | None = None,
+    ) -> None:
         self.game, self.journal, self.lock = _layout(data_dir, game_dir)
-        self.roots = _roots(self.journal, self.game, profile_dirs)
+        self.offline_profile = (
+            validate_offline_profile(self.game, offline_profile) if offline_profile is not None else None
+        )
+        self.roots = _roots(self.journal, self.game, profile_dirs, self.offline_profile)
+        self._offline_identity: list[int] | None = None
         self._guard = None
-        self._remembered: set[Path] = set()
+        self._remembered: dict[Path, Path] = {}
         self._active = False
+
+    def _check_offline_root(self) -> None:
+        if self.offline_profile is None:
+            return
+        validate_offline_profile(self.game, self.offline_profile)
+        if self._offline_identity is not None and _root_identity(self.offline_profile) != self._offline_identity:
+            raise ValueError(f"Deployment recovery root has changed: {self.offline_profile}")
 
     def __enter__(self) -> DeploymentJournal:
         data_dir = self.journal.parent.parent
@@ -439,15 +493,23 @@ class DeploymentJournal:
         try:
             if _check_directories(self.journal, root=data_dir, allow_missing=True):
                 raise DeploymentRecoveryError("Recover the interrupted Apply before deploying again.")
+            self._offline_identity = None
             initial = Path(tempfile.mkdtemp(prefix=".starting-", dir=self.journal.parent))
             try:
                 (initial / "records").mkdir()
                 (initial / "images").mkdir()
-                _write_record(initial / "game.json", {
+                self._check_offline_root()
+                identities = {key: _root_identity(root) for key, root in self.roots.items()}
+                descriptor = {
                     "schema": 1,
                     "game": _identity(self.game),
-                    "roots": {key: _root_identity(root) for key, root in self.roots.items()},
-                })
+                    "roots": identities,
+                }
+                if self.offline_profile is not None:
+                    key = _identity(self.offline_profile)
+                    descriptor["offline_profile"] = key
+                    self._offline_identity = identities[key]
+                _write_record(initial / "game.json", descriptor)
                 os.replace(initial, self.journal)
                 _sync_directory(self.journal.parent)
             finally:
@@ -463,7 +525,7 @@ class DeploymentJournal:
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         try:
             if self._active:
-                _recover(self.journal, self.game, self.roots)
+                _recover(self.journal, self.game, self.roots, self.offline_profile)
         except (OSError, ValueError) as error:
             raise DeploymentRecoveryError(
                 f"Apply recovery is incomplete. Retry recovery before applying or launching. {error}"
@@ -478,9 +540,10 @@ class DeploymentJournal:
         """Keep this deployment and retire its undo records."""
         if not self._active:
             raise ValueError("No deployment journal is active.")
+        self._check_offline_root()
         if os.name != "nt":
-            for parent in sorted({path.parent for path in self._remembered}, key=lambda path: len(path.parts), reverse=True):
-                root = next(root for root in self.roots.values() if parent.is_relative_to(root))
+            parents = {(path.parent, root) for path, root in self._remembered.items()}
+            for parent, root in sorted(parents, key=lambda item: len(item[0].parts), reverse=True):
                 if _check_directories(parent, root=root, allow_missing=True):
                     _sync_directory(parent)
         try:
@@ -488,12 +551,20 @@ class DeploymentJournal:
         finally:
             self._active = self.journal.exists()
 
-    def remember(self, path: Path, *, recursive: bool = False) -> None:
-        """Save the original path and any missing parents before the writer changes them."""
+    def remember(self, path: Path, *, recursive: bool = False, profile_root: Path | None = None) -> None:
+        """Save the original path and missing parents, using explicit scope for offline profile writes."""
         if not self._active:
             raise ValueError("No deployment journal is active.")
         path = _absolute(path)
-        root = next((candidate for candidate in self.roots.values() if path.is_relative_to(candidate)), None)
+        if profile_root is None:
+            # Game writes retain the game scope even when a profile is enrolled beneath it.
+            root = next((candidate for candidate in self.roots.values() if path.is_relative_to(candidate)), None)
+        else:
+            root = _absolute(profile_root)
+            if root == self.game or root not in self.roots.values() or not path.is_relative_to(root):
+                raise ValueError(f"Deployment recovery path is outside the explicitly selected profile: {path}")
+            if root == self.offline_profile:
+                self._check_offline_root()
         if root is None:
             raise ValueError(f"Deployment recovery path is outside the selected installation and profiles: {path}")
         relative = _relative_path(path.relative_to(root).as_posix())
@@ -518,6 +589,8 @@ class DeploymentJournal:
         path = root.joinpath(*relative.parts)
         _validate_target(root, relative, self.game)
         info = _path_info(path)
+        if root == self.offline_profile:
+            _check_offline_file(path, info)
         self._remember_one(root, relative, info)
         if recursive and info is not None and stat.S_ISDIR(info.st_mode):
             for child in sorted(path.iterdir()):
@@ -535,4 +608,4 @@ class DeploymentJournal:
             digest = _copy_file(path, self.journal / "images" / index) if kind == "file" else None
             entry = _Entry(root, relative, kind, info.st_mode & 0o777, info.st_atime_ns, info.st_mtime_ns, digest)
         _write_record(self.journal / "records" / f"{index}.json", entry.encode())
-        self._remembered.add(path)
+        self._remembered[path] = root
