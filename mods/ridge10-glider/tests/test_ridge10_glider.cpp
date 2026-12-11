@@ -9,6 +9,7 @@
 #include "r10_audio.h"
 #include "r10_camera.h"
 #include "r10_flight.h"
+#include "r10_hud.h"
 #include "r10_math.h"
 #include "r10_mesh_format.h"
 #include "r10_multiplayer.h"
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace {
@@ -48,6 +50,97 @@ int g_failures = 0;
 
 void* host_alloc(size_t n) { return std::malloc(n); }
 void  host_free(void* p) { std::free(p); }
+
+float g_mock_hud_io[4] = {0.0f, 0.0f, 1280.0f, 720.0f};
+
+void* R10_HUD_ABI mock_hud_io() { return g_mock_hud_io; }
+void* R10_HUD_ABI mock_hud_viewport() { return g_mock_hud_io; }
+void* R10_HUD_ABI mock_hud_drawlist(void*) {
+    static std::vector<std::string> text;
+    return &text;
+}
+void R10_HUD_ABI mock_hud_rect(void*, const r10_hud::Vec2&, const r10_hud::Vec2&, uint32_t, float, float, int) {}
+void R10_HUD_ABI mock_hud_filled(void*, const r10_hud::Vec2&, const r10_hud::Vec2&, uint32_t, float, int) {}
+void R10_HUD_ABI mock_hud_text(void* drawlist, const r10_hud::Vec2&, uint32_t, const char* start, const char*) {
+    static_cast<std::vector<std::string>*>(drawlist)->emplace_back(start);
+}
+
+void test_native_walker_input_layouts() {
+    const struct {
+        uint32_t stride;
+        uint32_t move_x;
+        uint32_t move_z;
+        uint32_t speed;
+        uint32_t jump;
+    } layouts[] = {{0x68u, 0x5cu, 0x60u, 0x65u, 0x66u}, {0xe4u, 0xd8u, 0xdcu, 0xe0u, 0xe2u}};
+    for (const auto& layout : layouts) {
+        alignas(8) uint8_t records[2u * 0xe4u]{};
+        records[layout.jump] = 1u;
+        auto* local = records + layout.stride;
+        const float x = 0.4f, z = -0.75f;
+        std::memcpy(local + layout.move_x, &x, sizeof(x));
+        std::memcpy(local + layout.move_z, &z, sizeof(z));
+        local[layout.speed] = 1u;
+        const auto begin = reinterpret_cast<uintptr_t>(records);
+        const auto end = begin + 2u * layout.stride;
+        bool previous = false;
+
+        const auto neutral = r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous);
+        EXPECT_NEAR(neutral.pitch_axis, 0.75f, 1e-4f);
+        EXPECT_NEAR(neutral.roll_axis, 0.4f, 1e-4f);
+        EXPECT_TRUE(neutral.speed_tuck && !neutral.jump_held && !neutral.jump_pressed);
+
+        local[layout.jump] = 1u;
+        EXPECT_TRUE(!r10::read_walker_input(begin, end - 4u, 1, layout.stride, 0.0f, previous).jump_held);
+        EXPECT_TRUE(!r10::read_walker_input(begin, end, 2, layout.stride, 0.0f, previous).jump_held);
+        EXPECT_TRUE(r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous).jump_pressed);
+        const auto held = r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous);
+        EXPECT_TRUE(held.jump_held && !held.jump_pressed);
+        local[layout.jump] = 0u;
+        EXPECT_TRUE(!r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous).jump_held);
+        local[layout.jump] = 1u;
+        EXPECT_TRUE(r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous).jump_pressed);
+    }
+}
+
+void test_on_foot_deploy_prompt_follows_gate() {
+    r10_hud::ImGuiApi ui{};
+    ui.get_io = &mock_hud_io;
+    ui.get_main_viewport = &mock_hud_viewport;
+    ui.get_fg_drawlist = &mock_hud_drawlist;
+    ui.add_rect = &mock_hud_rect;
+    ui.add_rect_filled = &mock_hud_filled;
+    ui.add_text = &mock_hud_text;
+    auto& text = *static_cast<std::vector<std::string>*>(mock_hud_drawlist(nullptr));
+    r10::GliderState glider{};
+    r10::GliderSettings cfg{};
+    r10::GliderInput input{};
+    constexpr float tick = 1.0f / 60.0f;
+
+    input.jump_pressed = true;
+    EXPECT_TRUE(!glider.update_on_foot_can_deploy(true, false, 1.0f, 2.0f, input, cfg, tick));
+    r10_hud::draw_glider_overlay(ui, glider, false);
+    EXPECT_TRUE(text.empty());
+
+    input.jump_pressed = false;
+    for (int frame = 0; frame < 6; ++frame) {
+        EXPECT_TRUE(!glider.update_on_foot_can_deploy(true, false, 1.0f, 0.0f, input, cfg, tick));
+    }
+    r10_hud::draw_glider_overlay(ui, glider, false);
+    EXPECT_TRUE((text == std::vector<std::string>{"Jump", "Deploy Glider"}));
+
+    text.clear();
+    input.jump_pressed = true;
+    EXPECT_TRUE(!glider.update_on_foot_can_deploy(true, false, 0.27f, 0.0f, input, cfg, tick));
+    r10_hud::draw_glider_overlay(ui, glider, false);
+    EXPECT_TRUE(text.empty());
+    EXPECT_TRUE(glider.update_on_foot_can_deploy(true, false, 0.27f, -2.0f, input, cfg, tick));
+    EXPECT_TRUE(glider.on_foot_deploy_ready);
+
+    EXPECT_TRUE(!glider.update_on_foot_can_deploy(true, true, 0.0f, 0.0f, input, cfg, tick));
+    r10_hud::draw_glider_overlay(ui, glider, false);
+    EXPECT_TRUE(text.empty());
+}
 
 void test_math_and_basis() {
     // At yaw=0, pitch=0, bank=0: +X right = (1,0,0), +Y up = (0,1,0), -Z forward = (0,0,-1)
@@ -1111,6 +1204,8 @@ int main() {
     std::printf("Running RIDGE 10 Hang Glider unit tests...\n");
     test_math_and_basis();
     test_deploy_and_stow_state_machine();
+    test_native_walker_input_layouts();
+    test_on_foot_deploy_prompt_follows_gate();
     test_aerodynamics_polar_turn_and_soaring();
     test_pose_and_ergonomic_hand_reach();
     test_canonical_camera_conventions();

@@ -183,6 +183,7 @@ struct GliderBuildTable {
     uint32_t off_world_local_slot;
     uint32_t off_world_slot_table;
     uint32_t off_world_machine_active;
+    uint32_t walker_input_stride;
     uint32_t walker_stride;
     uint32_t off_avatar_ground_ptr;
     uint32_t off_avatar_jolt_body;
@@ -213,7 +214,7 @@ constexpr GliderBuildTable kBuild27290801 = {
     {0xB480DFu, 0xB49824u, 0xB51B90u, 0xB5295Au}, 0x11B48D0u,
     0x1440u, 0x1448u,
     0x4A00u, 0x12650u, 0x156A0u, 0x15770u, 0x15978u, 0x15B5Cu, 0x15B60u, 0x15B70u, 0x15C14u, 0x15C18u, 0x15D68u,
-    0x71C0u, 0x418u, 0xFC0u, 0x10A0u, 0x10C0u, 0x10F0u, 0x1160u, 0x1738u, 0x1800u, 0x1820u, 0x6E8Du,
+    0xE4u, 0x71C0u, 0x418u, 0xFC0u, 0x10A0u, 0x10C0u, 0x10F0u, 0x1160u, 0x1738u, 0x1800u, 0x1820u, 0x6E8Du,
     0x60u,
     0x120u, 0x148u,
 };
@@ -232,7 +233,7 @@ constexpr GliderBuildTable kBuild27267753 = {
     {0xB0E11Fu, 0xB0F864u, 0xB17BD0u, 0xB1899Au}, 0x1178610u,
     0x1440u, 0x1448u,
     0x49E0u, 0x12630u, 0x15680u, 0x15750u, 0x15958u, 0x15B3Cu, 0x15B40u, 0x15B50u, 0x15BF4u, 0x15BF8u, 0x15D48u,
-    0x71C0u, 0x418u, 0xFC0u, 0x10A0u, 0x10C0u, 0x10F0u, 0x1160u, 0x1738u, 0x1800u, 0x1820u, 0x6E8Du,
+    0xE4u, 0x71C0u, 0x418u, 0xFC0u, 0x10A0u, 0x10C0u, 0x10F0u, 0x1160u, 0x1738u, 0x1800u, 0x1820u, 0x6E8Du,
     0x60u,
     0x118u, 0x140u,
 };
@@ -251,7 +252,7 @@ constexpr GliderBuildTable kBuild27184849 = {
     {0xB89C9Fu, 0xB8B314u, 0xB92070u, 0xB92A4Au}, 0x1219010u,
     0x1440u, 0x1448u,
     0x48C0u, 0x12010u, 0x14E10u, 0x14EE0u, 0x15108u, 0x152ECu, 0x152F0u, 0x15300u, 0x153B4u, 0x153B8u, 0x15508u,
-    0x6F80u, 0x418u, 0xDA0u, 0xE80u, 0xEA0u, 0xED0u, 0xF40u, 0x1518u, 0x15E0u, 0x1600u, 0x6C4Du,
+    0x68u, 0x6F80u, 0x418u, 0xDA0u, 0xE80u, 0xEA0u, 0xED0u, 0xF40u, 0x1518u, 0x15E0u, 0x1600u, 0x6C4Du,
     0x48u,
     0x118u, 0x140u,
 };
@@ -270,7 +271,7 @@ constexpr GliderBuildTable kBuild27140130 = {
     {0xB4A604u, 0xB4AA4Au, 0xB515F0u, 0xB51FAAu}, 0x11B0010u,
     0x1418u, 0x1420u,
     0x4890u, 0x11DD0u, 0x14B90u, 0x14C60u, 0x14E88u, 0x1506Cu, 0x15070u, 0x15080u, 0x15134u, 0x15138u, 0x15288u,
-    0x6F60u, 0x418u, 0xD80u, 0xE60u, 0xE80u, 0xEB0u, 0xF20u, 0x14F8u, 0x15C0u, 0x15E0u, 0x6C2Du,
+    0x68u, 0x6F60u, 0x418u, 0xD80u, 0xE60u, 0xE80u, 0xEB0u, 0xF20u, 0x14F8u, 0x15C0u, 0x15E0u, 0x6C2Du,
     0x0u,
     0x118u, 0x140u,
 };
@@ -901,34 +902,12 @@ void save_config() {
 
 // Read Dirt Town's resolved control-scheme-independent WalkerInput for the local player!
 r10::GliderInput read_native_walker_input(void* world, float ref_cam_yaw) {
-    r10::GliderInput out{};
-    if (!r10::is_aligned_user_ptr(world)) return out;
+    if (!r10::is_aligned_user_ptr(world)) return {};
     const auto* w = static_cast<const uint8_t*>(world);
     const uintptr_t beg = *reinterpret_cast<const uintptr_t*>(w + g_build->off_world_inputs);
     const uintptr_t end = *reinterpret_cast<const uintptr_t*>(w + g_build->off_world_inputs + 8u);
     const int32_t active_idx = *reinterpret_cast<const int32_t*>(w + g_build->off_world_active_machine);
-    if (!r10::is_aligned_user_ptr(beg) || end <= beg) return out;
-    const size_t count = (end - beg) / 0x68u;
-    if (active_idx < 0 || static_cast<size_t>(active_idx) >= count) return out;
-
-    const auto* inp = reinterpret_cast<const uint8_t*>(beg + static_cast<size_t>(active_idx) * 0x68u);
-    const float move_wx = *reinterpret_cast<const float*>(inp + 0x5Cu);
-    const float move_wz = *reinterpret_cast<const float*>(inp + 0x60u);
-    const uint8_t sprint = inp[0x64u];
-    const uint8_t dev_run = inp[0x65u];
-    const uint8_t jump_now = inp[0x66u];
-
-    if (r10::isfinite_f(move_wx) && r10::isfinite_f(move_wz)) {
-        const float sy = r10::sinf_fast(ref_cam_yaw);
-        const float cy = r10::cosf_fast(ref_cam_yaw);
-        out.pitch_axis = r10::clampf(move_wx * sy - move_wz * cy, -1.0f, 1.0f);
-        out.roll_axis  = r10::clampf(move_wx * cy + move_wz * sy, -1.0f, 1.0f);
-    }
-    out.speed_tuck = (sprint != 0u) || (dev_run != 0u);
-    out.jump_held = (jump_now != 0u);
-    out.jump_pressed = out.jump_held && !g_prev_native_jump;
-    g_prev_native_jump = out.jump_held;
-    return out;
+    return r10::read_walker_input(beg, end, active_idx, g_build->walker_input_stride, ref_cam_yaw, g_prev_native_jump);
 }
 
 void poll_gamepad_camera(float dt, bool invert_stick_y, float& out_dx_rad, float& out_dy_rad) {
@@ -1314,6 +1293,7 @@ void step_remote_gliders_in_world(void* world, float fixed_dt, const r10::Vec3d&
 void WIN_ABI hook_avatar_world_step(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_world_step);
     if (!r10::is_aligned_user_ptr(world)) {
+        g_glider.clear_on_foot_deploy();
         if (orig) orig(world);
         return;
     }
@@ -1334,6 +1314,7 @@ void WIN_ABI hook_avatar_world_step(void* world) {
     const bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0u) || g_last_paused;
 
     if (!r10::is_aligned_user_ptr(av)) {
+        g_glider.clear_on_foot_deploy();
         if (g_glider.is_active()) {
             g_glider.reset_stowed();
             g_mp.notify_local_stow(g_glider, false);
@@ -1699,9 +1680,9 @@ void WIN_ABI hook_imgui_render_site() {
         if (g_in_gameplay || g_last_world != nullptr) {
             reset_world_session();
         }
-    } else if (g_in_gameplay && !g_last_paused && g_cfg.show_hud && g_glider.is_active()) {
+    } else if (g_in_gameplay && !g_last_paused && g_cfg.enabled && g_cfg.show_hud) {
         if (!g_menu_open_flag || *g_menu_open_flag == 0u) {
-            r10_hud::draw_glider_hud(g_ui, g_glider, g_cam.first_person);
+            r10_hud::draw_glider_overlay(g_ui, g_glider, g_cam.first_person);
         }
     }
     auto orig = reinterpret_cast<ImGuiRenderFn>(g_orig_imgui_render[SiteIdx]);

@@ -21,7 +21,7 @@ Standalone 16-player co-op player-deployed hang glider ability mod for **Dirt To
 
 | Action | Input (any control scheme) |
 | --- | --- |
-| Deploy Glider | Press **Jump** (`Space` / Pad `A` / custom Jump) while airborne on foot |
+| Deploy Glider | Release **Jump** after takeoff and press it again while airborne on foot. The HUD shows **Jump · Deploy Glider** when ready. |
 | Stow Glider | Press **Jump** again mid-flight, or land smoothly on ground/water |
 | Weight-Shift Pitch (Dive / Flare) | Move Forward / Back (`W`/`S` or Left Stick Y) |
 | Weight-Shift Bank & Turn | Move Left / Right (`A`/`D` or Left Stick X) |

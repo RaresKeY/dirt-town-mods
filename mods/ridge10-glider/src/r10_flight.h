@@ -33,6 +33,36 @@ struct GliderInput {
     bool jump_pressed = false; // Rising edge of native player.jump across any control scheme
 };
 
+inline GliderInput read_walker_input(uintptr_t begin, uintptr_t end, int32_t index, uint32_t stride,
+                                     float ref_cam_yaw, bool& previous_jump) {
+    constexpr uint32_t kActionTailSize = 0x0Cu;
+    GliderInput out{};
+    if (stride < kActionTailSize || stride % alignof(float) != 0 || !is_aligned_user_ptr(begin, alignof(float))
+        || !is_aligned_user_ptr(end, alignof(float)) || end <= begin || index < 0) {
+        return out;
+    }
+    const uintptr_t bytes = end - begin;
+    if (bytes % stride != 0 || static_cast<uintptr_t>(index) >= bytes / stride) return out;
+
+    // Staging expanded the fields before the trailing movement and action values.
+    const auto* actions = reinterpret_cast<const uint8_t*>(
+        begin + static_cast<uintptr_t>(index) * stride + stride - kActionTailSize);
+    float move_wx, move_wz;
+    __builtin_memcpy(&move_wx, actions, sizeof(move_wx));
+    __builtin_memcpy(&move_wz, actions + 4u, sizeof(move_wz));
+    if (isfinite_f(move_wx) && isfinite_f(move_wz)) {
+        const float sy = sinf_fast(ref_cam_yaw);
+        const float cy = cosf_fast(ref_cam_yaw);
+        out.pitch_axis = clampf(move_wx * sy - move_wz * cy, -1.0f, 1.0f);
+        out.roll_axis = clampf(move_wx * cy + move_wz * sy, -1.0f, 1.0f);
+    }
+    out.speed_tuck = actions[8u] != 0u || actions[9u] != 0u;
+    out.jump_held = actions[10u] != 0u;
+    out.jump_pressed = out.jump_held && !previous_jump;
+    previous_jump = out.jump_held;
+    return out;
+}
+
 struct GroundProbe {
     float terrain_y = 0.0f;
     float water_y = -1000.0f;
@@ -125,7 +155,7 @@ struct GliderState {
     float wind_dir_deg = 0.0f;     // Meteorological wind-from compass bearing in [0..360) deg (0=N, 90=E, 315=NW)
 
     // On-foot jump tracking (detects clean mid-air jump rising edge without hijacking normal jump)
-    bool was_grounded = true;
+    bool on_foot_deploy_ready = false;
     float airborne_time = 0.0f;
     float ground_clearance_m = 0.0f;
 
@@ -195,6 +225,12 @@ struct GliderState {
         render_pose = eval_render_pose(1.0f);
     }
 
+    void clear_on_foot_deploy() {
+        on_foot_deploy_ready = false;
+        airborne_time = 0.0f;
+        ground_clearance_m = 0.0f;
+    }
+
     void reset_stowed() {
         phase = GliderPhase::Stowed;
         deploy_t = 0.0f;
@@ -221,9 +257,7 @@ struct GliderState {
         wind_dir_deg = 0.0f;
         stall_factor = 0.0f;
         flare_factor = 0.0f;
-        was_grounded = true;
-        airborne_time = 0.0f;
-        ground_clearance_m = 0.0f;
+        clear_on_foot_deploy();
         just_stowed = false;
         landed_soft = false;
         has_prev_pose = false;
@@ -242,33 +276,23 @@ struct GliderState {
         just_stowed = false;
         landed_soft = false;
         if (stow_cooldown > 0.0f) stow_cooldown = maxf(0.0f, stow_cooldown - dt);
+        if (!on_foot_eligible || on_ground || !cfg.enabled) {
+            clear_on_foot_deploy();
+            return false;
+        }
         ground_clearance_m = maxf(0.0f, feet_agl_m);
-
-        if (!on_foot_eligible || !cfg.enabled) {
-            was_grounded = true;
-            airborne_time = 0.0f;
-            return false;
-        }
-        if (on_ground) {
-            was_grounded = true;
-            airborne_time = 0.0f;
-            return false;
-        }
-        was_grounded = false;
         airborne_time += dt;
 
-        if (stow_cooldown > 0.0f) return false;
-        if (!input.jump_pressed) return false;
-
-        // Require either sufficient air-time after jump takeoff OR clear drop/falling height
-        // so the initial jump-off press never triggers deploy on the same frame!
+        // Require takeoff grace as well as clearance so the initial Jump stays a normal jump.
         const bool past_takeoff = airborne_time >= 0.11f;
         const bool high_enough = (feet_agl_m >= cfg.min_deploy_agl_m) || (vertical_vel_mps < -1.5f && feet_agl_m >= 0.25f);
-        return past_takeoff && high_enough;
+        on_foot_deploy_ready = stow_cooldown <= 0.0f && past_takeoff && high_enough;
+        return on_foot_deploy_ready && input.jump_pressed;
     }
 
     // Deploy RIDGE 10 smoothly around the airborne player's current position, velocity & facing yaw.
     void begin_deploy(const Vec3d& walker_feet_pos, const Vec3& walker_vel, float facing_yaw, GliderAudioEvents& ev) {
+        clear_on_foot_deploy();
         phase = GliderPhase::Deploying;
         deploy_t = 0.0f;
         flight_time = 0.0f;

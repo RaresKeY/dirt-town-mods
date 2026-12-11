@@ -364,7 +364,7 @@ inline void draw_glider_deploy_prompt(const ImGuiApi& ui, float agl_m) {
     const float pad_y = 8.0f * ui_s;
     const float margin = 20.0f * ui_s;
 
-    const char* keycap = "Space";
+    const char* keycap = "Jump";
     StrBuf verb;
     verb.clear();
     verb.puts("Deploy Glider");
@@ -400,6 +400,14 @@ inline void draw_glider_deploy_prompt(const ImGuiApi& ui, float agl_m) {
     ui.add_rect(dl, {kx0, by + kbox_pad}, {kx0 + kw, by + bh - kbox_pad}, kInk, 2.0f * ui_s, r10::maxf(1.1f, 1.3f * ui_s), 0);
     ui.add_text(dl, {kx0 + (kw - key_sz.x) * 0.5f, by + (bh - key_sz.y) * 0.5f}, kAccent, keycap, nullptr);
     ui.add_text(dl, {kx0 + kw + key_gap, by + (bh - verb_sz.y) * 0.5f}, kInk, verb.data, nullptr);
+}
+
+inline void draw_glider_overlay(const ImGuiApi& ui, const r10::GliderState& glider, bool first_person) {
+    if (glider.is_active()) {
+        draw_glider_hud(ui, glider, first_person);
+    } else if (glider.on_foot_deploy_ready) {
+        draw_glider_deploy_prompt(ui, glider.ground_clearance_m);
+    }
 }
 
 } // namespace r10_hud
