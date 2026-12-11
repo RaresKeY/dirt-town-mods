@@ -603,15 +603,15 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
     const int32_t p_ret_r0 = bp.arrangement.add_part("ret_roller_r0", p_root, PartRole::TrackRoller, {-kTrackHalfSpanX, kRetRollerY, kRetRollerZ[0]}, quat_identity(), 2u, 0u, 1u, kMatFlagTrackSteel);
     const int32_t p_ret_r1 = bp.arrangement.add_part("ret_roller_r1", p_root, PartRole::TrackRoller, {-kTrackHalfSpanX, kRetRollerY, kRetRollerZ[1]}, quat_identity(), 2u, 0u, 1u, kMatFlagTrackSteel);
 
-    const int32_t p_shoe_l = bp.arrangement.add_part("track_shoe_tpl_l", p_root, PartRole::TrackShoe, { kTrackHalfSpanX, 0.0f, 0.0f}, quat_identity(), 4u, 0u, 1u, kMatFlagTrackSteel);
-    const int32_t p_shoe_r = bp.arrangement.add_part("track_shoe_tpl_r", p_root, PartRole::TrackShoe, {-kTrackHalfSpanX, 0.0f, 0.0f}, quat_identity(), 4u, 0u, 1u, kMatFlagTrackSteel);
+    const int32_t p_shoe_l = bp.arrangement.add_part("track_shoe_tpl_l", p_root, PartRole::TrackShoe, { kTrackHalfSpanX, 0.0f, 0.0f}, quat_identity(), 2u, 0u, 1u, kMatFlagTrackSteel);
+    const int32_t p_shoe_r = bp.arrangement.add_part("track_shoe_tpl_r", p_root, PartRole::TrackShoe, {-kTrackHalfSpanX, 0.0f, 0.0f}, quat_identity(), 2u, 0u, 1u, kMatFlagTrackSteel);
 
     const int32_t p_boom   = bp.arrangement.add_part("boom_assembly", p_root, PartRole::Boom, kBoomPivot, quat_identity(), 0u, 0u, 1u, kMatFlagPaintable);
     const int32_t p_bhead  = bp.arrangement.add_part("boom_head_sprocket", p_boom, PartRole::Custom, {0.0f, 0.0f, 0.0f}, quat_identity(), 3u, 0u, 1u, kMatFlagTrackSteel);
     const int32_t p_btip   = bp.arrangement.add_part("boom_tip_idler", p_boom, PartRole::Custom, kBoomTipIdlerLocal, quat_identity(), 3u, 0u, 1u, kMatFlagTrackSteel);
     const int32_t p_cflt   = bp.arrangement.add_part("chain_flight_tpl", p_boom, PartRole::Custom, {0.0f, 0.0f, 0.0f}, quat_identity(), 3u, 0u, 1u, kMatFlagTrackSteel);
-    bp.arrangement.add_part("lift_cyl_barrel_l", p_root, PartRole::Custom, kLiftCylBarrelPivotL, quat_identity(), 2u, 0u, 1u, kMatFlagPaintable);
-    bp.arrangement.add_part("lift_cyl_rod_l",    p_boom, PartRole::Custom, kLiftCylRodInBoomL,   quat_identity(), 4u, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("lift_cyl_barrel_l", p_root, PartRole::Custom, kLiftCylBarrelPivotL, quat_identity(), 0u,    0u, 1u, kMatFlagPaintable);
+    bp.arrangement.add_part("lift_cyl_rod_l",    p_boom, PartRole::Custom, kLiftCylRodInBoomL,   quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
 
     const int32_t p_conv   = bp.arrangement.add_part("conveyor_frame", p_root, PartRole::Custom, kConveyorPivot, quat_identity(), 1u, 0u, 1u, kMatFlagPaintable);
     const int32_t p_cdrm_l = bp.arrangement.add_part("conveyor_drum_l", p_conv, PartRole::Custom, kConveyorDrumLInConv, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
@@ -620,17 +620,17 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
 
     const int32_t p_cab    = bp.arrangement.add_part("rops_cab", p_root, PartRole::Cabin, kCabPivot, quat_identity(), 1u, 0u, 1u, kMatFlagPaintable | kMatFlagGlass);
     const int32_t p_door   = bp.arrangement.add_part("cab_door", p_cab, PartRole::Door, kCabDoorPivotInCab, quat_identity(), 1u, 1u, 1u, kMatFlagPaintable | kMatFlagGlass);
-    bp.arrangement.add_part("wiper_front",     p_cab, PartRole::Custom, kWiperPivotInCab, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    const int32_t p_seat   = bp.arrangement.add_part("cab_seat", p_cab, PartRole::Custom, kSeatPivotInCab, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("joystick_l",      p_cab, PartRole::Custom, kJoystickLInCab, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("joystick_r",      p_cab, PartRole::Custom, kJoystickRInCab, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("safety_lock_bar", p_cab, PartRole::Custom, kSafetyLockInCab, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("pedal_l",         p_cab, PartRole::Custom, kPedalLInCab, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("pedal_r",         p_cab, PartRole::Custom, kPedalRInCab, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("warning_beacon",  p_cab, PartRole::Light,  kBeaconPivotInCab, quat_identity(), 4u, 0u, 1u, kMatFlagEmissiveBeacon);
+    bp.arrangement.add_part("wiper_front",     p_cab, PartRole::Custom, kWiperPivotInCab, quat_identity(), 4u,    0u, 1u, kMatFlagNone);
+    const int32_t p_seat   = bp.arrangement.add_part("cab_seat", p_cab, PartRole::Custom, kSeatPivotInCab, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("joystick_l",      p_cab, PartRole::Custom, kJoystickLInCab, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("joystick_r",      p_cab, PartRole::Custom, kJoystickRInCab, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("safety_lock_bar", p_cab, PartRole::Custom, kSafetyLockInCab, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("pedal_l",         p_cab, PartRole::Custom, kPedalLInCab, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("pedal_r",         p_cab, PartRole::Custom, kPedalRInCab, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("warning_beacon",  p_cab, PartRole::Light,  kBeaconPivotInCab, quat_identity(), 0xFFu, 0u, 1u, kMatFlagEmissiveBeacon);
     bp.arrangement.add_part("ground_shadow",   p_root, PartRole::Custom, {0.0f, 0.0f, 0.0f}, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("lift_cyl_barrel_r", p_root, PartRole::Custom, kLiftCylBarrelPivotR, quat_identity(), 2u, 0u, 1u, kMatFlagPaintable);
-    bp.arrangement.add_part("lift_cyl_rod_r",    p_boom, PartRole::Custom, kLiftCylRodInBoomR,   quat_identity(), 4u, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("lift_cyl_barrel_r", p_root, PartRole::Custom, kLiftCylBarrelPivotR, quat_identity(), 0u,    0u, 1u, kMatFlagPaintable);
+    bp.arrangement.add_part("lift_cyl_rod_r",    p_boom, PartRole::Custom, kLiftCylRodInBoomR,   quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
     bp.arrangement.add_part("crumber_arm",       p_boom, PartRole::Custom, kCrumberPivotInBoom,  quat_identity(), 0u, 0u, 1u, kMatFlagPaintable);
     bp.arrangement.default_module_mask = 0x02u; // Cab door (group 1) installed by default
 

@@ -12,6 +12,7 @@
 #include "r10_math.h"
 #include "r10_mesh_format.h"
 #include "r10_multiplayer.h"
+#include "r10_paint.h"
 #include "r10_png.h"
 #include "r10_pose.h"
 #include "r10_render.h"
@@ -863,6 +864,247 @@ void test_frustum_culling_adaptive_lod_and_3d_spatial_audio() {
     std::printf("  [opt] frustum culling, 16p adaptive LOD + dt.vehicle_opt v2, and 3D spatial Doppler audio verified\n");
 }
 
+struct MockGpuPaintRecorder {
+    std::vector<r10_gpu::LightPS> ps_pushes;
+    uint32_t sampler_binds = 0u;
+    uint32_t draw_calls = 0u;
+};
+
+static MockGpuPaintRecorder* g_mock_gpu_rec = nullptr;
+
+static void* R10_WIN_ABI mock_begin_render(void*, const r10_gpu::ColorTarget*, uint32_t, const r10_gpu::DepthTarget*) {
+    static int dummy_pass = 1;
+    return &dummy_pass;
+}
+static void R10_WIN_ABI mock_end_render(void*) {}
+static void R10_WIN_ABI mock_bind_pipeline(void*, void*) {}
+static void R10_WIN_ABI mock_set_viewport(void*, const r10_gpu::Viewport*) {}
+static void R10_WIN_ABI mock_set_scissor(void*, const r10_gpu::Rect*) {}
+static void R10_WIN_ABI mock_bind_vertex(void*, uint32_t, const r10_gpu::BufferBinding*, uint32_t) {}
+static void R10_WIN_ABI mock_bind_index(void*, const r10_gpu::BufferBinding*, uint32_t) {}
+static void R10_WIN_ABI mock_push_vs(void*, uint32_t, const void*, uint32_t) {}
+static void R10_WIN_ABI mock_push_ps(void*, uint32_t, const void* data, uint32_t len) {
+    if (g_mock_gpu_rec && data && len == sizeof(r10_gpu::LightPS)) {
+        r10_gpu::LightPS lp{};
+        std::memcpy(&lp, data, sizeof(lp));
+        g_mock_gpu_rec->ps_pushes.push_back(lp);
+    }
+}
+static void R10_WIN_ABI mock_bind_samplers(void*, uint32_t, const r10_gpu::TextureSamplerBinding*, uint32_t) {
+    if (g_mock_gpu_rec) ++g_mock_gpu_rec->sampler_binds;
+}
+static void R10_WIN_ABI mock_draw_indexed(void*, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
+    if (g_mock_gpu_rec) ++g_mock_gpu_rec->draw_calls;
+}
+
+void test_multizone_paint_toml_and_lightps_routing() {
+    static_assert(sizeof(r10_gpu::LightPS) == 176);
+
+    // 1) Exact 4-zone chunk mapping & unpainted hardware/shadow exclusion
+    EXPECT_TRUE(r10::paint_zone_for_chunk(r10_mesh::PART_WING_FRAME, r10_mesh::MAT_WING_SAIL) == r10::PAINT_ZONE_WING_SAIL);
+    EXPECT_TRUE(r10::paint_zone_for_chunk(r10_mesh::PART_WING_FRAME, r10_mesh::MAT_NYLON) == r10::PAINT_ZONE_WING_TRIM);
+    EXPECT_TRUE(r10::paint_zone_for_chunk(r10_mesh::PART_WING_FRAME, r10_mesh::MAT_ALUMINUM) == r10::PAINT_ZONE_FRAME_TUBES);
+    EXPECT_TRUE(r10::paint_zone_for_chunk(r10_mesh::PART_HARNESS, r10_mesh::MAT_NYLON) == r10::PAINT_ZONE_HARNESS_POD);
+    EXPECT_TRUE(r10::paint_zone_for_chunk(r10_mesh::PART_WING_FRAME, r10_mesh::MAT_CONST_PBR) == r10::kPaintZoneNone);
+    EXPECT_TRUE(r10::paint_zone_for_chunk(r10_mesh::PART_HARNESS, r10_mesh::MAT_CONST_PBR) == r10::kPaintZoneNone);
+    EXPECT_TRUE(r10::paint_zone_for_chunk(r10_mesh::PART_GROUND_SHADOW, r10_mesh::MAT_SHADOW) == r10::kPaintZoneNone);
+    EXPECT_TRUE(r10::paint_zone_for_chunk(99u, r10_mesh::MAT_NYLON) == r10::kPaintZoneNone);
+
+    // 2) Zero-op stock defaults, swatch apply/reset, and NaN/OOB guards
+    r10::GliderPaintState ps{};
+    EXPECT_TRUE(!ps.any_active());
+    for (uint32_t z = 0u; z < r10::kPaintZoneCount; ++z) {
+        EXPECT_TRUE(!ps.slots[z].is_active());
+        EXPECT_NEAR(ps.slots[z].active, 0.0f, 1e-6);
+    }
+
+    r10_gpu::LightPS lp{};
+    EXPECT_TRUE(r10_gpu::apply_paint_to_light_ps(lp, r10_mesh::PART_WING_FRAME, r10_mesh::MAT_WING_SAIL, nullptr) == r10::kPaintZoneNone);
+    EXPECT_NEAR(lp.paint_tint[3], 0.0f, 1e-6);
+    EXPECT_TRUE(r10_gpu::apply_paint_to_light_ps(lp, r10_mesh::PART_WING_FRAME, r10_mesh::MAT_WING_SAIL, ps.slots) == r10::kPaintZoneNone);
+    EXPECT_NEAR(lp.paint_tint[3], 0.0f, 1e-6);
+
+    // Apply distinct colors to all 4 zones (including separate wing_trim & harness_pod both on MAT_NYLON!)
+    EXPECT_TRUE(ps.apply_swatch(r10::PAINT_ZONE_WING_SAIL, 6u));    // Blue
+    EXPECT_TRUE(ps.apply_swatch(r10::PAINT_ZONE_WING_TRIM, 2u));    // Red
+    EXPECT_TRUE(ps.apply_swatch(r10::PAINT_ZONE_FRAME_TUBES, 1u));  // Black
+    EXPECT_TRUE(ps.apply_swatch(r10::PAINT_ZONE_HARNESS_POD, 5u));  // Green
+    EXPECT_TRUE(ps.any_active());
+
+    // Bounds & NaN/Inf rejections leave existing state completely intact
+    EXPECT_TRUE(!ps.apply_swatch(r10::kPaintZoneCount, 0u));
+    EXPECT_TRUE(!ps.apply_swatch(0u, r10::kStockSwatchCount));
+    EXPECT_TRUE(!ps.set_zone_rgb(0u, std::numeric_limits<float>::quiet_NaN(), 0.5f, 0.5f));
+    EXPECT_TRUE(!ps.set_zone_rgb(0u, 0.5f, std::numeric_limits<float>::infinity(), 0.5f));
+    EXPECT_TRUE(!ps.reset_zone(r10::kPaintZoneCount));
+    EXPECT_NEAR(ps.slots[r10::PAINT_ZONE_WING_SAIL].b, r10::kStockSwatches[6].b, 1e-5);
+
+    // Distinct LightPS routing for PART_WING_FRAME+MAT_NYLON vs PART_HARNESS+MAT_NYLON
+    EXPECT_TRUE(r10_gpu::apply_paint_to_light_ps(lp, r10_mesh::PART_WING_FRAME, r10_mesh::MAT_NYLON, ps.slots) == r10::PAINT_ZONE_WING_TRIM);
+    EXPECT_NEAR(lp.paint_tint[0], r10::kStockSwatches[2].r, 1e-5);
+    EXPECT_NEAR(lp.paint_tint[1], r10::kStockSwatches[2].g, 1e-5);
+    EXPECT_NEAR(lp.paint_tint[2], r10::kStockSwatches[2].b, 1e-5);
+    EXPECT_NEAR(lp.paint_tint[3], 1.0f, 1e-5);
+
+    EXPECT_TRUE(r10_gpu::apply_paint_to_light_ps(lp, r10_mesh::PART_HARNESS, r10_mesh::MAT_NYLON, ps.slots) == r10::PAINT_ZONE_HARNESS_POD);
+    EXPECT_NEAR(lp.paint_tint[0], r10::kStockSwatches[5].r, 1e-5);
+    EXPECT_NEAR(lp.paint_tint[1], r10::kStockSwatches[5].g, 1e-5);
+    EXPECT_NEAR(lp.paint_tint[2], r10::kStockSwatches[5].b, 1e-5);
+    EXPECT_NEAR(lp.paint_tint[3], 1.0f, 1e-5);
+
+    // MAT_CONST_PBR stays strictly zero-op even when all 4 zones are painted
+    EXPECT_TRUE(r10_gpu::apply_paint_to_light_ps(lp, r10_mesh::PART_WING_FRAME, r10_mesh::MAT_CONST_PBR, ps.slots) == r10::kPaintZoneNone);
+    EXPECT_NEAR(lp.paint_tint[3], 0.0f, 1e-6);
+    EXPECT_TRUE(r10_gpu::apply_paint_to_light_ps(lp, r10_mesh::PART_HARNESS, r10_mesh::MAT_CONST_PBR, ps.slots) == r10::kPaintZoneNone);
+    EXPECT_NEAR(lp.paint_tint[3], 0.0f, 1e-6);
+
+    // 3) TOML serialization & parsing round-trip (stock + custom RGB + malformed rejection)
+    EXPECT_TRUE(ps.reset_zone(r10::PAINT_ZONE_FRAME_TUBES));
+    EXPECT_TRUE(!ps.slots[r10::PAINT_ZONE_FRAME_TUBES].is_active());
+    EXPECT_TRUE(ps.set_zone_u8(r10::PAINT_ZONE_WING_SAIL, 255u, 128u, 0u));
+
+    char toml_buf[512]{};
+    r10::append_paint_toml_lines(ps, toml_buf, sizeof(toml_buf));
+    EXPECT_TRUE(std::strstr(toml_buf, "paint_sail_rgb = \"255,128,0\"\n") != nullptr);
+    EXPECT_TRUE(std::strstr(toml_buf, "paint_frame_rgb = \"stock\"\n") != nullptr);
+    EXPECT_TRUE(std::strstr(toml_buf, "paint_trim_rgb = \"") != nullptr);
+    EXPECT_TRUE(std::strstr(toml_buf, "paint_harness_rgb = \"") != nullptr);
+
+    r10::GliderPaintState loaded{};
+    EXPECT_TRUE(r10::parse_paint_toml(toml_buf, loaded) == 4u);
+    EXPECT_TRUE(loaded.slots[r10::PAINT_ZONE_WING_SAIL].is_active());
+    EXPECT_TRUE(r10::color_float_to_u8(loaded.slots[r10::PAINT_ZONE_WING_SAIL].r) == 255u);
+    EXPECT_TRUE(r10::color_float_to_u8(loaded.slots[r10::PAINT_ZONE_WING_SAIL].g) == 128u);
+    EXPECT_TRUE(r10::color_float_to_u8(loaded.slots[r10::PAINT_ZONE_WING_SAIL].b) == 0u);
+    EXPECT_TRUE(!loaded.slots[r10::PAINT_ZONE_FRAME_TUBES].is_active());
+    EXPECT_NEAR(loaded.slots[r10::PAINT_ZONE_WING_TRIM].r, ps.slots[r10::PAINT_ZONE_WING_TRIM].r, 1.0f / 254.0f);
+    EXPECT_NEAR(loaded.slots[r10::PAINT_ZONE_HARNESS_POD].g, ps.slots[r10::PAINT_ZONE_HARNESS_POD].g, 1.0f / 254.0f);
+
+    // Malformed / out-of-range TOML entries must fail cleanly without corrupting prior state
+    const char* bad_toml =
+        "# comment line\n"
+        "paint_sail_rgb = \"300,0,0\"\n"
+        "paint_trim_rgb = \"-1,10,20\"\n"
+        "paint_frame_rgb = \"12,34\"\n"
+        "paint_harness_rgb = \"12,34,56,78\"\n";
+    EXPECT_TRUE(r10::parse_paint_toml(bad_toml, loaded) == 0u);
+    EXPECT_TRUE(r10::color_float_to_u8(loaded.slots[r10::PAINT_ZONE_WING_SAIL].r) == 255u);
+    EXPECT_TRUE(!loaded.slots[r10::PAINT_ZONE_FRAME_TUBES].is_active());
+
+    r10::PaintSlot tmp{};
+    EXPECT_TRUE(!r10::parse_paint_slot_value("", tmp));
+    EXPECT_TRUE(!r10::parse_paint_slot_value("\"256,0,0\"", tmp));
+    EXPECT_TRUE(!r10::parse_paint_slot_value("\"0,0,0abc\"", tmp));
+    EXPECT_TRUE(!r10::parse_paint_slot_value("\"stock2\"", tmp));
+    EXPECT_TRUE(!r10::parse_paint_slot_value("\"999999,0,0\"", tmp));
+    EXPECT_TRUE(r10::parse_paint_slot_value("\"STOCK\" # trailing comment", tmp));
+    EXPECT_TRUE(!tmp.is_active());
+    EXPECT_TRUE(r10::parse_paint_slot_value(" 10, 20, 30 # unquoted with spaces", tmp));
+    EXPECT_TRUE(tmp.is_active() && r10::color_float_to_u8(tmp.r) == 10u
+                && r10::color_float_to_u8(tmp.g) == 20u && r10::color_float_to_u8(tmp.b) == 30u);
+
+    // 4) End-to-end draw_gliders_batched LightPS push verification when PART_WING_FRAME & PART_HARNESS share MAT_NYLON
+    {
+        r10_gpu::CpuMeshBundle mesh{};
+        mesh.parsed = true;
+        mesh.part_count = r10_mesh::PART_COUNT;
+        mesh.lod_count = 1u;
+        mesh.indices_16bit = true;
+        mesh.chunk_count = 3u;
+        // Deliberately place PART_WING_FRAME MAT_NYLON directly adjacent to PART_HARNESS MAT_NYLON!
+        mesh.chunks[0] = {r10_mesh::PART_WING_FRAME, r10_mesh::BUCKET_OPAQUE, 0u, 3u, r10_mesh::MAT_NYLON, 0u};
+        mesh.chunks[1] = {r10_mesh::PART_HARNESS,    r10_mesh::BUCKET_OPAQUE, 3u, 3u, r10_mesh::MAT_NYLON, 0u};
+        mesh.chunks[2] = {r10_mesh::PART_HARNESS,    r10_mesh::BUCKET_OPAQUE, 6u, 3u, r10_mesh::MAT_CONST_PBR, 0u};
+
+        static r10_gpu::GliderRenderer r{};
+        r = {};
+        r.gpu.begin_render = &mock_begin_render;
+        r.gpu.end_render = &mock_end_render;
+        r.gpu.bind_pipeline = &mock_bind_pipeline;
+        r.gpu.set_viewport = &mock_set_viewport;
+        r.gpu.set_scissor = &mock_set_scissor;
+        r.gpu.bind_vertex = &mock_bind_vertex;
+        r.gpu.bind_index = &mock_bind_index;
+        r.gpu.push_vs_uniform = &mock_push_vs;
+        r.gpu.push_ps_uniform = &mock_push_ps;
+        r.gpu.bind_frag_samplers = &mock_bind_samplers;
+        r.gpu.draw_indexed = &mock_draw_indexed;
+
+        int dummy_dev = 1, dummy_cmd = 2, dummy_pipe = 3, dummy_buf = 4, dummy_tex = 5, dummy_smp = 6;
+        r.device = &dummy_dev;
+        r.depth_format = r10_gpu::kTexD32F;
+        r.pipe_opaque = &dummy_pipe;
+        r.pipe_shadow = &dummy_pipe;
+        r.vb = &dummy_buf;
+        r.ib = &dummy_buf;
+        r.sampler_repeat = &dummy_smp;
+        r.fallback_white_tex = &dummy_tex;
+        r.gpu_uploaded = true;
+
+        alignas(16) uint8_t fake_owner[0x40]{};
+        *reinterpret_cast<void**>(fake_owner + 0x00u) = &dummy_dev;
+        *reinterpret_cast<uint32_t*>(fake_owner + 0x30u) = r10_gpu::kFormatDxil;
+
+        alignas(16) uint8_t fake_renderer[0xC00]{};
+        *reinterpret_cast<uint32_t*>(fake_renderer + 0x140u) = 1920u;
+        *reinterpret_cast<uint32_t*>(fake_renderer + 0x144u) = 1080u;
+        *reinterpret_cast<void**>(fake_renderer + 0xB28u) = fake_owner;
+        *reinterpret_cast<void**>(fake_renderer + 0xB30u) = &dummy_tex;
+        *reinterpret_cast<void**>(fake_renderer + 0xB38u) = &dummy_tex;
+        *reinterpret_cast<void**>(fake_renderer + 0xB40u) = &dummy_tex;
+        *reinterpret_cast<uint32_t*>(fake_renderer + 0xBB0u) = r10_gpu::kTexD32F;
+
+        alignas(16) uint8_t fake_view[0x600]{};
+        // Identity view_proj + view_mat so frustum test passes
+        float* vp = reinterpret_cast<float*>(fake_view + 0x000u);
+        float* vm = reinterpret_cast<float*>(fake_view + 0x0C0u);
+        vp[0] = vp[5] = vp[10] = vp[15] = 1.0f;
+        vm[0] = vm[5] = vm[10] = vm[15] = 1.0f;
+
+        r10::GliderState g0{}, g1{};
+        r10::GliderAudioEvents ev{};
+        g0.begin_deploy({0.0, 20.0, 0.0}, {0.0f, 0.0f, -12.0f}, 0.0f, ev);
+        g0.deploy_t = 1.0f;
+        g1.begin_deploy({0.0, 20.0, 0.0}, {0.0f, 0.0f, -12.0f}, 0.0f, ev);
+        g1.deploy_t = 1.0f;
+
+        // Glider 0: painted wing_trim (Red) + harness_pod (Green); Glider 1: stock (nullptr)
+        const r10_gpu::GliderDrawItem items[2] = {
+            {&g0, 0u, 0.0f, false, true, ps.slots},
+            {&g1, 1u, 0.0f, false, true, nullptr},
+        };
+
+        MockGpuPaintRecorder rec{};
+        g_mock_gpu_rec = &rec;
+        r.draw_gliders_batched(fake_renderer, &dummy_cmd, fake_view, items, 2u, 1.0f, mesh, nullptr);
+        g_mock_gpu_rec = nullptr;
+
+        EXPECT_TRUE(rec.draw_calls == 6u);
+        // Glider 0: chunk0 (MAT_NYLON, zone1 Red) + chunk1 (MAT_NYLON, zone3 Green -> repushed!) + chunk2 (MAT_CONST_PBR, unpainted)
+        // Glider 1: chunk0 (MAT_NYLON, stock w=0 -> repushed!) + chunk1 (MAT_NYLON, stock w=0 -> reused!) + chunk2 (MAT_CONST_PBR, w=0 -> mat changed)
+        EXPECT_TRUE(rec.ps_pushes.size() == 5u);
+        EXPECT_TRUE(rec.sampler_binds == 4u); // MAT_NYLON once for g0's 2 chunks, MAT_CONST_PBR, MAT_NYLON once for g1's 2 chunks, MAT_CONST_PBR
+        if (rec.ps_pushes.size() == 5u) {
+            // Push 0: Glider 0 Wing Trim (Red)
+            EXPECT_NEAR(rec.ps_pushes[0].paint_tint[0], r10::kStockSwatches[2].r, 1e-5);
+            EXPECT_NEAR(rec.ps_pushes[0].paint_tint[3], 1.0f, 1e-5);
+            // Push 1: Glider 0 Harness Pod (Green) on SAME MAT_NYLON!
+            EXPECT_NEAR(rec.ps_pushes[1].paint_tint[1], r10::kStockSwatches[5].g, 1e-5);
+            EXPECT_NEAR(rec.ps_pushes[1].paint_tint[3], 1.0f, 1e-5);
+            // Push 2: Glider 0 MAT_CONST_PBR (unpainted)
+            EXPECT_NEAR(rec.ps_pushes[2].paint_tint[3], 0.0f, 1e-6);
+            // Push 3: Glider 1 MAT_NYLON (stock livery, active=0)
+            EXPECT_NEAR(rec.ps_pushes[3].paint_tint[3], 0.0f, 1e-6);
+            // Push 4: Glider 1 MAT_CONST_PBR (stock livery, active=0)
+            EXPECT_NEAR(rec.ps_pushes[4].paint_tint[3], 0.0f, 1e-6);
+        }
+    }
+
+    ps.reset_all();
+    EXPECT_TRUE(!ps.any_active());
+    std::printf("  [paint] 4-zone mapping, 9 swatches, TOML round-trip/fuzz, and batched LightPS routing verified\n");
+}
+
 } // namespace
 
 int main() {
@@ -877,6 +1119,7 @@ int main() {
     test_16p_multiplayer_protocol_and_relay();
     test_hardened_16p_avatar_lookup();
     test_frustum_culling_adaptive_lod_and_3d_spatial_audio();
+    test_multizone_paint_toml_and_lightps_routing();
     if (g_failures == 0) {
         std::printf("ALL RIDGE 10 TESTS PASSED!\n");
         return 0;

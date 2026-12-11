@@ -6148,6 +6148,178 @@ int main() {
         std::printf("[PASS] Shared safe dismount clearance & zero-launch velocity (TX240/S70/Baja) + QH-400 paint parity\n");
     }
 
+    // 45) Full Fleet Paint-Zone Coverage Audit (S70, TX240, Baja, QH-400) & Reset-to-Stock Parity
+    {
+        auto w = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+        w->init_defaults();
+
+        auto find_part_pa = [](const dt_vf::VehicleBlueprint& bp, const char* part_name) -> uint8_t {
+            for (uint32_t i = 0u; i < bp.arrangement.part_count; ++i) {
+                if (dt_vf::cstr_eq(bp.arrangement.parts[i].name, part_name)) {
+                    return bp.arrangement.parts[i].paint_area;
+                }
+            }
+            assert(false && "Missing expected part in blueprint");
+            return 0xFEu;
+        };
+
+        auto assert_all_part_areas_valid = [](const dt_vf::VehicleBlueprint& bp) {
+            assert(bp.paint.area_count == 5u);
+            for (uint32_t i = 0u; i < bp.arrangement.part_count; ++i) {
+                const uint8_t pa = bp.arrangement.parts[i].paint_area;
+                assert(pa < bp.paint.area_count || pa == 0xFFu);
+            }
+        };
+
+        // 45a. S70 Compact Skid-Steer: exterior painted zones 0..4 clean; chrome rods, beacon & interior controls 0xFF
+        {
+            const auto& bp = w->blueprints[w->find_blueprint_index("dt_skidsteer_compact")];
+            assert_all_part_areas_valid(bp);
+            assert(find_part_pa(bp, "chassis") == 0u);
+            assert(find_part_pa(bp, "rops_cab") == 1u);
+            assert(find_part_pa(bp, "cab_door") == 1u);
+            assert(find_part_pa(bp, "lift_arms") == 2u);
+            assert(find_part_pa(bp, "tilt_cyl_barrel") == 2u);
+            assert(find_part_pa(bp, "lift_cyl_barrel_l") == 2u);
+            assert(find_part_pa(bp, "lift_cyl_barrel_r") == 2u);
+            assert(find_part_pa(bp, "quick_attach") == 3u);
+            assert(find_part_pa(bp, "bucket") == 3u);
+            assert(find_part_pa(bp, "pallet_forks") == 3u);
+            assert(find_part_pa(bp, "wheel_fl") == 4u);
+            assert(find_part_pa(bp, "wheel_fr") == 4u);
+            assert(find_part_pa(bp, "wheel_rl") == 4u);
+            assert(find_part_pa(bp, "wheel_rr") == 4u);
+            assert(find_part_pa(bp, "shoe_l0") == 4u);
+            assert(find_part_pa(bp, "shoe_r0") == 4u);
+            for (const char* unpaintable : {
+                "cooling_fan", "exhaust_stack", "lift_cyl_rod_l", "lift_cyl_rod_r", "tilt_cyl_rod",
+                "wiper_arm", "cab_seat", "joystick_l", "joystick_r", "lap_bar", "pedal_l", "pedal_r",
+                "warning_beacon", "ground_shadow",
+            }) {
+                assert(find_part_pa(bp, unpaintable) == 0xFFu);
+            }
+        }
+
+        // 45b. STRATA TX240 Tracked Rock Trencher: track shoes on undercarriage (2), twin lift barrels on chassis_boom (0),
+        //      chrome rods + warning beacon + interior cab controls unpaintable (0xFF), exterior hardware on hardware_trim (4).
+        {
+            const auto& bp = w->blueprints[w->find_blueprint_index("dt_trencher_tx240")];
+            assert_all_part_areas_valid(bp);
+            assert(find_part_pa(bp, "chassis") == 0u);
+            assert(find_part_pa(bp, "boom_assembly") == 0u);
+            assert(find_part_pa(bp, "lift_cyl_barrel_l") == 0u);
+            assert(find_part_pa(bp, "lift_cyl_barrel_r") == 0u);
+            assert(find_part_pa(bp, "crumber_arm") == 0u);
+            assert(find_part_pa(bp, "conveyor_frame") == 1u);
+            assert(find_part_pa(bp, "rops_cab") == 1u);
+            assert(find_part_pa(bp, "cab_door") == 1u);
+            assert(find_part_pa(bp, "track_sprocket_l") == 2u);
+            assert(find_part_pa(bp, "track_sprocket_r") == 2u);
+            assert(find_part_pa(bp, "track_idler_l") == 2u);
+            assert(find_part_pa(bp, "track_idler_r") == 2u);
+            assert(find_part_pa(bp, "track_shoe_tpl_l") == 2u);
+            assert(find_part_pa(bp, "track_shoe_tpl_r") == 2u);
+            assert(find_part_pa(bp, "boom_head_sprocket") == 3u);
+            assert(find_part_pa(bp, "boom_tip_idler") == 3u);
+            assert(find_part_pa(bp, "chain_flight_tpl") == 3u);
+            for (const char* ext_hw : {
+                "cooling_fan", "exhaust_flap", "conveyor_drum_l", "conveyor_drum_r", "conveyor_cleat_tpl", "wiper_front",
+            }) {
+                assert(find_part_pa(bp, ext_hw) == 4u);
+            }
+            for (const char* unpaintable : {
+                "lift_cyl_rod_l", "lift_cyl_rod_r", "warning_beacon", "cab_seat",
+                "joystick_l", "joystick_r", "safety_lock_bar", "pedal_l", "pedal_r", "ground_shadow",
+            }) {
+                assert(find_part_pa(bp, unpaintable) == 0xFFu);
+            }
+        }
+
+        // 45c. Class-1 Baja Buggy: exterior body/cage/arms/rims/lightbar/shocks mapped 0..4; steering_wheel & shifter_lever 0xFF
+        {
+            const auto& bp = w->blueprints[w->find_blueprint_index("dt_buggy_maverick")];
+            assert_all_part_areas_valid(bp);
+            assert(find_part_pa(bp, "body_panels") == 0u);
+            assert(find_part_pa(bp, "tub_chassis") == 1u);
+            assert(find_part_pa(bp, "rear_tow_ring") == 1u);
+            assert(find_part_pa(bp, "arm_lower_fl") == 2u);
+            assert(find_part_pa(bp, "arm_upper_rr") == 2u);
+            assert(find_part_pa(bp, "wheel_fl") == 3u);
+            assert(find_part_pa(bp, "wheel_fr") == 3u);
+            assert(find_part_pa(bp, "wheel_rl") == 3u);
+            assert(find_part_pa(bp, "wheel_rr") == 3u);
+            assert(find_part_pa(bp, "roof_lightbar") == 4u);
+            assert(find_part_pa(bp, "shock_upper_fl") == 4u);
+            assert(find_part_pa(bp, "shock_spring_rr") == 4u);
+            for (const char* unpaintable : {
+                "steering_wheel", "shifter_lever", "gauge_rpm", "gauge_boost", "fan_left", "fan_right", "ground_shadow",
+            }) {
+                assert(find_part_pa(bp, unpaintable) == 0xFFu);
+            }
+        }
+
+        // 45d. Quartz QH-400 Utility Helicopter: 5 airframe zones clean, gauges unpaintable, external paint + reset stock round-trip
+        {
+            const int32_t qh_idx = w->find_blueprint_index("qh400_helicopter");
+            assert(qh_idx >= 0);
+            const auto& bp = w->blueprints[qh_idx];
+            assert_all_part_areas_valid(bp);
+            assert(find_part_pa(bp, "fuselage") == 0u);
+            assert(find_part_pa(bp, "door_left") == 0u);
+            assert(find_part_pa(bp, "door_right") == 0u);
+            assert(find_part_pa(bp, "tail_boom") == 0u);
+            assert(find_part_pa(bp, "cabin_frame") == 1u);
+            assert(find_part_pa(bp, "skid_gear") == 2u);
+            assert(find_part_pa(bp, "rotor_mast") == 2u);
+            assert(find_part_pa(bp, "main_rotor") == 3u);
+            assert(find_part_pa(bp, "tail_rotor") == 3u);
+            assert(find_part_pa(bp, "belly_hook_ring") == 4u);
+            assert(find_part_pa(bp, "gauge_nr") == 0xFFu);
+            assert(find_part_pa(bp, "gauge_tq") == 0xFFu);
+
+            ExtHeliMock qh_mock{};
+            attach_mock_qh400(*w, qh_mock);
+
+            const uint32_t qh_uid = w->spawn_vehicle(0, "qh400_helicopter", {0.0, 2.0, 0.0}, 0.0f, false, false);
+            assert(qh_uid != 0u);
+            double cr = 1000.0;
+            // Paid repaint deducts $300 and invokes external on_paint
+            assert(w->purchase_vehicle_paint(qh_uid, 0u, dt_vf::kStockSwatches[6].rgb, false, 0, cr, false));
+            assert(std::fabs(cr - 700.0) < 1e-6);
+            assert(qh_mock.paint_calls == 1);
+            // Resetting back to blueprint stock default via set_vehicle_paint costs $0 and invokes on_paint
+            assert(w->set_vehicle_paint(qh_uid, 0u, bp.paint.areas[0].default_rgb, 0, false));
+            assert(std::fabs(cr - 700.0) < 1e-6);
+            assert(qh_mock.paint_calls == 2);
+            const auto& qv = w->vehicles[w->find_vehicle_slot_by_uid(qh_uid)];
+            const float diff = dt_vf::absf(qv.paint.colors[0].r - bp.paint.areas[0].default_rgb.r)
+                + dt_vf::absf(qv.paint.colors[0].g - bp.paint.areas[0].default_rgb.g)
+                + dt_vf::absf(qv.paint.colors[0].b - bp.paint.areas[0].default_rgb.b);
+            assert(diff < 1e-5f);
+            w->despawn_vehicle(qh_uid, 0, false);
+        }
+
+        // 45e. Reset-to-stock parity on built-in fleet (TX240, S70, Baja) restores exact stock RGB with zero credit charge
+        for (const char* bid : {"dt_trencher_tx240", "dt_skidsteer_compact", "dt_buggy_maverick"}) {
+            const uint32_t uid = w->spawn_vehicle(0, bid, {0.0, 1.0, 0.0}, 0.0f, false, false);
+            assert(uid != 0u);
+            auto& v = w->vehicles[w->find_vehicle_slot_by_uid(uid)];
+            const auto& bp = w->blueprints[v.blueprint_idx];
+            double cr = 500.0;
+            assert(w->purchase_vehicle_paint(uid, 2u, dt_vf::kStockSwatches[2].rgb, false, 0, cr, false));
+            assert(std::fabs(cr - 200.0) < 1e-6);
+            assert(w->set_vehicle_paint(uid, 2u, bp.paint.areas[2].default_rgb, 0, false));
+            assert(std::fabs(cr - 200.0) < 1e-6);
+            const float diff = dt_vf::absf(v.paint.colors[2].r - bp.paint.areas[2].default_rgb.r)
+                + dt_vf::absf(v.paint.colors[2].g - bp.paint.areas[2].default_rgb.g)
+                + dt_vf::absf(v.paint.colors[2].b - bp.paint.areas[2].default_rgb.b);
+            assert(diff < 1e-5f);
+            w->despawn_vehicle(uid, 0, false);
+        }
+
+        std::printf("[PASS] Full fleet paint-zone coverage audit (S70, TX240, Baja, QH-400) & Reset-to-Stock parity\n");
+    }
+
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");
     return 0;
 }

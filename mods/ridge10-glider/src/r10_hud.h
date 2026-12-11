@@ -34,6 +34,9 @@ struct ImGuiApi {
     float (R10_HUD_ABI *font_size)();
     bool  (R10_HUD_ABI *paper_button)(const char*, uint32_t, uint8_t, float, const char*);
     Vec2  (R10_HUD_ABI *calc_text_size)(const char*, const char*, bool, float);
+    void* (R10_HUD_ABI *get_win_drawlist)();
+    void  (R10_HUD_ABI *dummy)(const Vec2&);
+    bool  (R10_HUD_ABI *slider_float)(const char*, float*, float, float, float);
 };
 
 inline constexpr uint32_t abgr(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255u) {

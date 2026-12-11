@@ -22,6 +22,7 @@
 #include "r10_flight.h"
 #include "r10_math.h"
 #include "r10_mesh_format.h"
+#include "r10_paint.h"
 #include "r10_png.h"
 #include "r10_pose.h"
 #ifndef R10_NO_EMBEDDED_SHADERS
@@ -228,8 +229,32 @@ struct LightPS {
     float mach_param[4];
     float warm_tint[4];
     float air_tint[4];
+    float paint_tint[4];
 };
-static_assert(sizeof(LightPS) == 160);
+static_assert(sizeof(LightPS) == 176);
+
+// Route a chunk's (part_id, mat_set) into LightPS::paint_tint, returning the active paint zone
+// (0..3) or r10::kPaintZoneNone when unpainted / stock livery.
+inline uint32_t apply_paint_to_light_ps(
+    LightPS& lp,
+    uint32_t part_id,
+    uint32_t mat_set,
+    const r10::PaintSlot* paint_slots) {
+    lp.paint_tint[0] = 1.0f;
+    lp.paint_tint[1] = 1.0f;
+    lp.paint_tint[2] = 1.0f;
+    lp.paint_tint[3] = 0.0f;
+    if (!paint_slots) return r10::kPaintZoneNone;
+    const uint32_t zone = r10::paint_zone_for_chunk(part_id, mat_set);
+    if (zone >= r10::kPaintZoneCount) return r10::kPaintZoneNone;
+    const auto& slot = paint_slots[zone];
+    if (!slot.is_active()) return r10::kPaintZoneNone;
+    lp.paint_tint[0] = r10::isfinite_f(slot.r) ? r10::clampf(slot.r, 0.0f, 1.0f) : 1.0f;
+    lp.paint_tint[1] = r10::isfinite_f(slot.g) ? r10::clampf(slot.g, 0.0f, 1.0f) : 1.0f;
+    lp.paint_tint[2] = r10::isfinite_f(slot.b) ? r10::clampf(slot.b, 0.0f, 1.0f) : 1.0f;
+    lp.paint_tint[3] = r10::clampf(slot.active, 0.0f, 1.0f);
+    return zone;
+}
 
 struct SdlGpuApi {
     void* (R10_WIN_ABI *create_buffer)(void* dev, const BufferCreateInfo*);
@@ -510,6 +535,7 @@ struct GliderDrawItem {
     float ground_y = 0.0f;
     bool ground_valid = false;
     bool is_local = false;
+    const r10::PaintSlot* paint_slots = nullptr;
 };
 
 struct GliderRenderer {
@@ -538,6 +564,7 @@ struct GliderRenderer {
         PartVS shadow_pvs;
         r10::Vec3d wing_pos;
         r10::Vec3d harness_pos;
+        const r10::PaintSlot* paint_slots;
         uint32_t player_slot;
         uint32_t lod;
         float deploy_t;
@@ -890,6 +917,7 @@ struct GliderRenderer {
             auto& pg = prep_[vis_count++];
             pg.wing_pos = rp.pos;
             pg.harness_pos = harness_pos;
+            pg.paint_slots = it.paint_slots;
             pg.player_slot = it.player_slot;
             pg.lod = lod;
             pg.deploy_t = rp.deploy_t;
@@ -950,6 +978,10 @@ struct GliderRenderer {
         lp.sun_color[3]  = r10::clampf(night, 0.0f, 1.0f);
         lp.amb_ground[3] = r10::clampf(ground_0[0], 0.0f, 0.02f); // Fog density
         lp.warm_tint[3]  = 1.0f;
+        lp.paint_tint[0] = 1.0f;
+        lp.paint_tint[1] = 1.0f;
+        lp.paint_tint[2] = 1.0f;
+        lp.paint_tint[3] = 0.0f;
 
         const Viewport vp = {0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f};
         const Rect sc = {0, 0, static_cast<int32_t>(rw), static_cast<int32_t>(rh)};
@@ -975,6 +1007,8 @@ struct GliderRenderer {
                 gpu.bind_index(pass, &ib_bind, idx_size);
 
                 uint32_t bound_mat_set = 0xFFFFFFFFu;
+                uint32_t bound_paint_zone = 0xFFFFFFFEu;
+                const r10::PaintSlot* bound_paint_slots = nullptr;
                 for (uint32_t gi = 0u; gi < vis_count; ++gi) {
                     const auto& pg = prep_[gi];
                     uint32_t pushed_part = 0xFFFFFFFFu;
@@ -990,10 +1024,21 @@ struct GliderRenderer {
                             gpu.push_vs_uniform(cmd, 0u, &pvs, sizeof(pvs));
                         }
 
-                        if (ch.mat_set != bound_mat_set) {
-                            bound_mat_set = ch.mat_set;
+                        const bool mat_changed = (ch.mat_set != bound_mat_set);
+                        const uint32_t next_zone = apply_paint_to_light_ps(lp, ch.part_id, ch.mat_set, pg.paint_slots);
+                        // Repush LightPS whenever mat_set changes OR the active (part_id, mat_set) paint zone
+                        // changes (PART_WING_FRAME and PART_HARNESS share MAT_NYLON on distinct zones 1 and 3!).
+                        const bool paint_changed = (next_zone != bound_paint_zone)
+                            || (next_zone != r10::kPaintZoneNone && pg.paint_slots != bound_paint_slots);
+                        if (mat_changed || paint_changed) {
                             lp.mach_param[2] = static_cast<float>(ch.mat_set);
                             gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(lp));
+                            bound_paint_zone = next_zone;
+                            bound_paint_slots = (next_zone != r10::kPaintZoneNone) ? pg.paint_slots : nullptr;
+                        }
+
+                        if (mat_changed) {
+                            bound_mat_set = ch.mat_set;
 
                             void* t0 = fallback_white_tex;
                             void* t1 = fallback_white_tex;
@@ -1103,8 +1148,9 @@ struct GliderRenderer {
         float ground_y,
         bool ground_valid,
         CpuMeshBundle& cpu,
-        CpuMeshBundle::FreeFn free_fn) {
-        const GliderDrawItem item = {&g, 0u, ground_y, ground_valid, true};
+        CpuMeshBundle::FreeFn free_fn,
+        const r10::PaintSlot* paint_slots = nullptr) {
+        const GliderDrawItem item = {&g, 0u, ground_y, ground_valid, true, paint_slots};
         draw_gliders_batched(renderer_ptr, cmd, view_ptr, &item, 1u, engine_alpha, cpu, free_fn);
     }
 

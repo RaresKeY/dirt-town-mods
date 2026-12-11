@@ -655,8 +655,8 @@ inline void init_buggy_blueprint(VehicleBlueprint& bp, bool use_custom_wheels = 
     bp.arrangement.add_part("body_panels",                      p_tub, PartRole::Custom,        { 0.000f, 0.000f,  0.000f}, quat_identity(), 0u, 0u, 1u, kMatFlagPaintable | kMatFlagGlass);
     // Keep p2 roof_lightbar permanently mounted (modular_group = 0) so B toggles LED emissive & HighBeamBar beam without deleting the 3D bar mesh.
     int32_t p_bar   = bp.arrangement.add_part("roof_lightbar",  p_tub, PartRole::Light,         { 0.000f, 1.485f,  0.175f}, quat_identity(), 4u, 0u, 1u, kMatFlagEmissiveHeadlight);
-    int32_t p_sw    = bp.arrangement.add_part("steering_wheel", p_tub, PartRole::SteeringWheel, { 0.000f, 0.775f,  0.320f}, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("shifter_lever",                    p_tub, PartRole::Custom,        {-0.205f, 0.536f,  0.280f}, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
+    int32_t p_sw    = bp.arrangement.add_part("steering_wheel", p_tub, PartRole::SteeringWheel, { 0.000f, 0.775f,  0.320f}, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("shifter_lever",                    p_tub, PartRole::Custom,        {-0.205f, 0.536f,  0.280f}, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
     int32_t p_grpm  = bp.arrangement.add_part("gauge_rpm",      p_tub, PartRole::GaugeNeedle,   { 0.228f, 0.718f,  0.426f}, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
     int32_t p_gbst  = bp.arrangement.add_part("gauge_boost",    p_tub, PartRole::GaugeNeedle,   {-0.228f, 0.718f,  0.426f}, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
     int32_t p_fan_l = bp.arrangement.add_part("fan_left",       p_tub, PartRole::Custom,        { 0.138f, 1.17285f, -0.7145f}, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);

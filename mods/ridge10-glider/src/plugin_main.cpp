@@ -26,6 +26,7 @@
 #include "r10_math.h"
 #include "r10_mesh_format.h"
 #include "r10_multiplayer.h"
+#include "r10_paint.h"
 #include "r10_pose.h"
 #include "r10_render.h"
 
@@ -143,6 +144,7 @@ struct GliderBuildTable {
     int32_t imgui_delta;
     uint32_t ui_draw_label;
     uint32_t ui_paper_button;
+    uint32_t ui_slider_float;
     uint32_t update_camera_site;
     uint32_t update_camera_target;
     uint32_t scene_post_site;
@@ -199,7 +201,7 @@ constexpr GliderBuildTable kBuild27290801 = {
     0xBCC184u, 0xC541A0u, 0xC550F0u, 0x3F4B00u, 0x3F5120u, 0x160B420u, 0x5236F0u, 0x3F8C30u,
     0x1BAD900u, 0x1BBF4D0u,
     0x72F7B0u, 0xAB75C0u, 0x14u, 0x1BBF470u,
-    -0x14560, 0xCAE20u, -0x143C0, 0x1267F00u, 0x128D730u,
+    -0x14560, 0xCAE20u, -0x143C0, 0x1267F00u, 0x128D730u, 0x128EE70u,
     0x8A2628u, 0x88A920u, 0xBEDE84u, 0xBD3730u,
     {0x889AE9u, 0x8A7616u, 0x90BA63u, 0x922AD0u}, 0x178DBF0u,
     0x10FE4DDu, 0xD09780u, 0x10FE4E5u, 0xD0BD20u,
@@ -218,7 +220,7 @@ constexpr GliderBuildTable kBuild27267753 = {
     0xB92204u, 0xC1A0E0u, 0xC1B030u, 0x3BD800u, 0x3BDE20u, 0x15CBEA0u, 0x4EB130u, 0x3C1930u,
     0x1B6D900u, 0x1B7F4B0u,
     0x6F6870u, 0xA7DF40u, 0x14u, 0x1B7F450u,
-    -0x53AE0, 0x8AE20u, -0x53940, 0x1225B40u, 0x124CF30u,
+    -0x53AE0, 0x8AE20u, -0x53940, 0x1225B40u, 0x124CF30u, 0x124E670u,
     0x869676u, 0x8517E0u, 0xBB3EC4u, 0xB997B0u,
     {0x8509A9u, 0x86B476u, 0x8D22E3u, 0x8E9420u}, 0x174E670u,
     0x10C2CBFu, 0xCCF100u, 0x10C2CC7u, 0xCD1500u,
@@ -237,7 +239,7 @@ constexpr GliderBuildTable kBuild27184849 = {
     0xC0B044u, 0xC966A0u, 0xC97550u, 0x2FFFA0u, 0x3005C0u, 0x1692B20u, 0x44CE70u, 0x3040D0u,
     0x1B596A0u, 0x1B6B050u,
     0x647610u, 0xA22CB0u, 0x14u, 0x1B6AFF0u,
-    0x73200, 0x780E0u, 0x73340, 0x12DDBA0u, 0x1308B90u,
+    0x73200, 0x780E0u, 0x73340, 0x12DDBA0u, 0x1308B90u, 0x130A2C0u,
     0x7C9336u, 0x7A1160u, 0xC2B051u, 0xC11570u,
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
     0x1151FBEu, 0xD47B80u, 0x1151FC6u, 0xD49F80u,
@@ -256,7 +258,7 @@ constexpr GliderBuildTable kBuild27140130 = {
     0xBC57C4u, 0xC4E680u, 0xC4F530u, 0x2E2A20u, 0x2E3040u, 0x161F7E0u, 0x42A9B0u, 0x2E6B50u,
     0x1AE1680u, 0x1AF2EF0u,
     0x617550u, 0x9E6C90u, 0x0Cu, 0x1AF2E90u,
-    0, 0x0u, 0, 0x126B6E0u, 0x1296150u,
+    0, 0x0u, 0, 0x126B6E0u, 0x1296150u, 0x1297880u,
     0x797EE4u, 0x7726A0u, 0xBE46F7u, 0xBCBC90u,
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
     0x10F39A2u, 0xCFA6C0u, 0x10F39AAu, 0xCFCAC0u,
@@ -416,6 +418,7 @@ GliderPoseSlotEntry g_draw_entries[r10_mp::kMaxPlayers16]{};
 
 // Core runtime state
 r10::GliderSettings g_cfg{};
+r10::GliderPaintState g_paint{};
 r10::GliderState g_glider{};
 r10::GliderCameraState g_cam{};
 r10_mp::GliderMpSession g_mp{};
@@ -423,6 +426,12 @@ r10_gpu::GliderRenderer g_renderer{};
 r10_gpu::CpuMeshBundle g_cpu_mesh{};
 r10_audio::GliderAudioMixer g_audio{};
 r10_hud::ImGuiApi g_ui{};
+
+// MOD SETTINGS Paint UI selection state
+uint32_t g_paint_zone_ui = 0u;
+uint32_t g_paint_swatch_ui = 0u;
+float g_paint_custom_rgb[3] = {0.90f, 0.42f, 0.08f};
+char g_paint_ui_tmp[128]{};
 
 // Scratch arrays kept in .bss so render/audio/step stack frames remain well under 3.5 KB
 r10_gpu::GliderDrawItem g_draw_items[r10_gpu::kMaxDrawGliders]{};
@@ -821,14 +830,17 @@ bool parse_toml_int(const char* text, const char* key, int32_t& out) {
     return false;
 }
 
+char g_cfg_path[512]{};
+char g_cfg_buf[1024]{};
+
+__attribute__((noinline))
 void load_config_once() {
     if (g_config_loaded) return;
     g_config_loaded = true;
-    char path[512]{};
-    if (!build_config_path(path, sizeof(path))) return;
+    if (!build_config_path(g_cfg_path, sizeof(g_cfg_path))) return;
     if (!g_slot_sdl_load_file || !*g_slot_sdl_load_file) return;
     size_t sz = 0u;
-    auto* data = static_cast<char*>(reinterpret_cast<SdlLoadFileFn>(*g_slot_sdl_load_file)(path, &sz));
+    auto* data = static_cast<char*>(reinterpret_cast<SdlLoadFileFn>(*g_slot_sdl_load_file)(g_cfg_path, &sz));
     if (!data) return;
     parse_toml_bool(data, "enabled", g_cfg.enabled);
     parse_toml_bool(data, "ridge_lift", g_cfg.ridge_lift);
@@ -844,28 +856,34 @@ void load_config_once() {
     if (parse_toml_int(data, "min_deploy_cm", min_cm)) {
         g_cfg.min_deploy_agl_m = r10::clampf(static_cast<float>(min_cm) / 100.0f, 0.25f, 2.50f);
     }
+    r10::parse_paint_toml(data, g_paint);
+    if (g_paint.slots[g_paint_zone_ui].is_active()) {
+        g_paint_custom_rgb[0] = g_paint.slots[g_paint_zone_ui].r;
+        g_paint_custom_rgb[1] = g_paint.slots[g_paint_zone_ui].g;
+        g_paint_custom_rgb[2] = g_paint.slots[g_paint_zone_ui].b;
+    }
     sdl_free(data);
 }
 
+__attribute__((noinline))
 void save_config() {
-    char path[512]{};
-    if (!build_config_path(path, sizeof(path))) return;
+    if (!build_config_path(g_cfg_path, sizeof(g_cfg_path))) return;
     if (!g_slot_sdl_save_file || !*g_slot_sdl_save_file) return;
 
-    char buf[512]{};
+    g_cfg_buf[0] = '\0';
     auto append_kv_b = [&](const char* k, bool v) {
-        cstr_append(buf, sizeof(buf), k);
-        cstr_append(buf, sizeof(buf), v ? " = true\n" : " = false\n");
+        cstr_append(g_cfg_buf, sizeof(g_cfg_buf), k);
+        cstr_append(g_cfg_buf, sizeof(g_cfg_buf), v ? " = true\n" : " = false\n");
     };
     auto append_kv_i = [&](const char* k, int32_t v) {
-        cstr_append(buf, sizeof(buf), k);
-        cstr_append(buf, sizeof(buf), " = ");
+        cstr_append(g_cfg_buf, sizeof(g_cfg_buf), k);
+        cstr_append(g_cfg_buf, sizeof(g_cfg_buf), " = ");
         r10_hud::StrBuf num;
         num.put_int(v);
-        cstr_append(buf, sizeof(buf), num.data);
-        cstr_append(buf, sizeof(buf), "\n");
+        cstr_append(g_cfg_buf, sizeof(g_cfg_buf), num.data);
+        cstr_append(g_cfg_buf, sizeof(g_cfg_buf), "\n");
     };
-    cstr_append(buf, sizeof(buf), "# RIDGE 10 Hang Glider settings\n");
+    cstr_append(g_cfg_buf, sizeof(g_cfg_buf), "# RIDGE 10 Hang Glider settings\n");
     append_kv_b("enabled", g_cfg.enabled);
     append_kv_b("ridge_lift", g_cfg.ridge_lift);
     append_kv_b("thermals", g_cfg.thermals);
@@ -874,10 +892,11 @@ void save_config() {
     append_kv_b("default_first_person", g_cfg.default_first_person);
     append_kv_i("audio_volume_pct", static_cast<int32_t>(g_cfg.audio_volume * 100.0f + 0.5f));
     append_kv_i("min_deploy_cm", static_cast<int32_t>(g_cfg.min_deploy_agl_m * 100.0f + 0.5f));
+    r10::append_paint_toml_lines(g_paint, g_cfg_buf, sizeof(g_cfg_buf));
 
     size_t len = 0u;
-    while (buf[len]) ++len;
-    reinterpret_cast<SdlSaveFileFn>(*g_slot_sdl_save_file)(path, buf, len);
+    while (g_cfg_buf[len]) ++len;
+    reinterpret_cast<SdlSaveFileFn>(*g_slot_sdl_save_file)(g_cfg_path, g_cfg_buf, len);
 }
 
 // Read Dirt Town's resolved control-scheme-independent WalkerInput for the local player!
@@ -1650,6 +1669,7 @@ void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
                 interp_ground_y,
                 g_last_ground_valid,
                 true,
+                g_paint.slots,
             };
         }
         if (g_mp.any_remote_active) {
@@ -1658,7 +1678,7 @@ void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
                 const auto& r = g_mp.remotes[s];
                 if (!r.glider.is_active()) continue;
                 const float r_gy = r10::lerpf(r.prev_ground_y, r.last_ground_y, engine_alpha);
-                g_draw_items[n_items++] = {&r.glider, s, r_gy, r.ground_valid, false};
+                g_draw_items[n_items++] = {&r.glider, s, r_gy, r.ground_valid, false, nullptr};
             }
         }
         if (n_items > 0u) {
@@ -1746,6 +1766,22 @@ void WIN_ABI hook_destroy_device(void* dev) {
     if (orig) orig(dev);
 }
 
+void draw_paint_swatch_box(float r, float g, float b, float box_sz) {
+    if (!g_ui.cursor) return;
+    const r10_hud::Vec2 p = g_ui.cursor();
+    if (g_ui.get_win_drawlist && g_ui.add_rect_filled && g_ui.add_rect) {
+        void* dl = g_ui.get_win_drawlist();
+        if (dl) {
+            const uint8_t r8 = r10::color_float_to_u8(r);
+            const uint8_t g8 = r10::color_float_to_u8(g);
+            const uint8_t b8 = r10::color_float_to_u8(b);
+            g_ui.add_rect_filled(dl, {p.x, p.y + 2.0f}, {p.x + box_sz, p.y + 2.0f + box_sz}, r10_hud::abgr(r8, g8, b8, 255u), 3.0f, 0);
+            g_ui.add_rect(dl, {p.x, p.y + 2.0f}, {p.x + box_sz, p.y + 2.0f + box_sz}, r10_hud::abgr(36, 32, 28, 240u), 3.0f, 1.2f, 0);
+        }
+    }
+    if (g_ui.dummy) g_ui.dummy({box_sz + 4.0f, box_sz + 4.0f});
+}
+
 // Native MOD SETTINGS -> RIDGE 10 GLIDER section
 void on_mod_settings_ui(float row_height, void*) {
     load_config_once();
@@ -1801,6 +1837,80 @@ void on_mod_settings_ui(float row_height, void*) {
             g_cfg.audio_volume = r10::minf(1.50f, g_cfg.audio_volume + 0.10f);
             dirty = true;
         }
+
+        // Row 3: Multi-zone Glider Paint — Zone selector + Swatch picker + Apply Swatch
+        if (g_paint_zone_ui >= r10::kPaintZoneCount) g_paint_zone_ui = 0u;
+        if (g_paint_swatch_ui >= r10::kStockSwatchCount) g_paint_swatch_ui = 0u;
+
+        g_ui.set_cursor({origin.x, origin.y + line_h * 2.0f});
+        if (g_ui.paper_button("Paint Zone >###r10_pzn", 0u, 0u, 0.82f, nullptr)) {
+            g_paint_zone_ui = (g_paint_zone_ui + 1u) % r10::kPaintZoneCount;
+            if (g_paint.slots[g_paint_zone_ui].is_active()) {
+                g_paint_custom_rgb[0] = g_paint.slots[g_paint_zone_ui].r;
+                g_paint_custom_rgb[1] = g_paint.slots[g_paint_zone_ui].g;
+                g_paint_custom_rgb[2] = g_paint.slots[g_paint_zone_ui].b;
+            }
+        }
+        g_ui.same_line(0.0f, unit * 0.30f);
+        if (g_ui.paper_button("< Swatch###r10_psp", 0u, 0u, 0.80f, nullptr)) {
+            g_paint_swatch_ui = (g_paint_swatch_ui + r10::kStockSwatchCount - 1u) % r10::kStockSwatchCount;
+        }
+        g_ui.same_line(0.0f, unit * 0.25f);
+        if (g_ui.paper_button("Swatch >###r10_psn", 0u, 0u, 0.80f, nullptr)) {
+            g_paint_swatch_ui = (g_paint_swatch_ui + 1u) % r10::kStockSwatchCount;
+        }
+        g_ui.same_line(0.0f, unit * 0.30f);
+        const auto& sw = r10::kStockSwatches[g_paint_swatch_ui];
+        draw_paint_swatch_box(sw.r, sw.g, sw.b, unit * 1.10f);
+        g_ui.same_line(0.0f, unit * 0.30f);
+        if (g_ui.paper_button("Apply Swatch###r10_pap", 0u, 0u, 0.82f, nullptr)) {
+            if (g_paint.apply_swatch(g_paint_zone_ui, g_paint_swatch_ui)) {
+                g_paint_custom_rgb[0] = sw.r;
+                g_paint_custom_rgb[1] = sw.g;
+                g_paint_custom_rgb[2] = sw.b;
+                dirty = true;
+            }
+        }
+        g_ui.same_line(0.0f, unit * 0.40f);
+        char slot_val[24]{};
+        r10::format_paint_slot_value(g_paint.slots[g_paint_zone_ui], slot_val, sizeof(slot_val));
+        g_paint_ui_tmp[0] = '\0';
+        cstr_append(g_paint_ui_tmp, sizeof(g_paint_ui_tmp), r10::kPaintZones[g_paint_zone_ui].label);
+        cstr_append(g_paint_ui_tmp, sizeof(g_paint_ui_tmp), ": ");
+        cstr_append(g_paint_ui_tmp, sizeof(g_paint_ui_tmp), sw.name);
+        cstr_append(g_paint_ui_tmp, sizeof(g_paint_ui_tmp), " [");
+        cstr_append(g_paint_ui_tmp, sizeof(g_paint_ui_tmp), slot_val);
+        cstr_append(g_paint_ui_tmp, sizeof(g_paint_ui_tmp), "]");
+        const r10_hud::Vec2 p_lbl = g_ui.cursor();
+        g_ui.draw_label(0, {p_lbl.x, p_lbl.y + unit * 0.24f}, g_paint_ui_tmp, 0.0f, 0);
+        if (g_ui.dummy) g_ui.dummy({0.0f, 0.0f});
+
+        // Row 4: Optional Custom RGB sliders + Apply RGB + Reset Zone / Reset All to Stock
+        g_ui.set_cursor({origin.x, origin.y + line_h * 3.0f});
+        if (g_ui.slider_float) {
+            g_ui.slider_float("R###r10_pr", &g_paint_custom_rgb[0], 0.0f, 1.0f, 0.0f);
+            g_ui.slider_float("G###r10_pg", &g_paint_custom_rgb[1], 0.0f, 1.0f, 0.0f);
+            g_ui.slider_float("B###r10_pb", &g_paint_custom_rgb[2], 0.0f, 1.0f, 0.0f);
+            draw_paint_swatch_box(g_paint_custom_rgb[0], g_paint_custom_rgb[1], g_paint_custom_rgb[2], unit * 1.10f);
+            g_ui.same_line(0.0f, unit * 0.30f);
+            if (g_ui.paper_button("Apply RGB###r10_prgb", 0u, 0u, 0.82f, nullptr)) {
+                if (g_paint.set_zone_rgb(g_paint_zone_ui, g_paint_custom_rgb[0], g_paint_custom_rgb[1], g_paint_custom_rgb[2])) {
+                    dirty = true;
+                }
+            }
+            g_ui.same_line(0.0f, unit * 0.35f);
+        }
+        if (g_ui.paper_button("Reset Zone###r10_prst", 0u, 0u, 0.82f, nullptr)) {
+            if (g_paint.reset_zone(g_paint_zone_ui)) {
+                dirty = true;
+            }
+        }
+        g_ui.same_line(0.0f, unit * 0.30f);
+        if (g_ui.paper_button("Reset All Stock###r10_prsa", 0u, 0u, 0.82f, nullptr)) {
+            g_paint.reset_all();
+            dirty = true;
+        }
+        if (g_ui.dummy) g_ui.dummy({1.0f, unit * 0.25f});
     }
 
     if (dirty) save_config();
@@ -1940,6 +2050,10 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_ui.font_size         = reinterpret_cast<decltype(g_ui.font_size)>(api->resolve_rva(0x17696B0u + id));
     g_ui.paper_button      = reinterpret_cast<decltype(g_ui.paper_button)>(api->resolve_rva(g_build->ui_paper_button));
     g_ui.calc_text_size    = reinterpret_cast<decltype(g_ui.calc_text_size)>(api->resolve_rva(0x1765F80u + id));
+    g_ui.get_win_drawlist  = reinterpret_cast<decltype(g_ui.get_win_drawlist)>(api->resolve_rva(0x1769650u + id));
+    g_ui.dummy             = reinterpret_cast<decltype(g_ui.dummy)>(api->resolve_rva(0x17FED90u + id));
+    g_ui.slider_float      = g_build->ui_slider_float
+        ? reinterpret_cast<decltype(g_ui.slider_float)>(api->resolve_rva(g_build->ui_slider_float)) : nullptr;
 
 #define CHECK_OK(expr, label) do { \
     const uint32_t _rc = (expr); \

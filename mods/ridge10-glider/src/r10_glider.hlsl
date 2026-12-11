@@ -23,6 +23,7 @@ cbuffer LightPS : register(b0, space3)
     float4 machParam;    // View::mach_0      (x = specStrength, y = specPow, z = matSetId, w = outlineScale)
     float4 warmTint;     // View::warm_0      (rgb = warm sun-side tint, w = deployFade)
     float4 airTint;      // View::air_0       (rgb = atmosphere tint, w = reserved)
+    float4 paintTint;    // Multi-zone paint  (rgb = target sRGB, w = active weight [0..1])
 };
 
 // SDL3 GPU D3D12 fragment sampler binding convention: t0..t2 / s0..s2 in space2
@@ -62,6 +63,39 @@ float3 srgbToLinear(float3 c)
 {
     c = max(c, 0.0);
     return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+// Luminance-preserving sRGB sail remapping: preserves dark seams & carbon reinforcements (luma < 0.14)
+// and keeps relative two-tone chevron/panel shading crisp while adopting paintTint.rgb.
+float3 remapSailPaint(float3 baseSrgb, float3 targetSrgb, float weight)
+{
+    float luma = dot(baseSrgb, float3(0.299, 0.587, 0.114));
+    float panelMask = smoothstep(0.14, 0.26, luma);
+    float maxC = max(baseSrgb.r, max(baseSrgb.g, baseSrgb.b));
+    float minC = min(baseSrgb.r, min(baseSrgb.g, baseSrgb.b));
+    float chroma = maxC - minC;
+    float isAccent = smoothstep(0.18, 0.36, chroma);
+    float shadeRef = lerp(0.82, 0.42, isAccent);
+    float shadeScale = clamp(luma / shadeRef, 0.62, 1.15) * lerp(1.00, 0.80, isAccent);
+    float3 repainted = saturate(targetSrgb * shadeScale);
+    return lerp(baseSrgb, repainted, saturate(weight) * panelMask);
+}
+
+// Luminance-preserving sRGB remapping for woven nylon (wing trim & harness pod) and brushed aluminum tubes.
+float3 remapNylonPaint(float3 baseSrgb, float3 targetSrgb, float weight)
+{
+    float luma = dot(baseSrgb, float3(0.299, 0.587, 0.114));
+    float shadeScale = clamp(0.68 + 0.50 * saturate(luma / 0.55), 0.68, 1.18);
+    float3 repainted = saturate(targetSrgb * shadeScale);
+    return lerp(baseSrgb, repainted, saturate(weight));
+}
+
+float3 remapAluminumPaint(float3 baseSrgb, float3 targetSrgb, float weight)
+{
+    float luma = dot(baseSrgb, float3(0.299, 0.587, 0.114));
+    float shadeScale = clamp(luma / 0.76, 0.72, 1.18);
+    float3 repainted = saturate(targetSrgb * shadeScale);
+    return lerp(baseSrgb, repainted, saturate(weight));
 }
 
 VSOutput vs_main(VSInput inp)
@@ -131,7 +165,12 @@ OpaqueOut ps_opaque(VSOutput inp, bool isFrontFace : SV_IsFrontFace)
         {
             // MAT_WING_SAIL: full 1024^2 basecolor + tangent normal + ORM
             isSail = true;
-            albedo = srgbToLinear(texBase.Sample(smpBase, inp.uv).rgb);
+            float3 sailSrgb = texBase.Sample(smpBase, inp.uv).rgb;
+            if (paintTint.w > 0.001)
+            {
+                sailSrgb = remapSailPaint(sailSrgb, paintTint.rgb, paintTint.w);
+            }
+            albedo = srgbToLinear(sailSrgb);
             float3 tn = texNormal.Sample(smpNormal, inp.uv).xyz * 2.0 - 1.0;
             float3 orm = texOrm.Sample(smpOrm, inp.uv).rgb;
             ao = lerp(0.55, 1.0, orm.r);
@@ -142,7 +181,12 @@ OpaqueOut ps_opaque(VSOutput inp, bool isFrontFace : SV_IsFrontFace)
         else if (matId < 2.5)
         {
             // MAT_NYLON: flat linear albedo + tiling nylon weave normal & ORM
-            albedo = srgbToLinear(inp.rgba.rgb);
+            float3 nylonSrgb = inp.rgba.rgb;
+            if (paintTint.w > 0.001)
+            {
+                nylonSrgb = remapNylonPaint(nylonSrgb, paintTint.rgb, paintTint.w);
+            }
+            albedo = srgbToLinear(nylonSrgb);
             float2 tuv = inp.uv * 4.0;
             float3 tn = texNormal.Sample(smpNormal, tuv).xyz * 2.0 - 1.0;
             float3 orm = texOrm.Sample(smpOrm, tuv).rgb;
@@ -154,7 +198,12 @@ OpaqueOut ps_opaque(VSOutput inp, bool isFrontFace : SV_IsFrontFace)
         else
         {
             // MAT_ALUMINUM: brushed satin aluminum frame tubes
-            albedo = srgbToLinear(inp.rgba.rgb);
+            float3 alumSrgb = inp.rgba.rgb;
+            if (paintTint.w > 0.001)
+            {
+                alumSrgb = remapAluminumPaint(alumSrgb, paintTint.rgb, paintTint.w);
+            }
+            albedo = srgbToLinear(alumSrgb);
             float2 tuv = inp.uv * 3.0;
             float3 tn = texNormal.Sample(smpNormal, tuv).xyz * 2.0 - 1.0;
             float3 orm = texOrm.Sample(smpOrm, tuv).rgb;

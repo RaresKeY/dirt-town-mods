@@ -6620,7 +6620,27 @@ void try_buy_vehicle_paint(uint32_t uid, uint32_t area, DtVfColorRgb rgb, bool i
             set_toast(is_custom ? "Applied custom RGB paint!" : "Painted zone!");
         }
     } else {
-        set_toast(is_custom ? "Insufficient credits ($200 required)" : "Insufficient credits ($300 required)");
+        const int32_t vslot = g_vf.find_vehicle_slot_by_uid(uid);
+        if (vslot >= 0 && g_vf.vehicles[vslot].paint.quote_paint_cost(area, rgb, is_custom) == 0u) {
+            set_toast("Zone is already that color");
+        } else {
+            set_toast(is_custom ? "Insufficient credits ($200 required)" : "Insufficient credits ($300 required)");
+        }
+    }
+}
+
+void try_reset_vehicle_paint(uint32_t uid, uint32_t area) {
+    if (!g_active_world) return;
+    const int32_t vslot = g_vf.find_vehicle_slot_by_uid(uid);
+    if (vslot < 0) return;
+    const auto& v = g_vf.vehicles[vslot];
+    if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) return;
+    const auto& bp = g_vf.blueprints[v.blueprint_idx];
+    if (area >= bp.paint.area_count) return;
+    const int32_t pslot = g_vf.local_player_slot;
+    if (g_vf.set_vehicle_paint(uid, area, bp.paint.areas[area].default_rgb, pslot, true)) {
+        if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
+        set_toast("Restored stock zone paint!");
     }
 }
 
@@ -6650,10 +6670,12 @@ void draw_trailer_paint_section(float width, float unit) {
     if (owned_cnt > 1u) {
         if (g_ui_paper_button("< Veh###vf_pt_vp", 0u, 0u, 0.82f, nullptr)) {
             g_selected_paint_veh_slot = (g_selected_paint_veh_slot + owned_cnt - 1u) % owned_cnt;
+            g_selected_paint_area_ui = 0u;
         }
         g_ui_same_line(0.0f, unit * 0.25f);
         if (g_ui_paper_button("Veh >###vf_pt_vn", 0u, 0u, 0.82f, nullptr)) {
             g_selected_paint_veh_slot = (g_selected_paint_veh_slot + 1u) % owned_cnt;
+            g_selected_paint_area_ui = 0u;
         }
         g_ui_same_line(0.0f, unit * 0.40f);
     }
@@ -6699,6 +6721,10 @@ void draw_trailer_paint_section(float width, float unit) {
     if (g_ui_paper_button("Custom RGB ($200)###vf_pt_rgb", 0u, 0u, 0.84f, nullptr)) {
         const DtVfColorRgb custom_rgb{g_custom_paint_rgb[0], g_custom_paint_rgb[1], g_custom_paint_rgb[2]};
         try_buy_vehicle_paint(tv.instance_uid, g_selected_paint_area_ui, custom_rgb, true);
+    }
+    g_ui_same_line(0.0f, unit * 0.35f);
+    if (g_ui_paper_button("Reset Stock###vf_pt_rst", 0u, 0u, 0.82f, nullptr)) {
+        try_reset_vehicle_paint(tv.instance_uid, g_selected_paint_area_ui);
     }
     if (g_ui_dummy) g_ui_dummy({1.0f, unit * 0.55f});
 }
@@ -6898,61 +6924,74 @@ void on_mod_settings_ui(float row_height, void*) {
     }
     if (g_ui_set_cursor) g_ui_set_cursor({row2_origin.x, row2_origin.y + line_h});
 
-    // Row 3: Paint Zone Picker + Swatch Selector with live Color Preview + Swatch Name + Paid Paint ($300)
-    const UiVec2 row3_origin = g_ui_cursor();
-    const uint32_t area_cnt = (bp.paint.area_count > 0u) ? bp.paint.area_count : 1u;
-    if (g_selected_paint_area_ui >= area_cnt) g_selected_paint_area_ui = 0u;
-    if (g_selected_swatch_ui >= dt_vf::kStockSwatchCount) g_selected_swatch_ui = 0u;
-    if (g_ui_paper_button("Zone >###vf_zone", 0u, 0u, 0.80f, nullptr)) {
-        g_selected_paint_area_ui = (g_selected_paint_area_ui + 1u) % area_cnt;
-    }
-    g_ui_same_line(0.0f, unit * 0.30f);
-    if (g_ui_paper_button("< Swatch###vf_swp", 0u, 0u, 0.78f, nullptr)) {
-        g_selected_swatch_ui = (g_selected_swatch_ui + dt_vf::kStockSwatchCount - 1u) % dt_vf::kStockSwatchCount;
-    }
-    g_ui_same_line(0.0f, unit * 0.25f);
-    if (g_ui_paper_button("Swatch >###vf_swn", 0u, 0u, 0.78f, nullptr)) {
-        g_selected_swatch_ui = (g_selected_swatch_ui + 1u) % dt_vf::kStockSwatchCount;
-    }
-    g_ui_same_line(0.0f, unit * 0.35f);
-    const auto& cur_sw = dt_vf::kStockSwatches[g_selected_swatch_ui];
-    draw_inline_color_swatch(cur_sw.rgb.r, cur_sw.rgb.g, cur_sw.rgb.b, unit * 1.15f);
-    g_ui_same_line(0.0f, unit * 0.35f);
-    if (g_ui_paper_button("Paint ($300)###vf_paint", 0u, 0u, 0.84f, nullptr) && g_active_world) {
-        if (target_veh_slot < 0 || !g_vf.vehicles[target_veh_slot].active) {
-            set_toast("Spawn vehicle first to paint it");
-        } else {
-            try_buy_vehicle_paint(g_vf.vehicles[target_veh_slot].instance_uid, g_selected_paint_area_ui, cur_sw.rgb, false);
+    // Row 3 & Row 3b: Paint Zone Picker + Swatch Selector + Custom RGB + Reset Stock (all vehicles incl. QH-400)
+    if (bp.paint.area_count > 0u) {
+        const UiVec2 row3_origin = g_ui_cursor();
+        const uint32_t area_cnt = bp.paint.area_count;
+        if (g_selected_paint_area_ui >= area_cnt) g_selected_paint_area_ui = 0u;
+        if (g_selected_swatch_ui >= dt_vf::kStockSwatchCount) g_selected_swatch_ui = 0u;
+        if (g_ui_paper_button("Zone >###vf_zone", 0u, 0u, 0.80f, nullptr)) {
+            g_selected_paint_area_ui = (g_selected_paint_area_ui + 1u) % area_cnt;
         }
-    }
-    g_ui_same_line(0.0f, unit * 0.45f);
-    g_ui_tmp[0] = '\0';
-    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), bp.paint.areas[g_selected_paint_area_ui].name);
-    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " : ");
-    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), cur_sw.name);
-    const UiVec2 row3_lbl = g_ui_cursor();
-    g_ui_draw_label(0, {row3_lbl.x, row3_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
-    if (g_ui_set_cursor) g_ui_set_cursor({row3_origin.x, row3_origin.y + line_h});
+        g_ui_same_line(0.0f, unit * 0.30f);
+        if (g_ui_paper_button("< Swatch###vf_swp", 0u, 0u, 0.78f, nullptr)) {
+            g_selected_swatch_ui = (g_selected_swatch_ui + dt_vf::kStockSwatchCount - 1u) % dt_vf::kStockSwatchCount;
+        }
+        g_ui_same_line(0.0f, unit * 0.25f);
+        if (g_ui_paper_button("Swatch >###vf_swn", 0u, 0u, 0.78f, nullptr)) {
+            g_selected_swatch_ui = (g_selected_swatch_ui + 1u) % dt_vf::kStockSwatchCount;
+        }
+        g_ui_same_line(0.0f, unit * 0.35f);
+        const auto& cur_sw = dt_vf::kStockSwatches[g_selected_swatch_ui];
+        draw_inline_color_swatch(cur_sw.rgb.r, cur_sw.rgb.g, cur_sw.rgb.b, unit * 1.15f);
+        g_ui_same_line(0.0f, unit * 0.35f);
+        if (g_ui_paper_button("Paint ($300)###vf_paint", 0u, 0u, 0.84f, nullptr) && g_active_world) {
+            if (target_veh_slot < 0 || !g_vf.vehicles[target_veh_slot].active) {
+                set_toast("Spawn vehicle first to paint it");
+            } else {
+                try_buy_vehicle_paint(g_vf.vehicles[target_veh_slot].instance_uid, g_selected_paint_area_ui, cur_sw.rgb, false);
+            }
+        }
+        g_ui_same_line(0.0f, unit * 0.45f);
+        g_ui_tmp[0] = '\0';
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), bp.paint.areas[g_selected_paint_area_ui].name);
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " : ");
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), cur_sw.name);
+        const UiVec2 row3_lbl = g_ui_cursor();
+        g_ui_draw_label(0, {row3_lbl.x, row3_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
+        if (g_ui_set_cursor) g_ui_set_cursor({row3_origin.x, row3_origin.y + line_h});
 
-    // Row 3b: Custom RGB Sliders + Live Preview + Paid Custom Paint ($200)
-    if (g_ui_slider_float) {
-        g_ui_slider_float("R###vf_cr", &g_custom_paint_rgb[0], 0.0f, 1.0f, 0.0f);
-        g_ui_slider_float("G###vf_cg", &g_custom_paint_rgb[1], 0.0f, 1.0f, 0.0f);
-        g_ui_slider_float("B###vf_cb", &g_custom_paint_rgb[2], 0.0f, 1.0f, 0.0f);
-    }
-    draw_inline_color_swatch(g_custom_paint_rgb[0], g_custom_paint_rgb[1], g_custom_paint_rgb[2], unit * 1.15f);
-    g_ui_same_line(0.0f, unit * 0.35f);
-    if (g_ui_paper_button("Custom RGB ($200)###vf_cpaint", 0u, 0u, 0.84f, nullptr) && g_active_world) {
-        if (target_veh_slot < 0 || !g_vf.vehicles[target_veh_slot].active) {
-            set_toast("Spawn vehicle first to paint it");
-        } else {
-            const DtVfColorRgb custom_rgb{g_custom_paint_rgb[0], g_custom_paint_rgb[1], g_custom_paint_rgb[2]};
-            try_buy_vehicle_paint(g_vf.vehicles[target_veh_slot].instance_uid, g_selected_paint_area_ui, custom_rgb, true);
+        // Row 3b: Custom RGB Sliders + Live Preview + Paid Custom Paint ($200) + Reset Stock
+        if (g_ui_slider_float) {
+            g_ui_slider_float("R###vf_cr", &g_custom_paint_rgb[0], 0.0f, 1.0f, 0.0f);
+            g_ui_slider_float("G###vf_cg", &g_custom_paint_rgb[1], 0.0f, 1.0f, 0.0f);
+            g_ui_slider_float("B###vf_cb", &g_custom_paint_rgb[2], 0.0f, 1.0f, 0.0f);
         }
-    }
-    g_ui_same_line(0.0f, unit * 0.35f);
-    if (g_ui_paper_button("Save Sidecar###vf_save", 0u, 0u, 0.82f, nullptr)
-        && g_active_world != nullptr && g_active_site_hash != 0u && pslot == 0) {
+        draw_inline_color_swatch(g_custom_paint_rgb[0], g_custom_paint_rgb[1], g_custom_paint_rgb[2], unit * 1.15f);
+        g_ui_same_line(0.0f, unit * 0.35f);
+        if (g_ui_paper_button("Custom RGB ($200)###vf_cpaint", 0u, 0u, 0.84f, nullptr) && g_active_world) {
+            if (target_veh_slot < 0 || !g_vf.vehicles[target_veh_slot].active) {
+                set_toast("Spawn vehicle first to paint it");
+            } else {
+                const DtVfColorRgb custom_rgb{g_custom_paint_rgb[0], g_custom_paint_rgb[1], g_custom_paint_rgb[2]};
+                try_buy_vehicle_paint(g_vf.vehicles[target_veh_slot].instance_uid, g_selected_paint_area_ui, custom_rgb, true);
+            }
+        }
+        g_ui_same_line(0.0f, unit * 0.30f);
+        if (g_ui_paper_button("Reset Stock###vf_prst", 0u, 0u, 0.82f, nullptr) && g_active_world) {
+            if (target_veh_slot < 0 || !g_vf.vehicles[target_veh_slot].active) {
+                set_toast("Spawn vehicle first to paint it");
+            } else {
+                try_reset_vehicle_paint(g_vf.vehicles[target_veh_slot].instance_uid, g_selected_paint_area_ui);
+            }
+        }
+        g_ui_same_line(0.0f, unit * 0.30f);
+        if (g_ui_paper_button("Save Sidecar###vf_save", 0u, 0u, 0.82f, nullptr)
+            && g_active_world != nullptr && g_active_site_hash != 0u && pslot == 0) {
+            if (save_sidecar_to_disk(g_active_site_hash)) set_toast("Saved vehicle sidecar");
+        }
+    } else if (g_ui_paper_button("Save Sidecar###vf_save", 0u, 0u, 0.82f, nullptr)
+               && g_active_world != nullptr && g_active_site_hash != 0u && pslot == 0) {
         if (save_sidecar_to_disk(g_active_site_hash)) set_toast("Saved vehicle sidecar");
     }
 
