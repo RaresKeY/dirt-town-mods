@@ -169,6 +169,17 @@ reports its game build, initialization and package discovery.
   from a functioning provider.
   [Desktop compatibility cases](mod-loader.md#dtml-and-community-mod-compatibility)
 
+  Two private, input-free Wine comparisons used the same stock Staging
+  `27290801` executable and the official DTML `2.4.0` DLL, directly as
+  `version.dll` and behind the `v0.6.9` Runtime Only host. Both lanes
+  initialized DTML once, discovered the packaged companions and the same
+  manifest-only fixture, found Luau, and installed tick, frame, and spawner
+  hooks. The chainloaded host forwarded all four DTML exports and completed
+  bootstrap. The copied stock and deployed files retained their hashes.
+  Both lanes stopped during Wine GLX context creation and reported that the
+  Steam client was unavailable. The comparison still needs a menu or site
+  run to exercise F10, code mods, and updates between DTML versions.
+
 ## Verification
 
 Run automated in-game UI and Proton tests in a headless compositor with a
