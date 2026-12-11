@@ -156,6 +156,43 @@ class TestQtUI(unittest.TestCase):
             win = ui.Window(kit_dir, data_dir, LOADER_DIR)
         return win
 
+    def test_qt_library_removes_and_restores_an_unchecked_copy(self) -> None:
+        from PySide6.QtWidgets import QMessageBox
+        import ui
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, b"synthetic exe")
+            data_dir = root / "data"
+            mod_id = "archivable"
+            zip_path = _make_native_zip(root / "archivable.zip", mod_id, "Archivable", "1" * 64)
+            core.import_mod_zip(zip_path, data_dir)
+            core.save_profile(data_dir, "Old profile", [mod_id])
+            win = self._new_window(kit_dir, data_dir, game_dir)
+            try:
+                win.mod_list.setCurrentRow(0)
+                self.assertTrue(win.remove_library_action.isEnabled())
+                with patch.object(ui.QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as ask:
+                    win.remove_library_action.trigger()
+                self.assertIn("Old profile", ask.call_args.args[2])
+                self.assertEqual(win.mod_list.count(), 0)
+                self.assertFalse(win.remove_library_action.isEnabled())
+                self.assertTrue(win.apply_profile_by_name("Old profile"))
+                self.assertIn("missing mods", win.status.text())
+                self.assertEqual(core.load_profiles(data_dir)["Old profile"]["enabled_ids"], [mod_id])
+
+                def choose_archive(*args):
+                    return (args[3][0], True)
+
+                with patch.object(ui.QInputDialog, "getItem", side_effect=choose_archive):
+                    win.library_btn.menu().actions()[1].trigger()
+                self.assertEqual(win.mod_list.count(), 1)
+                self.assertEqual(win.mods[0].id, mod_id)
+                self.assertEqual(win.enabled_mods(), [])
+                self.assertFalse(win.prefs.value(f"enabled/{mod_id}", type=bool))
+            finally:
+                win.close()
+
     def test_unrecognized_standalone_dll_override_prompts_even_with_trust_suppressed(self):
         from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
         from PySide6.QtGui import QDropEvent

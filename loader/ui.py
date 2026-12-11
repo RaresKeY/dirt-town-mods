@@ -133,6 +133,7 @@ from core import (
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
 from saves import SAVE_BACKUP_DIR_NAME, format_bytes
+import library
 import steam
 from verify import verify_win64_dll
 from theme import KIND_BADGE_COLORS, MP_BADGE_COLORS, MP_SUMMARY_COLORS, STYLE
@@ -2436,6 +2437,14 @@ class Window(QMainWindow):
         )
         self.import_btn.clicked.connect(self.on_import)
         sl.addWidget(self.import_btn)
+
+        self.library_btn = QPushButton("Library…", objectName="compactBtn")
+        library_menu = QMenu(self.library_btn)
+        self.remove_library_action = library_menu.addAction("Remove from Library…", self.on_remove_from_library)
+        self.remove_library_action.setEnabled(False)
+        library_menu.addAction("Archived Mods…", self.on_archived_mods)
+        self.library_btn.setMenu(library_menu)
+        sl.addWidget(self.library_btn)
         splitter.addWidget(self.sidebar)
 
         # Right Pane: Clean 2-Zone Vertical Split (Top = Mod Inspector, Bottom = Always-Visible Steam Setup & Log)
@@ -3604,7 +3613,10 @@ class Window(QMainWindow):
         self.on_select_mod(self.mod_list.currentRow())
         self.rebuild_providers()
         self.append_log(f"Loaded profile '{name}' ({len(valid_enabled)} mod(s) enabled).")
-        self._set_status_msg(f"Loaded profile '{name}' ({len(valid_enabled)} mod(s) enabled).", "ok")
+        if missing:
+            self._set_status_msg(f"Loaded profile '{name}' with missing mods: {', '.join(missing)}.", "warning")
+        else:
+            self._set_status_msg(f"Loaded profile '{name}' ({len(valid_enabled)} mod(s) enabled).", "ok")
         return True
 
     def save_current_profile(self, name: str) -> bool:
@@ -3768,6 +3780,7 @@ class Window(QMainWindow):
     def on_select_mod(self, row: int) -> None:
         if not self._initializing and self._deferred_media_pending:
             self._deferred_media_pending = False
+        self.remove_library_action.setEnabled(0 <= row < len(self.mods))
         if 0 <= row < len(self.mods):
             enabled_ids = {m.id for m in self.enabled_mods()}
             full = format_mod_summary(self.mods[row], mods=self.mods, enabled_ids=enabled_ids)
@@ -4595,6 +4608,69 @@ class Window(QMainWindow):
         if not chosen:
             return
         self.import_zip_paths([Path(p) for p in chosen], interactive=True)
+
+    def on_remove_from_library(self) -> None:
+        mod = self._selected_mod()
+        if mod is None:
+            return
+        try:
+            game_text = self.game_edit.text().strip()
+            game = Path(game_text).expanduser() if game_text else None
+            enabled_ids = {item.id for item in self.enabled_mods()}
+            impact = library.inspect_removal(self.kit_dir, self.data_dir, mod.id, enabled_ids, game)
+            answer = QMessageBox.question(
+                self, "Remove from Library", library.removal_message(mod.name, impact),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            library.archive_mod(self.kit_dir, self.data_dir, mod.id)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Remove from Library", str(error))
+            return
+        self.prefs.setValue(f"enabled/{mod.id}", False)
+        self.reload_mods()
+        message = f"Moved {mod.name} to Archived Mods."
+        if impact.is_deployed:
+            message += " Close Dirt Town and use Apply to Steam to update the installation."
+        self.append_log(message)
+        self._set_status_msg(message, "info")
+
+    def on_archived_mods(self) -> None:
+        try:
+            entries = library.list_archived(self.kit_dir, self.data_dir)
+            if not entries:
+                QMessageBox.information(self, "Archived Mods", "There are no archived mods.")
+                return
+            by_label = {entry.label: entry for entry in entries}
+            choice, ok = QInputDialog.getItem(
+                self, "Archived Mods", "Choose a copy to restore unchecked.", list(by_label), 0, False,
+            )
+            if not ok:
+                return
+            entry = by_label[choice]
+            current = next(
+                (mod for mod in discover_mods(self.kit_dir, self.data_dir) if mod.id == entry.mod.id),
+                None,
+            )
+            if current is not None:
+                answer = QMessageBox.question(
+                    self, "Choose Mod Version", library.replacement_message(current, entry),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+            restored = library.restore_archived(self.kit_dir, self.data_dir, entry, replace=current is not None)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Archived Mods", str(error))
+            return
+        self.prefs.setValue(f"enabled/{restored.id}", False)
+        self.reload_mods(select_id=restored.id)
+        message = f"Restored {restored.name} v{restored.version}. It is unchecked."
+        self.append_log(message)
+        self._set_status_msg(message, "info")
 
     def on_apply(self) -> None:
         try:

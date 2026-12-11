@@ -21,7 +21,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 import zipfile
 
 try:
@@ -2321,24 +2321,27 @@ def load_pkg_metadata(mod_dir: Path) -> ModPackage:
     )
 
 
+def iter_mod_packages(root: Path) -> Iterator[ModPackage]:
+    """Read all valid packages directly under one library directory."""
+    if not root.is_dir() or root.is_symlink():
+        return
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or child.is_symlink():
+            continue
+        try:
+            if (child / "mod.json").is_file():
+                yield load_mod_manifest(child)
+            elif (child / PKG_META_FILENAME).is_file():
+                yield load_pkg_metadata(child)
+        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            continue
+
+
 def discover_mods(kit_dir: Path, data_dir: Path) -> list[ModPackage]:
     """Discover valid native (`mod.json`) and universal (`.dt-pkg.json`) mod packages."""
     found: dict[str, ModPackage] = {}
     for root in (kit_dir / "mods", data_dir / "mods"):
-        if not root.is_dir() or root.is_symlink():
-            continue
-        for child in sorted(root.iterdir()):
-            if not child.is_dir() or child.is_symlink():
-                continue
-            try:
-                if (child / "mod.json").is_file():
-                    pkg = load_mod_manifest(child)
-                elif (child / PKG_META_FILENAME).is_file():
-                    pkg = load_pkg_metadata(child)
-                else:
-                    continue
-            except (OSError, ValueError, KeyError, json.JSONDecodeError):
-                continue
+        for pkg in iter_mod_packages(root):
             found[pkg.id] = pkg
     return sorted(found.values(), key=lambda m: (-m.default_priority, m.name.lower(), m.id))
 
