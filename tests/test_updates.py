@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from io import BytesIO, StringIO, TextIOWrapper
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import zipfile
 
 from tests.test_loader import LOADER_DIR, core, make_synthetic_win64_dll, sha256_bytes
@@ -103,6 +103,67 @@ class TestUpdatePreview(unittest.TestCase):
                     result = main.main(["--kit", str(root), "--data", str(root / "data"), "updates", str(update)])
                 self.assertEqual(result, 0)
                 self.assertIn("1.0.0 -> 1.0.1", output.getvalue().decode("cp1252"))
+
+    def test_direct_mod_archives_in_downloads_and_explicit_cli_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            downloads, data = root / "Downloads", root / "data"
+            downloads.mkdir()
+            seven_zip = downloads / "example.7z"
+            rar = downloads / "release.RAR"
+            for path in (seven_zip, rar, downloads / "partial.rar.part"):
+                path.write_bytes(b"archive input")
+            converted = root / "example.zip"
+            write_zip(converted, plugin_entries("0.2.0", "a" * 64))
+
+            with patch.object(core, "can_import_direct_archives", return_value=True), \
+                 patch.object(core, "open_mod_archive_as_zip", side_effect=lambda path: nullcontext(converted)) as opened:
+                report = preview_updates(downloads, root, data, LOADER_DIR)
+                self.assertEqual(opened.call_args_list, [call(seven_zip), call(rar)])
+                self.assertEqual(report.count("Example Mod (example) · Not in library → 0.2.0"), 2)
+                self.assertEqual(report.count("Provided mod checksums checked"), 2)
+                self.assertNotIn("partial.rar.part", report)
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(main.main(["--kit", str(root), "--data", str(data), "updates", str(rar)]), 0)
+                self.assertIn("Update preview · release.RAR", output.getvalue())
+                self.assertIn("Example Mod", output.getvalue())
+                self.assertNotIn("example.zip", output.getvalue())
+            self.assertFalse(data.exists())
+
+    def test_direct_archive_preview_propagates_unavailable_decoder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "download.rar"
+            archive.write_bytes(b"archive input")
+            with patch.object(core, "can_import_direct_archives", return_value=False), \
+                 patch.object(core, "open_mod_archive_as_zip", side_effect=ValueError("Extract this archive first")) as opened:
+                with self.assertRaisesRegex(ValueError, "No completed supported archives"):
+                    preview_updates(root, root, root / "data", LOADER_DIR)
+                opened.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "Extract this archive first"):
+                    preview_updates(archive, root, root / "data", LOADER_DIR)
+
+    def test_direct_archive_preview_checks_mod_checksums_and_rejects_bundles_and_modpacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, converted = root / "download.rar", root / "converted.zip"
+            source.write_bytes(b"archive input")
+            payload = {name: data for name, (data, _) in plugin_entries("1.0.0", "a" * 64).items()}
+            cases = (
+                ({**payload, "SHA256SUMS": f"{'0' * 64}  example.dll\n"}, "Archive checksum mismatch for example.dll"),
+                ({**payload, "loader/main.py": "# loader"}, "Bundles require their original ZIP"),
+                ({"wrapper/dt-pack.json": "{}", "wrapper/README.md": "A pack"}, "Modpacks require their original ZIP"),
+            )
+            with patch.object(core, "open_mod_archive_as_zip", side_effect=lambda path: nullcontext(converted)):
+                for entries, diagnostic in cases:
+                    with self.subTest(diagnostic=diagnostic):
+                        with zipfile.ZipFile(converted, "w") as archive:
+                            for name, content in entries.items():
+                                archive.writestr(name, content)
+                        with self.assertRaisesRegex(ValueError, diagnostic):
+                            preview_updates(source, root, root / "data", LOADER_DIR)
+            self.assertFalse((root / "data").exists())
 
     def test_rejects_tampered_bundle_and_unsafe_paths(self):
         with tempfile.TemporaryDirectory() as tmp:

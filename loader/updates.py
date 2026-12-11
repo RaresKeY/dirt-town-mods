@@ -13,7 +13,7 @@ import zipfile
 import zlib
 
 import core
-from packs import compute_mod_content_sha256
+from packs import _find_zip_pack_prefix, compute_mod_content_sha256
 from verify import sha256_file, verify_win64_dll
 
 
@@ -288,18 +288,26 @@ def _bundle_lines(
     ]
 
 
-def _zip_lines(
+def _archive_lines(
     source: Path, installed: dict[str, core.ModPackage], kit_dir: Path,
     loader_dir: Path, game_dir: Path | None,
 ) -> list[str]:
-    with tempfile.TemporaryDirectory(prefix="dt-update-preview-") as tmp:
+    direct = source.suffix.lower() in core.DIRECT_ARCHIVE_SUFFIXES
+    with (
+        core.open_mod_archive_as_zip(source) as zip_source,
+        tempfile.TemporaryDirectory(prefix="dt-update-preview-") as tmp,
+    ):
         scratch = Path(tmp)
-        with zipfile.ZipFile(source, "r") as archive:
+        with zipfile.ZipFile(zip_source, "r") as archive:
             entries = _zip_entries(archive)
             if _LOADER in entries or _RUNTIME in entries:
+                if direct:
+                    raise ValueError("Bundles require their original ZIP archive")
                 _stage_bundle(archive, entries, scratch)
                 return _bundle_lines(scratch, installed, kit_dir, loader_dir, game_dir, set(entries) - {_RECEIPT})
-        mod = core.import_mod_zip(source, scratch)
+            if direct and _find_zip_pack_prefix(archive) is not None:
+                raise ValueError("Modpacks require their original ZIP archive")
+        mod = core.import_mod_zip(zip_source, scratch, _source_name=source.name)
         checked = (mod.root_dir / _RECEIPT).is_file()
         return [
             "Provided mod checksums checked" if checked else "No mod checksums supplied",
@@ -329,26 +337,29 @@ def preview_updates(
                          else f"{mod.id} · No mod checksums supplied")
         lines.extend(_mod_lines(mods, installed, game_dir, loader_dir))
     elif source.is_dir():
-        archives = sorted(path for path in source.iterdir() if path.suffix.lower() == ".zip" and
+        suffixes = {".zip"}
+        if core.can_import_direct_archives():
+            suffixes.update(core.DIRECT_ARCHIVE_SUFFIXES)
+        archives = sorted(path for path in source.iterdir() if path.suffix.lower() in suffixes and
                           path.is_file() and not path.is_symlink())
         if len(archives) > _MAX_ARCHIVES:
-            raise ValueError("Too many ZIPs in this folder. Select a smaller folder or one ZIP.")
+            raise ValueError("Too many archives in this folder. Select a smaller folder or one archive.")
         if sum(path.stat().st_size for path in archives) > _MAX_BYTES:
-            raise ValueError("ZIPs in this folder exceed the preview size limit. Select one ZIP.")
+            raise ValueError("Archives in this folder exceed the preview size limit. Select one archive.")
         if not archives:
-            raise ValueError("No completed ZIP files found in the selected folder")
+            raise ValueError("No completed supported archives found in the selected folder")
         for archive in archives:
             lines.extend(("", archive.name))
             try:
-                lines.extend(_zip_lines(archive, installed, kit_dir, loader_dir, game_dir))
+                lines.extend(_archive_lines(archive, installed, kit_dir, loader_dir, game_dir))
             except (KeyError, OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error) as err:
                 lines.append(f"Unavailable · {err}")
-    elif source.is_file() and source.suffix.lower() == ".zip":
+    elif source.is_file() and source.suffix.lower() in ({".zip"} | core.DIRECT_ARCHIVE_SUFFIXES):
         try:
-            lines.extend(_zip_lines(source, installed, kit_dir, loader_dir, game_dir))
+            lines.extend(_archive_lines(source, installed, kit_dir, loader_dir, game_dir))
         except (KeyError, RuntimeError, EOFError, zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error) as err:
             raise ValueError(f"Cannot preview {source.name} ({err})") from err
     else:
-        raise ValueError("Select a bundle ZIP, mod ZIP, or folder")
+        raise ValueError("Select a bundle ZIP, mod archive, or folder")
     lines.extend(("", "Preview only. The loader, library, and game are unchanged."))
     return "\n".join(lines)
