@@ -2398,11 +2398,19 @@ class TkLoaderApp:
         self.apply_switch_saves_btn.pack(side="left", padx=(0, 6))
         self.uninstall_switch_saves_btn.pack(side="left")
 
+        self._storage_locations_row = tk.Frame(self._form_frame, bg=INSTALL_BG)
+        self.storage_locations_btn = tk.Button(
+            self._storage_locations_row, text="Storage Locations…", command=self.on_storage_locations,
+            **save_set_button_style,
+        )
+        self.storage_locations_btn.pack(side="left")
+
         if self._advanced_expanded:
             self._chain_row.pack(fill="x", pady=(0, 5))
             self._chain_iso_row.pack(fill="x", pady=(0, 5))
             self._trust_row.pack(fill="x", pady=(0, 5))
             self._save_set_row.pack(fill="x", pady=(0, 5))
+            self._storage_locations_row.pack(fill="x", pady=(0, 5))
 
         tk.Frame(install_wrap, bg=BORDER, height=1).pack(fill="x", pady=(4, 5))
         tk.Label(install_wrap, text="DEPLOYMENT LOG", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 8, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
@@ -2780,11 +2788,13 @@ class TkLoaderApp:
         self._chain_iso_row.pack_forget()
         self._trust_row.pack_forget()
         self._save_set_row.pack_forget()
+        self._storage_locations_row.pack_forget()
         if self._advanced_expanded:
             self._chain_row.pack(fill="x", pady=(0, 5))
             self._chain_iso_row.pack(fill="x", pady=(0, 5))
             self._trust_row.pack(fill="x", pady=(0, 5))
             self._save_set_row.pack(fill="x", pady=(0, 5))
+            self._storage_locations_row.pack(fill="x", pady=(0, 5))
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         self._set_profile_row_visible(needs_profile or self._advanced_expanded)
 
@@ -4948,6 +4958,47 @@ class TkLoaderApp:
             self._set_status_msg(f"Apply failed: {err}", "error")
             messagebox.showerror("Apply Failed", str(err))
         self.refresh_state()
+
+    def create_storage_locations_dialog(self) -> tk.Toplevel:
+        from install_inventory import format_storage_locations, inspect_storage_locations
+
+        game_text = self.game_var.get().strip()
+        profile_text = self.profile_dir_var.get().strip()
+        report = inspect_storage_locations(
+            Path(game_text) if game_text else None,
+            Path(profile_text) if profile_text else None,
+            self.kit_dir,
+            self.data_dir,
+        )
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Storage Locations")
+        dialog.geometry("680x460")
+        dialog.minsize(380, 240)
+        dialog.transient(self.root)
+        dialog.configure(bg=BG, padx=14, pady=12)
+        content = tk.Frame(dialog, bg=BG)
+        content.pack(fill="both", expand=True)
+        details = tk.Text(
+            content, name="storage_locations", wrap="char", bg=FIELD, fg=FG, font=(UI_FONT, 9),
+            highlightthickness=1, highlightbackground=BORDER, relief="flat", padx=8, pady=6,
+        )
+        scroll = ttk.Scrollbar(content, orient="vertical", command=details.yview)
+        details.configure(yscrollcommand=scroll.set)
+        details.insert("1.0", format_storage_locations(report))
+        details.configure(state="disabled")
+        scroll.pack(side="right", fill="y")
+        details.pack(side="left", fill="both", expand=True)
+
+        close = ttk.Button(dialog, text="Close", command=dialog.destroy)
+        close.pack(side="right", pady=(8, 0))
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        return dialog
+
+    def on_storage_locations(self) -> None:
+        dialog = self.create_storage_locations_dialog()
+        dialog.grab_set()
+        self.root.wait_window(dialog)
 
     def create_saves_dialog(self, *, focus_game_backups: bool = False) -> TkSavesBackupsDialog | None:
         prof = self._active_profile_dir()

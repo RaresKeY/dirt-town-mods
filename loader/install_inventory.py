@@ -272,7 +272,10 @@ def _matches_profile(profile: Path, saved: object) -> bool:
         return False
 
 
-def _profile(game: Path, explicit: Path | None, receipt: dict, warnings: list[str]) -> Path | None:
+def _profile(
+    game: Path, explicit: Path | None, receipt: dict, warnings: list[str],
+    *, selection_hint: str = "Use --profile-dir to include one.",
+) -> Path | None:
     if explicit is not None:
         profile = explicit.expanduser().resolve()
         if not profile.is_dir():
@@ -286,7 +289,7 @@ def _profile(game: Path, explicit: Path | None, receipt: dict, warnings: list[st
     if len(found) == 1:
         return found[0]
     if found:
-        warnings.append("More than one profile was found. Use --profile-dir to include one.")
+        warnings.append(f"More than one profile was found. {selection_hint}")
     return None
 
 
@@ -322,16 +325,18 @@ def _storage_path(location: str, role: str, root: Path, relative: str | PurePosi
     return StoragePath(location, role, str(root / relative), status)
 
 
-def _saved_plugin_files(location: str, root: Path, *, include_settings: bool) -> Iterator[StoragePath]:
+def _saved_plugin_files(location: str, root: Path) -> Iterator[StoragePath]:
     for child in sorted(root.iterdir()):
-        if include_settings and _SETTINGS_FILE.fullmatch(child.name):
+        if _SETTINGS_FILE.fullmatch(child.name):
             yield _storage_path(location, "runtime_settings", root, child.name)
         elif match := _SIDECAR.fullmatch(child.name):
             role = "vehicle_sidecar_backup" if match[1] else "vehicle_sidecar"
             yield _storage_path(location, role, root, child.name)
 
 
-def _collect_storage(report: InstallInventory, game: Path, profile: Path | None, kit: Path, data: Path) -> None:
+def _collect_storage(
+    report: InstallInventory, game: Path | None, profile: Path | None, kit: Path, data: Path,
+) -> None:
     groups = (
         ("game", game, (
             ("game_directory", ""), ("native_and_community_mods", "mods"),
@@ -340,7 +345,7 @@ def _collect_storage(report: InstallInventory, game: Path, profile: Path | None,
             ("mod_config_folder", "mod_configs"), ("runtime_loadout", core.CONFIG_FILENAME),
             ("in_game_mod_choices", core.INGAME_CONFIG_FILENAME), ("deployment_receipt", core.STATE_FILENAME),
         )),
-        ("kit", kit, (("bundled_mods", "mods"), ("archived_mods", ARCHIVED_MODS_DIR_NAME))),
+        ("kit", kit, (("kit_directory", ""), ("bundled_mods", "mods"), ("archived_mods", ARCHIVED_MODS_DIR_NAME))),
         ("loader", data, (
             ("loader_data", ""), ("imported_mods", "mods"), ("archived_mods", ARCHIVED_MODS_DIR_NAME),
             ("retained_revisions", REVISION_STORE_NAME), ("loadout_profiles", core.PROFILES_FILENAME),
@@ -349,15 +354,22 @@ def _collect_storage(report: InstallInventory, game: Path, profile: Path | None,
         )),
     )
     for location, root, paths in groups:
-        report.storage.extend(_storage_path(location, role, root, relative) for role, relative in paths)
+        if root is not None:
+            report.storage.extend(_storage_path(location, role, root, relative) for role, relative in paths)
 
-    local_home = _storage_path("game", "local_game_data", game, PurePosixPath("out", "home", "local"))
-    if local_home.status != "missing":
-        report.storage.append(local_home)
-    try:
-        report.storage.extend(_saved_plugin_files("game", game, include_settings=True))
-    except OSError:
-        report.warnings.append("Could not inspect settings and sidecars in the game directory.")
+    if game is not None:
+        local_home = _storage_path("game", "local_game_data", game, PurePosixPath("out", "home", "local"))
+        if local_home.status != "missing":
+            report.storage.append(local_home)
+        if local_home.status == "directory":
+            try:
+                report.storage.extend(_saved_plugin_files("game_local", Path(local_home.path)))
+            except OSError:
+                report.warnings.append("Could not inspect settings and sidecars in the local game-data directory.")
+        try:
+            report.storage.extend(_saved_plugin_files("game", game))
+        except OSError:
+            report.warnings.append("Could not inspect settings and sidecars in the game directory.")
 
     if profile is not None:
         profile_paths = (
@@ -370,21 +382,85 @@ def _collect_storage(report: InstallInventory, game: Path, profile: Path | None,
         report.storage.extend(_storage_path("profile", role, profile, relative) for role, relative in profile_paths)
         if _storage_path("profile", "selected_profile", profile).status == "directory":
             try:
-                report.storage.extend(_saved_plugin_files("profile", profile, include_settings=False))
+                report.storage.extend(_saved_plugin_files("profile", profile))
             except OSError:
-                report.warnings.append("Could not inspect sidecars in the selected profile.")
+                report.warnings.append("Could not inspect settings and sidecars in the selected profile.")
 
+    if game is None:
+        return
     settings_roots = steam.discover_settings_dirs(game, profile)
     if not settings_roots:
-        report.warnings.append("Could not identify the runtime settings folder for this installation.")
+        report.warnings.append("Could not identify a settings parent folder for this installation.")
     for root in settings_roots:
         entry = _storage_path("settings", "settings_directory", root)
         report.storage.append(entry)
         if entry.status == "directory":
             try:
-                report.storage.extend(_saved_plugin_files("settings", root, include_settings=True))
+                report.storage.extend(_saved_plugin_files("settings", root))
             except OSError:
-                report.warnings.append("Could not inspect the runtime settings folder.")
+                report.warnings.append("Could not inspect the settings parent folder.")
+
+
+def inspect_storage_locations(
+    game_dir: Path | None, profile_dir: Path | None, kit_dir: Path, data_dir: Path,
+) -> InstallInventory:
+    """List known local storage paths and file kinds without scanning mod payloads."""
+    report = InstallInventory()
+    game = None
+    if game_dir is not None:
+        candidate = game_dir.expanduser().absolute()
+        entry = _storage_path("game", "game_directory", candidate)
+        executable = _storage_path("game", "game_executable", candidate, "dirttown.exe")
+        if entry.status == "directory" and executable.status == "file":
+            game = candidate
+        else:
+            report.storage.append(entry)
+            report.warnings.append("The selected game folder has no accessible regular dirttown.exe.")
+    else:
+        report.warnings.append("Select a Dirt Town game folder to see its storage locations.")
+
+    profile = profile_dir.expanduser().absolute() if profile_dir is not None else None
+    if profile is not None:
+        if _storage_path("profile", "selected_profile", profile).status != "directory":
+            report.warnings.append("The selected profile folder is unavailable.")
+    elif game is not None:
+        receipt = _read_receipt(game, report.warnings)
+        warning_count = len(report.warnings)
+        profile = _profile(
+            game, None, receipt, report.warnings, selection_hint="Select a profile in Steam Installation.",
+        )
+        if profile is None and len(report.warnings) == warning_count:
+            report.warnings.append("No Dirt Town profile was found for this installation.")
+
+    _collect_storage(report, game, profile, kit_dir.expanduser().absolute(), data_dir.expanduser().absolute())
+    return report
+
+
+def format_storage_locations(report: InstallInventory) -> str:
+    sections = {
+        "game": "Game installation",
+        "game_local": "Local game data",
+        "profile": "Selected profile",
+        "settings": "Settings parent (possible legacy files)",
+        "kit": "Mod kit",
+        "loader": "Loader library",
+    }
+    status_labels = {"directory": "Folder", "file": "File", "other": "Other file type"}
+    lines = list(report.warnings)
+    for location, heading in sections.items():
+        entries = [
+            entry for entry in report.storage
+            if ("game_local" if entry.role == "local_game_data" else entry.location) == location
+        ]
+        if entries:
+            if lines:
+                lines.append("")
+            lines.append(heading)
+            for entry in entries:
+                role = entry.role.replace("_", " ").capitalize()
+                status = status_labels.get(entry.status, entry.status.capitalize())
+                lines.extend((f"{role} · {status}", entry.path))
+    return "\n".join(lines)
 
 
 def inspect_install_inventory(

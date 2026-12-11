@@ -2828,6 +2828,15 @@ class Window(QMainWindow):
         save_set_buttons.addStretch(1)
         adv_form.addRow(self._make_form_label("Save sets"), save_set_actions)
 
+        storage_actions = QWidget(objectName="transparent")
+        storage_buttons = QHBoxLayout(storage_actions)
+        storage_buttons.setContentsMargins(0, 0, 0, 0)
+        self.storage_locations_btn = QPushButton("Storage Locations…", objectName="compactBtn")
+        self.storage_locations_btn.clicked.connect(self.on_storage_locations)
+        storage_buttons.addWidget(self.storage_locations_btn)
+        storage_buttons.addStretch(1)
+        adv_form.addRow(storage_actions)
+
         fields.addWidget(self.advanced_box)
         self._advanced_expanded = bool(saved_chainload.strip() or saved_iso_mods.strip())
         self._apply_advanced_visibility()
@@ -5206,6 +5215,37 @@ class Window(QMainWindow):
             self.append_log(f"Apply failed: {err}")
             self._set_status_msg(f"Apply failed: {err}", "error")
         self.refresh_state()
+
+    def create_storage_locations_dialog(self) -> QDialog:
+        from install_inventory import format_storage_locations, inspect_storage_locations
+
+        game_text = self.game_edit.text().strip()
+        profile_text = self.profile_edit.text().strip()
+        report = inspect_storage_locations(
+            Path(game_text) if game_text else None,
+            Path(profile_text) if profile_text else None,
+            self.kit_dir,
+            self.data_dir,
+        )
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Storage Locations")
+        dialog.resize(680, 460)
+        layout = QVBoxLayout(dialog)
+        details = QPlainTextEdit(format_storage_locations(report))
+        details.setAccessibleName("Storage locations")
+        details.setReadOnly(True)
+        layout.addWidget(details, 1)
+        close = QPushButton("Close")
+        close.setDefault(True)
+        close.clicked.connect(dialog.reject)
+        layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+        return dialog
+
+    def on_storage_locations(self) -> None:
+        dialog = self.create_storage_locations_dialog()
+        dialog.exec()
+        dialog.deleteLater()
 
     def create_saves_dialog(self, *, focus_game_backups: bool = False) -> SavesBackupsDialog | None:
         prof = self._active_profile_dir()
