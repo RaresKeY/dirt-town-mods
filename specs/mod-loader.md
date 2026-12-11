@@ -72,7 +72,7 @@ The loader makes zero network requests, performs no auto-updates, and never down
 - `uninstall_from_steam()` removes all tracked loader-managed files across both `<game_dir>` (`version.dll`, `dt_mods.toml`, `dt_mods.ingame.toml`, `dt_materials.toml`, `dt_heavy_shaders.toml`, `dt_visual_overhaul.toml`, `dt_flowing_water.toml`, `dt_vehicle_opt.toml` and their `.tmp` files, `.dt_exe_hash.cache` / `.dt_exe_hash.cache.tmp`, logs, state, providers, `dt_mods/`, managed `mods/`, `dt_overlays/`, `dt_chainload_*.dll`, managed `winmm.dll` & companions) and `<profile_dir>` (managed `mods/` & `sites/`), restoring preserved foreign `version.dll` / `winmm.dll` backups and leaving stock files, saves, and unmanaged third-party mods untouched.
 
 ### 6. Overlay Conflict Checks, Config Editor & Named Profiles
-- `detect_overlay_conflicts(mods, enabled_ids, overlay_order)` reports overlapping overlay file paths and parses overlapping `.toml` files at `[section].key` granularity, distinguishing `"key-merged"` (disjoint keys, info), `"same-key override"` (colliding keys with explicit winner, warn), and `"file-override"` (binary/asset replacement, warn), plus overlapping `[[site_edit]]` targets.
+- `detect_overlay_conflicts(mods, enabled_ids, overlay_order)` reports file replacement order and individual winners for contested settings in bare, single-line TOML patches. It also reports disjoint patches, mixed whole-file replacements and merges, and TOML syntax whose key precedence is unverified. A site-edit overlap reports the sequence because its result depends on the current site text and preceding edits. Use `order --json` for all setting-key results and `order --profile <name> --json` to inspect the overlays enabled in that profile.
 - `discover_mod_config_files(mod, game_dir, profile_dir)` locates editable `.toml`/`.ini`/`.cfg` files for any mod kind; `read_config_text()` and `write_config_text()` perform bounded (`<= 1 MiB`), UTF-8, atomic text I/O while rejecting symlinks, traversal (`..`), binary NUL bytes, and disallowed extensions.
 - `load_profiles()`, `save_profile()`, and `delete_profile()` persist named mod sets (`enabled_ids`, `overlay_order`, `chainload_dlls`, optional `chainload_mods_dirs`) atomically in `<data_dir>/profiles.json`.
 
@@ -253,8 +253,9 @@ refusing a loadout with no surviving mod or chainload.
   ask for a compatible library or service version.
 - [ ] Look into keeping multiple versions of a mod installed and choosing the
   right one per profile and game build.
-- [ ] Look into showing which mod wins a file, settings key, or known hook
-  conflict and whether changing load order would help.
+- [ ] Extend conflict reporting to verified native hook overlaps. The overlay
+  preview already reports file replacements and per-key winners for simple
+  TOML patches. Dynamic patches and site edits retain conditional status.
 - [ ] Look into restoring the last working loadout after a failed Apply or
   a game update, including a way to start with recently added mods disabled.
   An I/O failure after installation writes begin can leave a mixed loadout

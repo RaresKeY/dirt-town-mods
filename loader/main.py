@@ -24,6 +24,7 @@ from core import (  # noqa: E402
     INGAME_CONTROL_ID,
     MOD_KIND_LABELS,
     UntrustedDllEntry,
+    _order_overlay_mods,
     collect_untrusted_dll_entries,
     compatible_mod_subset,
     create_save_backup,
@@ -804,6 +805,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ord = sub.add_parser("order", help="View or set overlay load order and check for TOML/file collisions")
     p_ord.add_argument("mod_ids", nargs="*", help="Overlay mod IDs in ascending priority order (later overrides earlier)")
     p_ord.add_argument("--profile", help="Inspect or update overlay_order inside a named profile")
+    p_ord.add_argument("--json", action="store_true", help="Report all conflicts and setting-key winners as JSON")
 
     p_diag = sub.add_parser(
         "export-diagnostics",
@@ -1242,46 +1244,49 @@ def main(argv: Sequence[str] | None = None) -> int:
             mods = discover_mods(kit_dir, data_dir)
             overlay_mods = [m for m in mods if m.kind == "overlay"]
             overlay_ids = {m.id for m in overlay_mods}
+            profile = None
+            if args.profile:
+                profile = load_profiles(data_dir).get(args.profile)
+                if profile is None:
+                    raise ValueError(f"Profile not found: {args.profile}")
+            current_order = profile["overlay_order"] if profile is not None else load_overlay_order(data_dir)
+
             if args.mod_ids:
                 unknown = [mid for mid in args.mod_ids if mid not in overlay_ids]
                 if unknown:
                     raise ValueError(f"Not an imported overlay mod: {', '.join(unknown)}")
-                if args.profile:
-                    profiles = load_profiles(data_dir)
-                    if args.profile not in profiles:
-                        raise ValueError(f"Profile not found: {args.profile}")
-                    rec = profiles[args.profile]
-                    save_profile(
+                if profile is not None:
+                    saved = save_profile(
                         data_dir,
                         args.profile,
-                        rec["enabled_ids"],
+                        profile["enabled_ids"],
                         overlay_order=args.mod_ids,
-                        chainload_dlls=rec["chainload_dlls"],
-                        chainload_mods_dirs=rec.get("chainload_mods_dirs") or None,
+                        chainload_dlls=profile["chainload_dlls"],
+                        chainload_mods_dirs=profile.get("chainload_mods_dirs") or None,
                     )
-                    current_order = list(args.mod_ids)
+                    current_order = saved["overlay_order"]
                 else:
                     current_order = save_overlay_order(data_dir, args.mod_ids)
+
+            if profile is not None:
+                enabled_ids = set(profile["enabled_ids"])
+                overlay_mods = [mod for mod in overlay_mods if mod.id in enabled_ids]
+            ordered = _order_overlay_mods(overlay_mods, current_order)
+            conflicts = detect_overlay_conflicts(ordered, {mod.id for mod in ordered}, overlay_order=current_order)
+            if args.json:
+                print(json.dumps({
+                    "profile": args.profile,
+                    "effective_order": [mod.id for mod in ordered],
+                    "conflicts": conflicts,
+                }, indent=2))
+                return 0
+            if args.mod_ids:
                 print(f"Saved overlay load order: {', '.join(current_order)}")
+            elif not ordered:
+                print("No enabled overlays in this profile." if profile is not None else "No overlay mods imported.")
             else:
-                if args.profile:
-                    profiles = load_profiles(data_dir)
-                    if args.profile not in profiles:
-                        raise ValueError(f"Profile not found: {args.profile}")
-                    current_order = profiles[args.profile]["overlay_order"]
-                else:
-                    current_order = load_overlay_order(data_dir)
-                if not overlay_mods:
-                    print("No overlay mods imported.")
-                else:
-                    rank = {mid: idx for idx, mid in enumerate(current_order)}
-                    ordered_ov = sorted(
-                        overlay_mods,
-                        key=lambda m: (0, rank[m.id], m.id) if m.id in rank else (1, -m.default_priority, m.id),
-                    )
-                    for idx, mod in enumerate(ordered_ov, start=1):
-                        print(f"{idx * 10}\t{mod.id}\t{mod.name}")
-            conflicts = detect_overlay_conflicts(mods, overlay_ids, overlay_order=current_order or None)
+                for idx, mod in enumerate(ordered, start=1):
+                    print(f"{idx * 10}\t{mod.id}\t{mod.name}")
             for item in conflicts:
                 print(f"  [{item['severity'].upper()}] {item['summary']}")
         elif args.command in ("export-diagnostics", "diagnostics"):

@@ -1,7 +1,9 @@
 """Headless coverage of the overlay conflict report."""
 
 from dataclasses import replace
+import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -110,6 +112,33 @@ class TestOverlayConflicts(unittest.TestCase):
         self.assertIsNone(report["winner"])
         self.assertEqual(report["key_conflicts"], [])
         self.assertIn("Results depend on the site text and earlier edits", report["summary"])
+
+    def test_order_json_limits_profile_conflicts_to_enabled_overlays(self):
+        early = self._overlay("early", {"shop.toml": "[shop]\nprice = 1\n"})
+        middle = self._overlay("middle", {"shop.toml": "[shop]\nprice = 2\n"})
+        extra = self._overlay("extra", {"shop.toml": "[shop]\nprice = 3\n"})
+        data_dir = self.root / "library"
+        core.save_profile(data_dir, "Selected", [early.id, middle.id], overlay_order=[early.id, middle.id, extra.id])
+        profile_path = data_dir / core.PROFILES_FILENAME
+        before = profile_path.read_bytes()
+
+        command = [
+            sys.executable, str(LOADER_DIR / "main.py"), "--data", str(data_dir),
+            "--kit", str(self.root / "kit"), "order", "--profile", "Selected", "--json",
+        ]
+        inspected = subprocess.run(command, capture_output=True, text=True, check=True)
+        report = json.loads(inspected.stdout)
+        self.assertEqual(report["effective_order"], ["early", "middle"])
+        self.assertEqual(report["conflicts"][0]["key_conflicts"], [
+            {"key": "[shop].price", "mods": ["early", "middle"], "winner": "middle"},
+        ])
+        self.assertEqual(profile_path.read_bytes(), before)
+
+        saved = subprocess.run(
+            command + ["middle", "early", "extra"], capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(saved.stdout)["conflicts"][0]["winner"], "early")
+        self.assertEqual(core.load_profiles(data_dir)["Selected"]["overlay_order"], ["middle", "early", "extra"])
 
 
 if __name__ == "__main__":

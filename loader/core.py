@@ -6915,7 +6915,7 @@ def _overlay_file_conflict(files: list[_OverlayFile], mod_ids: list[str]) -> dic
             "summary": f"{path} · No shared setting keys detected across {', '.join(mod_ids)}.",
         }
     winners = {item["winner"] for item in key_conflicts}
-    shown = "; ".join(f"{item['winner']} takes precedence for {item['key']}" for item in key_conflicts[:4])
+    shown = " · ".join(f"{item['winner']} takes precedence for {item['key']}" for item in key_conflicts[:4])
     extra = f" (+{len(key_conflicts) - 4} more keys)" if len(key_conflicts) > 4 else ""
     return {
         **result,
@@ -6924,7 +6924,7 @@ def _overlay_file_conflict(files: list[_OverlayFile], mod_ids: list[str]) -> dic
         "severity": "warn",
         "colliding_keys": [item["key"] for item in key_conflicts],
         "key_conflicts": key_conflicts,
-        "summary": f"{path} · TOML merge · {shown}{extra}.",
+        "summary": f"{path} · same-key override · {shown}{extra}.",
     }
 
 
