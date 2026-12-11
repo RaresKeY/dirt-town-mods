@@ -114,6 +114,10 @@ Every mod under `mods/<slug>/` is an independent Win64 freestanding PE DLL (`ker
   The integrated Gen-1 AVX2+FMA hooks activated and the retained standalone Tow
   plugin was skipped because it conflicts with Core. A second isolated start
   with `DT_TOW_OPT=off` kept Core and Multiplayer active while the integrated
-  Tow hooks stayed off and standalone Tow was still skipped. Loaded tow and winch
-  scenes, controlled timing, save/reload, native Windows D3D12 gameplay, and
-  9–16 player Steam co-op remain open.
+  Tow hooks stayed off and standalone Tow was still skipped.
+- A direct `--version` run on exact Staging `27290801` initialized the same
+  release's Core and Multiplayer plugins and activated the integrated Gen-2
+  AVX2+FMA hooks. The successful scratch copy used the installed Proton DXVK
+  `dxgi.dll` after the plain Wine start exited before host initialization.
+  Both build families still need loaded tow and winch scenes, controlled
+  timing, save/reload, native Windows D3D12 gameplay, and live Steam co-op.
