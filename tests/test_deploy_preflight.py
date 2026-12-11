@@ -137,6 +137,14 @@ class TestDeployPreflight(unittest.TestCase):
             profile_dir=self.profile, verify_depot=False, backup_saves=False, **options,
         )
 
+    def _inspect_game(self) -> core.GameStatus:
+        return core.inspect_game(
+            self.game, self.kit, LOADER_DIR, profile_dir=self.profile, data_dir=self.data, full_verify=True,
+        )
+
+    def _dtml_health(self) -> set[str]:
+        return {issue.code for issue in self._inspect_game().health_issues if issue.code.startswith("dtml_")}
+
     def _expect_no_writes(self, message: str, *mods: core.ModPackage, **options) -> None:
         game_before = _image(self.game)
         profile_before = _image(self.profile)
@@ -1061,6 +1069,127 @@ class TestDeployPreflight(unittest.TestCase):
         self.assertEqual(_image(tree), before)
         core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
         self.assertEqual(_image(tree), before)
+
+    def test_reviewed_dtml_health_detects_exact_foreign_root_without_kit(self) -> None:
+        primary, companions = self._dtml_files()
+        _write(self.game, "version.dll", primary)
+        with patch.object(core, "find_host_dll", return_value=None):
+            status = self._inspect_game()
+            self.assertTrue(status.foreign_host_dll)
+            self.assertFalse(status.host_installed)
+            self.assertEqual(status.chainload_dlls, ())
+            self.assertEqual(self._dtml_health(), {"dtml_updater_missing", "dtml_startup_unverified"})
+
+            _write(self.game, core._DTML_UPDATE_DLL.as_posix(), companions[core._DTML_UPDATE_DLL])
+            self.assertEqual(self._dtml_health(), {"dtml_startup_unverified"})
+
+    def test_reviewed_dtml_health_distinguishes_updater_and_primary_changes(self) -> None:
+        primary, companions = self._dtml_files()
+        state = self._apply(self._dtml_archive(primary, companions))
+        alias, = state["managed_proxy_version_dlls"]
+        updater = self.game / core._DTML_UPDATE_DLL
+        self.assertEqual(self._dtml_health(), {"dtml_startup_unverified"})
+        with patch.object(core, "STOCK_EXE_27290801_SHA256", self.stock_sha):
+            self.assertEqual(self._dtml_health(), set())
+
+        updater.write_bytes(make_synthetic_win64_dll(b"Different updater"))
+        self.assertEqual(self._dtml_health(), {"dtml_updater_changed", "dtml_startup_unverified"})
+        updater.unlink()
+        updater.mkdir()
+        self.assertEqual(self._dtml_health(), {"dtml_updater_changed", "dtml_startup_unverified"})
+        updater.rmdir()
+        updater.write_bytes(primary)
+
+        primary_path = self.game / alias
+        primary_path.write_bytes(make_synthetic_win64_dll(b"Different primary"))
+        self.assertEqual(self._inspect_game().managed_chainload_dlls, (alias,))
+        issues = self._dtml_health()
+        self.assertIn("dtml_chainload_changed", issues)
+        self.assertNotIn("dtml_startup_unverified", issues)
+        primary_path.unlink()
+        self.assertIn("dtml_chainload_changed", self._dtml_health())
+
+    def test_reviewed_dtml_health_uses_current_chainloads_and_retains_alias_ownership(self) -> None:
+        primary, companions = self._dtml_files()
+        manual = _write(self.game, "user-manual.dll", make_synthetic_win64_dll(b"Manual proxy"))
+        state = self._apply(self._dtml_archive(primary, companions), chainload_dlls=[manual.name])
+        alias, = state["managed_proxy_version_dlls"]
+        auto = _write(self.game, "dt_chainload_unmanaged.dll", make_synthetic_win64_dll(b"Discovered proxy"))
+        config = self.game / core.CONFIG_FILENAME
+        self.assertEqual(set(self._inspect_game().chainload_dlls), {alias, manual.name, auto.name})
+
+        overlay = (
+            f"{core.INGAME_HEADER}{sha256_file(config)}\n[enabled]\n\n[chainload]\n"
+            f'"{alias}" = false\n"{auto.name}" = false\n'
+        )
+        _write(self.game, core.INGAME_CONFIG_FILENAME, overlay.encode())
+        baseline = _image(self.game)
+        status = self._inspect_game()
+        self.assertEqual(status.chainload_dlls, (manual.name,))
+        self.assertEqual(status.managed_chainload_dlls, (alias,))
+        self.assertEqual(status.manual_chainload_dlls, (manual.name,))
+        self.assertEqual(self._dtml_health(), {"dtml_chainload_inactive"})
+        self.assertEqual(_image(self.game), baseline)
+
+        config.write_bytes(config.read_bytes() + b"\n# Base file changed\n")
+        self.assertEqual(set(self._inspect_game().chainload_dlls), {alias, manual.name, auto.name})
+        self.assertEqual(self._dtml_health(), {"dtml_startup_unverified"})
+
+        config.write_text('[chainload]\nauto_discover = false\n', encoding="utf-8")
+        status = self._inspect_game()
+        self.assertEqual(status.chainload_dlls, ())
+        self.assertEqual(status.managed_chainload_dlls, (alias,))
+        self.assertEqual(status.manual_chainload_dlls, (manual.name,))
+        self.assertEqual(self._dtml_health(), {"dtml_chainload_inactive"})
+
+    def test_reviewed_dtml_health_requires_exact_provider_bytes(self) -> None:
+        self._dtml_files()
+        clone = self._version_proxy("other-provider", b"ModLoaderApi\x00DT-MOD-LOADER-VERSION=2.4.0\x00different")
+        state = self._apply(clone)
+        alias, = state["managed_proxy_version_dlls"]
+        _write(self.game, core._DTML_UPDATE_DLL.as_posix(), b"Unrelated bytes")
+
+        self.assertIn(alias, self._inspect_game().chainload_dlls)
+        self.assertEqual(self._dtml_health(), set())
+
+    def test_reviewed_dtml_health_and_apply_detect_duplicate_exact_aliases(self) -> None:
+        primary, _ = self._dtml_files()
+        first = _write(self.game, "first-dtml.dll", primary)
+        second = _write(self.game, "second-dtml.dll", primary)
+        names = [first.name, second.name]
+        self._apply(chainload_dlls=[first.name])
+        self._expect_no_writes(r"DTML 2\.4\.0 would load twice", chainload_dlls=names)
+        self.assertFalse(pending_deployment(self.data, self.game))
+
+        config = self.game / core.CONFIG_FILENAME
+        config.write_text(f'[chainload]\n"{first.name}" = true\n"{second.name}" = true\n', encoding="utf-8")
+        self.assertEqual(self._inspect_game().chainload_dlls, tuple(names))
+        self.assertIn("dtml_chainload_duplicate", self._dtml_health())
+
+    def test_reviewed_dtml_health_apply_warns_for_manual_and_preserved_on_unverified_sha(self) -> None:
+        primary, _ = self._dtml_files()
+        _write(self.game, "dirttown.exe", b"Different executable with the same Steam build label")
+        manual = _write(self.game, "manual-dtml.dll", primary)
+        helper = _write(self.game, "helper.dll", make_synthetic_win64_dll(b"Unrelated manual DLL"))
+        startup_warning = "DTML 2.4.0 startup is unverified on this executable"
+        updater_warning = "optional updater copy is missing"
+        with patch.object(core.steam, "detect_steam_branch", return_value=("staging", "27290801")):
+            manual_result = self._apply(chainload_dlls=[manual.name])
+            self.assertEqual(manual_result["chainload_dlls"], [manual.name])
+            self.assertTrue(any(startup_warning in message for message in manual_result["warnings"]))
+            self.assertTrue(any(updater_warning in message for message in manual_result["warnings"]))
+            self.assertIn("dtml_startup_unverified", self._dtml_health())
+            core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+
+            _write(self.game, core.HOST_DLL_NAME, primary)
+            preserved_result = self._apply(chainload_dlls=[helper.name])
+            self.assertIn(core.PRESERVED_FOREIGN_HOST_NAME, preserved_result["chainload_dlls"])
+            self.assertTrue(any(startup_warning in message for message in preserved_result["warnings"]))
+            self.assertTrue(any(updater_warning in message for message in preserved_result["warnings"]))
+
+            parked = self._apply(chainload_dlls=[helper.name], load_preserved_chainload=False)
+            self.assertEqual(parked["chainload_dlls"], [helper.name])
+            self.assertFalse(any(startup_warning in message or updater_warning in message for message in parked["warnings"]))
 
     def test_reviewed_dtml_rejects_changed_source_and_destination_before_writing(self) -> None:
         primary, companions = self._dtml_files()

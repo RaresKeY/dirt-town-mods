@@ -70,6 +70,7 @@ from verify import (
     KNOWN_STOCK_BUILDS,
     PREV_BUILD_27140130,
     STAGING_BUILD_27267753,
+    STOCK_EXE_27290801_SHA256,
     STOCK_EXE_SHA256,
     format_build_label,
     read_verified_provider,
@@ -94,6 +95,9 @@ MAX_TRUST_HASHES = 512
 MAX_HASH_CACHE_ENTRIES = 512
 OFFICIAL_MOD_FORMATS: tuple[int, ...] = (1, 2)
 CONFIG_FILENAME = "dt_mods.toml"
+HOST_CONFIG_MAX_BYTES = 65536
+MAX_ACTIVE_CHAINLOADS = 16
+MAX_CHAINLOAD_INVENTORY = 32
 MATERIALS_CONFIG_FILENAME = "dt_materials.toml"
 HEAVY_SHADERS_CONFIG_FILENAME = "dt_heavy_shaders.toml"
 VISUAL_OVERHAUL_CONFIG_FILENAME = "dt_visual_overhaul.toml"
@@ -109,6 +113,7 @@ INGAME_HEADER = "# Base SHA-256: "
 HOST_DLL_NAME = "version.dll"
 WINMM_DLL_NAME = "winmm.dll"
 _DTML_240_DLL_SHA256 = "4a2563fe027e668fec244db45d37be26f2847be96d38b2cd0392b3ca8ff88898"
+_DTML_STARTUP_VERIFIED_BUILD = "27290801"
 _DTML_COMPANION_ROOT = PurePosixPath("mods/mod_loader")
 _DTML_UPDATE_DLL = _DTML_COMPANION_ROOT / "loader/version.dll"
 _DTML_240_COMPANIONS = {
@@ -844,11 +849,12 @@ def parse_chainload_toml_ex(text: str) -> tuple[tuple[str, ...], frozenset[str],
             continue
         if val == "true":
             disabled.discard(norm.lower())
-            if not any(x.lower() == norm.lower() for x in items):
+            if len(items) < MAX_ACTIVE_CHAINLOADS and not any(x.lower() == norm.lower() for x in items):
                 items.append(norm)
         elif val == "false":
-            disabled.add(norm.lower())
             items = [x for x in items if x.lower() != norm.lower()]
+            if len(disabled) < MAX_CHAINLOAD_INVENTORY:
+                disabled.add(norm.lower())
     return tuple(items), frozenset(disabled), auto_discover
 
 
@@ -992,6 +998,8 @@ def _discover_auto_chainloads(
     except OSError:
         return tuple(items)
     for cand in entries:
+        if len(items) >= MAX_ACTIVE_CHAINLOADS:
+            break
         if cand.is_symlink() or not cand.is_file():
             continue
         cname = cand.name
@@ -4371,21 +4379,44 @@ def _preserved_ui_preferences(game_dir: Path) -> list[str]:
     return lines
 
 
+def _read_host_config(path: Path, capacity: int) -> bytes | None:
+    try:
+        if not os.path.lexists(path):
+            return b""
+        with _read_file(path) as stream:
+            raw = stream.read(capacity - 1)
+        return raw if len(raw) < capacity - 1 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _matching_ingame_config(game_dir: Path, base_config: bytes | None) -> str:
+    if base_config is None:
+        return ""
+    raw = _read_host_config(game_dir / INGAME_CONFIG_FILENAME, INGAME_CONFIG_MAX_BYTES)
+    if not raw:
+        return ""
+    header, _, body = raw.partition(b"\n")
+    if header.rstrip(b"\r") != (INGAME_HEADER + sha256_bytes(base_config)).encode("ascii"):
+        return ""
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+
+
 def saved_ingame_choices(game_dir: Path) -> dict[str, bool]:
     """Read the choices for this deployment, ignoring a previous game's stale or conflicting overlay."""
-    config = game_dir / CONFIG_FILENAME
-    overlay = game_dir / INGAME_CONFIG_FILENAME
-    try:
-        if config.is_symlink() or overlay.is_symlink() or overlay.stat().st_size >= INGAME_CONFIG_MAX_BYTES:
-            return {}
-        digest = sha256_file(config) if config.is_file() else sha256_bytes(b"")
-        header, section, *choices = overlay.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError, ValueError):
-        return {}
-    if header != INGAME_HEADER + digest or section != "[enabled]":
+    base = _read_host_config(game_dir / CONFIG_FILENAME, HOST_CONFIG_MAX_BYTES)
+    return _saved_ingame_enabled(game_dir, _matching_ingame_config(game_dir, base))
+
+
+def _saved_ingame_enabled(game_dir: Path, ingame_config: str) -> dict[str, bool]:
+    section, _, choices = ingame_config.partition("\n")
+    if section.rstrip("\r") != "[enabled]":
         return {}
     enabled: dict[str, bool] = {}
-    for line in choices:
+    for line in choices.splitlines():
         if not line.strip():
             continue
         if line in ("[chainload]", "[chainload_disabled]", "[chainload_mods_dir]", "[ui]"):
@@ -4452,6 +4483,110 @@ def _latest_added_mods(old: dict[str, Any], enabled_ids: list[str], profile_dir:
     return None
 
 
+def _dtml_file_digest(game_dir: Path, relative: PurePosixPath) -> str | None:
+    if _chainload_destination_info(game_dir, relative) is None:
+        return None
+    return _file_digest(game_dir / relative)
+
+
+def _dtml_updater_issue(game_dir: Path) -> GameHealthIssue | None:
+    try:
+        digest = _dtml_file_digest(game_dir, _DTML_UPDATE_DLL)
+    except (OSError, ValueError):
+        digest = ""
+    if digest is None:
+        return GameHealthIssue(
+            severity="info",
+            code="dtml_updater_missing",
+            title="DTML 2.4.0 optional updater copy is missing",
+            detail=f"Import the full upstream archive to install {_DTML_UPDATE_DLL}.",
+        )
+    if digest != _DTML_240_DLL_SHA256:
+        return GameHealthIssue(
+            severity="warn",
+            code="dtml_updater_changed",
+            title="DTML 2.4.0 updater copy differs from the reviewed archive",
+            detail=(
+                f"Check {_DTML_UPDATE_DLL}. The loader could not verify the expected bytes at that path. "
+                "A newer local updater can change the DTML DLL during startup."
+            ),
+        )
+    return None
+
+
+def _dtml_startup_build_issue(exe_sha256: str) -> GameHealthIssue | None:
+    if exe_sha256 == STOCK_EXE_27290801_SHA256:
+        return None
+    return GameHealthIssue(
+        severity="info",
+        code="dtml_startup_unverified",
+        title="DTML 2.4.0 startup is unverified on this executable",
+        detail=f"Standalone and chainloaded startup were verified on stock Staging {_DTML_STARTUP_VERIFIED_BUILD}.",
+    )
+
+
+def _inspect_dtml_deployment(
+    game_dir: Path, meta: dict[str, Any], configured: tuple[str, ...],
+    disabled: frozenset[str], host_confirmed: bool, root_sha256: str | None, exe_sha256: str,
+) -> list[GameHealthIssue]:
+    primary_digests = _recorded_file_digests(meta, "proxy_version_alias_sha256")
+    recorded = {
+        alias.casefold(): alias for alias in _recorded_proxy_version_aliases(meta)
+        if primary_digests.get(alias) == _DTML_240_DLL_SHA256
+    }
+    backup = meta.get("preserved_foreign_host")
+    if (backup in (PRESERVED_FOREIGN_HOST_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME)
+            and meta.get("preserved_foreign_host_sha256") == _DTML_240_DLL_SHA256):
+        recorded[backup] = backup
+
+    configured_paths = {name.casefold(): name for name in configured}
+    active = [HOST_DLL_NAME] if root_sha256 == _DTML_240_DLL_SHA256 else []
+    changed: list[str] = []
+    inactive: list[str] = []
+    candidates = {**{name: name for name in sorted(disabled)}, **recorded, **configured_paths}
+    for key, name in candidates.items():
+        try:
+            digest = _dtml_file_digest(game_dir, PurePosixPath(name))
+        except (OSError, ValueError):
+            digest = None
+        if host_confirmed and key in configured_paths:
+            if digest == _DTML_240_DLL_SHA256:
+                active.append(name)
+            elif key in recorded:
+                changed.append(name)
+        elif digest == _DTML_240_DLL_SHA256:
+            inactive.append(name)
+
+    issues: list[GameHealthIssue] = []
+    if changed:
+        issues.append(GameHealthIssue(
+            severity="warn",
+            code="dtml_chainload_changed",
+            title="Configured DTML 2.4.0 DLL is missing or changed",
+            detail=f"Check {', '.join(changed)} against the recorded deployment before launching.",
+        ))
+    if inactive:
+        issues.append(GameHealthIssue(
+            severity="info",
+            code="dtml_chainload_inactive",
+            title="A DTML 2.4.0 copy is outside the launch configuration",
+            detail=f"Inactive files in the game folder include {', '.join(inactive)}.",
+        ))
+    if len(active) > 1:
+        issues.append(GameHealthIssue(
+            severity="warn",
+            code="dtml_chainload_duplicate",
+            title="DTML 2.4.0 is configured more than once",
+            detail=f"Keep one source enabled. Configured copies include {', '.join(active)}.",
+        ))
+    if active:
+        issues.extend(
+            issue for issue in (_dtml_updater_issue(game_dir), _dtml_startup_build_issue(exe_sha256))
+            if issue is not None
+        )
+    return issues
+
+
 def inspect_game(
     game_dir: Path,
     kit_dir: Path,
@@ -4488,12 +4623,13 @@ def inspect_game(
 
     active: list[str] = []
     active_non_native: list[str] = []
+    base_config = _read_host_config(game_dir / CONFIG_FILENAME, HOST_CONFIG_MAX_BYTES)
+    ingame_config = _matching_ingame_config(game_dir, base_config)
     managed_mods: list[str] = []
     managed_community_mods: list[str] = []
     managed_winmm_files: list[str] = []
     state_host_sha: str | None = None
     state_chainloads: list[str] = []
-    state_chainload_mods_dirs: dict[str, str] = {}
     preserved_foreign: str | None = None
     native_mods_dir_name = "mods"
     state_path = game_dir / STATE_FILENAME
@@ -4509,12 +4645,6 @@ def inspect_game(
             managed_winmm_files = [f for f in meta.get("managed_winmm_files", []) if isinstance(f, str)]
             state_host_sha = meta.get("host_sha256")
             state_chainloads = [c for c in meta.get("chainload_dlls", []) if isinstance(c, str)]
-            raw_iso = meta.get("chainload_mods_dirs")
-            if isinstance(raw_iso, dict):
-                try:
-                    state_chainload_mods_dirs = parse_chainload_mods_dir_specs(raw_iso)
-                except ValueError:
-                    state_chainload_mods_dirs = {}
             nmd = meta.get("native_mods_dir")
             if nmd in ("mods", NATIVE_ISOLATED_MODS_DIR):
                 native_mods_dir_name = nmd
@@ -4525,7 +4655,7 @@ def inspect_game(
                 saved_prof = Path(meta["profile_dir"])
                 if saved_prof.is_dir() and not saved_prof.is_symlink():
                     resolved_profile = saved_prof.resolve()
-            overrides = saved_ingame_choices(game_dir)
+            overrides = _saved_ingame_enabled(game_dir, ingame_config)
             if overrides:
                 non_native_set = set(active_non_native)
                 baseline_native = {m for m in active if m not in non_native_set}
@@ -4568,18 +4698,26 @@ def inspect_game(
     foreign_host_kind: str | None = None
     host_installed = False
     host_current = False
+    host_confirmed = False
+    installed_sha = None
     if host_present:
         installed_sha = cached_sha256_file(installed_host, full_verify=eff_full_verify)
         bundled_sha = cached_sha256_file(bundled_host, full_verify=eff_full_verify) if bundled_host is not None else None
-        if bundled_sha is not None and installed_sha == bundled_sha:
+        if installed_sha == _DTML_240_DLL_SHA256:
+            foreign_host = True
+            foreign_host_kind = "modloader-api"
+        elif bundled_sha is not None and installed_sha == bundled_sha:
             host_installed = True
             host_current = True
+            host_confirmed = True
         elif state_host_sha is not None and installed_sha == state_host_sha:
             host_installed = True
             host_current = bundled_sha is None
+            host_confirmed = True
         elif is_our_runtime_host_dll(installed_host):
             host_installed = True
             host_current = bundled_sha is None
+            host_confirmed = True
         elif bundled_sha is None and state_host_sha is None:
             host_installed = True
             host_current = True
@@ -4587,23 +4725,11 @@ def inspect_game(
             foreign_host = True
             foreign_host_kind, _ = _inspect_foreign_host_dll(installed_host)
 
-    chainloads: tuple[str, ...] = tuple(state_chainloads)
-    chainload_mods_dirs_map: dict[str, str] = dict(state_chainload_mods_dirs)
-    cfg_path = game_dir / CONFIG_FILENAME
-    cfg_text_cached: str | None = None
-    if cfg_path.is_file() and not cfg_path.is_symlink():
-        try:
-            cfg_text_cached = cfg_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            cfg_text_cached = None
-    if not chainloads:
-        disabled_cl: frozenset[str] = frozenset()
-        auto_cl = True
-        if cfg_text_cached is not None:
-            chainloads, disabled_cl, auto_cl = parse_chainload_toml_ex(cfg_text_cached)
-        chainloads = _discover_auto_chainloads(game_dir, chainloads, disabled_cl, auto_discover=auto_cl)
-    if not chainload_mods_dirs_map and cfg_text_cached is not None:
-        chainload_mods_dirs_map = parse_chainload_mods_dir_toml(cfg_text_cached)
+    # The host starts a fresh section parser for the hash-matched overlay.
+    launch_config = (base_config or b"").decode("utf-8", errors="replace") + "\n[enabled]\n" + ingame_config
+    chainloads, disabled_cl, auto_cl = parse_chainload_toml_ex(launch_config)
+    chainloads = _discover_auto_chainloads(game_dir, chainloads, disabled_cl, auto_discover=auto_cl)
+    chainload_mods_dirs_map = parse_chainload_mods_dir_toml(launch_config)
 
     data_pack_modified = False
     missing: list[str] = []
@@ -4770,7 +4896,7 @@ def inspect_game(
         ))
 
     if foreign_host:
-        kind_desc = foreign_host_kind or "foreign-version-dll"
+        kind_desc = "DTML 2.4.0" if installed_sha == _DTML_240_DLL_SHA256 else foreign_host_kind or "foreign-version-dll"
         health_issues.append(GameHealthIssue(
             severity="warn",
             code="foreign_version_dll",
@@ -4781,6 +4907,9 @@ def inspect_game(
             ),
             action="import_foreign_version_dll",
         ))
+    health_issues.extend(_inspect_dtml_deployment(
+        game_dir, meta, chainloads, disabled_cl, host_confirmed, installed_sha, exe_hash,
+    ))
 
     self_chainload_names: list[str] = []
     for cand_name in ([preserved_foreign] if preserved_foreign else []) + list(chainloads):
@@ -6993,15 +7122,6 @@ def deploy_to_steam(
                     _ChainloadCompanion(pmod.id, pmod.root_dir, path, path, digest)
                     for path, digest in reviewed_dtml.items()
                 )
-                if not reviewed_dtml:
-                    warnings.append(
-                        "DTML 2.4.0 was imported as a standalone DLL. Import the full upstream archive "
-                        "to manage its companion files."
-                    )
-                if active_build != "27290801":
-                    warnings.append(
-                        f"DTML 2.4.0 startup has been checked on Staging 27290801. Installed build is {active_build}."
-                    )
             target_name = _proxy_version_target_name(pmod.id)
             if target_name in new_proxy_version_dlls:
                 raise ValueError(f"Multiple selected version proxies target {target_name}.")
@@ -7319,8 +7439,30 @@ def deploy_to_steam(
                             effective_chainloads.insert(0, backup_name)
                         warnings.append(f"Preserved existing third-party version.dll as {backup_name}.")
 
-        if len(effective_chainloads) > 16:
-            raise ValueError("The runtime supports up to 16 active chainload DLLs. Disable one before applying.")
+        if len(effective_chainloads) > MAX_ACTIVE_CHAINLOADS:
+            raise ValueError(f"The runtime supports up to {MAX_ACTIVE_CHAINLOADS} active chainload DLLs. Disable one before applying.")
+
+        prepared_digests = {name.lower(): digest for name, _, digest in proxy_version_payloads}
+        if foreign_backup_bytes is not None:
+            assert preserved_foreign_host is not None and preserved_foreign_sha is not None
+            prepared_digests[preserved_foreign_host.lower()] = preserved_foreign_sha
+        dtml_aliases: list[str] = []
+        for name in effective_chainloads:
+            key = name.lower()
+            digest = prepared_digests.get(key)
+            if key not in prepared_digests:
+                try:
+                    digest = _dtml_file_digest(game_dir, PurePosixPath(name))
+                except (OSError, ValueError):
+                    digest = None
+            if digest == _DTML_240_DLL_SHA256:
+                dtml_aliases.append(name)
+        if len(dtml_aliases) > 1:
+            raise ValueError(f"DTML 2.4.0 would load twice. Enable one of {', '.join(dtml_aliases)} before applying.")
+        if dtml_aliases:
+            build_issue = _dtml_startup_build_issue(exe_hash)
+            if build_issue is not None:
+                warnings.append(f"{build_issue.title}. {build_issue.detail}")
 
         # Namespace isolation: isolate native mod.json plugins in dt_mods/ whenever chainloading or
         # any external mods/-scanning launcher (modloader_dt.exe / DirtTownLauncher.exe) is present.
@@ -7408,7 +7550,6 @@ def deploy_to_steam(
             chainload_companion_plan = _plan_chainload_companions(
                 game_dir, adapters, reviewed_companions, previous_companions, protected_companions,
             )
-
         cleanup_profile = prev_profile_dir
         same_profile = cleanup_profile == effective_profile_dir
         expected_off_fmt = expected_official_format_for_build(active_build, steam_branch)
@@ -7713,6 +7854,10 @@ def deploy_to_steam(
         preserved_adapters = _remove_chainload_companions(game_dir, previous_companions, retained_companions, protected_companions)
         warnings.extend(f"Preserved chainload companion {name} because its ownership could not be verified."
                         for name in preserved_adapters)
+        if dtml_aliases:
+            updater_issue = _dtml_updater_issue(game_dir)
+            if updater_issue is not None:
+                warnings.append(f"{updater_issue.title}. {updater_issue.detail}")
 
         # 4. Deploy native plugins & shader packs (isolated in dt_mods/ when chainloading, else mods/).
         if prev_native_dir_name != native_dir_name:

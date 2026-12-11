@@ -100,6 +100,20 @@ before writing.
 - Duplicate self-host in `[chainload]` / `dt_chainload_version.dll` (`self_chainload_host` warning; automatically removed and synced out of GUI chainload preferences on Apply or Uninstall).
 - Coexisting unmanaged `winmm.dll`, `dxgi.dll`, `vrprobe.dll` (SDL3 VR shim), `modloader_dt.exe`, `DirtTownLauncher.exe` (overwrite warning unless `keep_installed_sideloader` is set), modified `data.pack` alongside a stock-pack-requiring sideloader, unmanaged `mods/*` folders, and refused saves Dirt Town moved to `<profile>/backup/` (`refused_saves` warning with 1-click **Restore Save…** action).
 
+Health reads the next-launch chainload settings from `dt_mods.toml`, then
+applies any `dt_mods.ingame.toml` choices that match the base file's SHA-256.
+It applies explicit disables before discovering `dt_chainload_*.dll` files.
+The deployment receipt still identifies library and preserved DLLs and
+retains the desktop's manual choices.
+
+For the reviewed DTML `2.4.0` SHA-256, Health distinguishes configured copies,
+parked files, a missing or changed recorded primary, and duplicate active
+sources. It checks the optional updater copy and identifies startup coverage
+using the actual game executable hash. Apply blocks duplicate reviewed copies
+before deploying and reports unverified startup coverage and missing or
+changed updater copies. These checks describe files and configuration.
+Runtime initialization and mod discovery are checked in the game logs.
+
 ### 5. Non-Destructive Multi-Kind Deployment, Namespace Isolation & Clean Uninstall
 - Acquires a non-blocking exclusive lock (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX) under `<data_dir>/loader.lock`.
 - Selects the stock depot manifest by the SHA-256 of `dirttown.exe` before deploying on a known build. Deployment verifies the executable, shaders, and core runtime binaries. A modified `data.pack` produces a compatibility notice. The optional `--skip-depot-verify` checks only `dirttown.exe`. Each enabled native package must separately support the executable digest. The cross-platform loader, all-in-one bundle, and Windows portable loader include every registered depot manifest.
