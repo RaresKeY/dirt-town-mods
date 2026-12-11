@@ -31,3 +31,28 @@ Two compounding runtime defects in `mods/engine-sounds/src/plugin_main.cpp` expl
 - [ ] **Live in-game verification on Public `27184849` and Staging `27290801`.**
   - Reproduce with the reported package and verify the fixed build on Public `27184849` and Staging `27290801`, starting with Engine Sounds alone. Compare the same supported stock vehicle across Off, Blend, and Replace from a cold start, across window resize/fullscreen transitions, and during live mode switches. Record the vehicle, game and loader builds, platform, enabled mods, bank state, stream results, and whether replacement audio reaches the output. Repeat with Vehicle Framework enabled if the standalone run differs from the report.
   - Verify audible replacement at idle and under throttle in cab and exterior views, stock fallback during a delayed or failed bank load and a stream failure, and clean recovery when replacement output becomes available. Cover Blend and Off in the same run.
+
+## 5. Bundled audio storage
+
+The Windows All-in-One ZIP exceeds 65 MiB even with every WAV removed.
+[v0.6.5 release](https://github.com/RaresKeY/dirt-town-mods/releases/tag/v0.6.5)
+
+In an offline check, all 209 shipped Engine Sounds WAVs were encoded
+with FLAC level 8, with padding and seek tables disabled. Every decoded
+48 kHz mono PCM16 sample matched the original, for a total of 36,017,060
+decoded bytes.
+
+| Quantity | Bytes | MiB |
+|---|---:|---:|
+| Released Windows All-in-One ZIP | 194,180,044 | 185.18 |
+| Compressed member data excluding all 321 WAVs | 144,260,661 | 137.58 |
+| Current Engine Sounds WAV members (ZIP-compressed) | 33,588,541 | 32.03 |
+| Engine Sounds FLAC members with ZIP Deflate level 9 | 13,675,927 | 13.04 |
+| Projected savings from the audio payload swap | 19,912,614 | 18.99 |
+| Projected ZIP before decoder and packaging changes | 174,267,430 | 166.19 |
+
+The current reader opens individual PCM16 WAV files on the bank worker.
+Any compressed bank implementation needs to decode and validate those
+clips before publishing readiness, preserve sample counts and the custom
+WAV registration path, and keep decoded PCM available to the mixer.
+Native decode latency and live playback remain unverified.
