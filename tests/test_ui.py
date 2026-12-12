@@ -176,6 +176,24 @@ def _make_loadout_recovery_fixture(root: Path) -> tuple[Path, Path, Path, Path, 
     return kit, game, profile, data, digest
 
 
+class TestUIScale(unittest.TestCase):
+    def test_shared_preference_rejects_invalid_values(self):
+        import theme
+
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td)
+            self.assertEqual(theme.load_ui_scale(data), 100)
+            for raw in (b"", b"0", b"110", b"1.5", b"2000", b"-125", b"125\xff", b"175" + b" " * 100):
+                (data / "ui-scale.txt").write_bytes(raw)
+                self.assertEqual(theme.load_ui_scale(data), 100)
+            for value in (100, 125, 150, 175, 200):
+                theme.save_ui_scale(data, value)
+                self.assertEqual(theme.load_ui_scale(data), value)
+            with self.assertRaises(ValueError):
+                theme.save_ui_scale(data, 250)
+            self.assertEqual(theme.load_ui_scale(data), 200)
+
+
 class TestQtUI(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -192,6 +210,32 @@ class TestQtUI(unittest.TestCase):
         with patch("steam.discover", return_value=[game_dir] if game_dir else []):
             win = ui.Window(kit_dir, data_dir, LOADER_DIR)
         return win
+
+    def test_qt_scale_applies_once_at_startup(self):
+        import theme
+        import ui
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, QT_SCALE_FACTOR="1.25"):
+            data = Path(td)
+            win = self._new_window(data / "kit", data)
+            try:
+                self.assertEqual(win.scale_combo.currentText(), "UI scale 100%")
+                win.scale_combo.setCurrentIndex(2)
+                win.scale_combo.activated.emit(2)
+                self.assertEqual(theme.load_ui_scale(data), 150)
+                self.assertEqual(os.environ["QT_SCALE_FACTOR"], "1.25")
+            finally:
+                win.close()
+            with patch.object(ui, "QApplication", side_effect=lambda _: os.environ.get("QT_SCALE_FACTOR")):
+                self.assertEqual(ui._create_application(data), "1.5")
+                self.assertEqual(os.environ["QT_SCALE_FACTOR"], "1.25")
+                theme.save_ui_scale(data, 100)
+                self.assertEqual(ui._create_application(data), "1.25")
+                del os.environ["QT_SCALE_FACTOR"]
+                self.assertIsNone(ui._create_application(data))
+                theme.save_ui_scale(data, 200)
+                self.assertEqual(ui._create_application(data), "2.0")
+                self.assertNotIn("QT_SCALE_FACTOR", os.environ)
 
     def test_qt_stages_local_mod_sources_unchecked(self):
         from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
@@ -1669,6 +1713,36 @@ class TestQtUI(unittest.TestCase):
 
 
 class TestTkUI(unittest.TestCase):
+    def test_tk_scale_uses_native_dpi_once(self):
+        import tkinter as tk
+        import theme
+        import ui_tk
+
+        try:
+            window = tk.Tk()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+        self.addCleanup(window.destroy)
+        window.withdraw()
+        window.tk.call("tk", "scaling", 2.0)
+        native = float(window.tk.call("tk", "scaling"))
+        with tempfile.TemporaryDirectory() as td, patch("steam.discover", return_value=[]), \
+                patch.object(window, "maxsize", return_value=(3840, 2160)):
+            data = Path(td)
+            theme.save_ui_scale(data, 150)
+            app = ui_tk.TkLoaderApp(window, data / "kit", data, LOADER_DIR)
+            self.assertEqual(app.scale_var.get(), "UI scale 150%")
+            self.assertAlmostEqual(app.scale, native * 72 / 96 * 1.5)
+            applied = float(window.tk.call("tk", "scaling"))
+            self.assertAlmostEqual(applied, native * 1.5, delta=0.03)
+            app.scale_menu["menu"].invoke(0)
+            self.assertEqual(theme.load_ui_scale(data), 100)
+            self.assertEqual(float(window.tk.call("tk", "scaling")), applied)
+            ui_tk._configure_scale(window, 150)
+            self.assertEqual(float(window.tk.call("tk", "scaling")), applied)
+            ui_tk._configure_scale(window, 100)
+            self.assertAlmostEqual(float(window.tk.call("tk", "scaling")), native, delta=0.03)
+
     def test_tk_stages_local_mod_sources_unchecked(self):
         import tkinter as tk
         import ui_tk

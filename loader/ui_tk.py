@@ -113,6 +113,7 @@ except ImportError:  # pragma: no cover - optional while packs.py merges
     _PACKS_AVAILABLE = False
 import steam
 from verify import verify_win64_dll
+from theme import UI_SCALES, load_ui_scale, save_ui_scale
 from theme import KIND_BADGE_COLORS, MP_BADGE_COLORS, MP_SUMMARY_COLORS
 from ui_pack_tk import (
     ALL_IN_ONE_BUNDLE_URL,
@@ -165,6 +166,27 @@ def _enable_windows_dpi() -> None:
             ctypes.windll.user32.SetProcessDPIAware()  # type: ignore[attr-defined]
         except Exception:
             pass
+
+
+def _configure_scale(root: tk.Tk, percent: int) -> float:
+    # Tk scales point fonts, but pixel dimensions need the same factor separately.
+    if not hasattr(root, "_loader_native_dpi"):
+        root._loader_native_dpi = float(root.tk.call("tk", "scaling"))
+    native = root._loader_native_dpi
+    factor = native * 72 / 96
+    if abs(factor - 1.0) < 0.05:
+        factor = 1.0
+    max_width, max_height = root.maxsize()
+    zoom = min(percent / 100, max(1.0, min(max_width / 970, max_height / 620) / factor))
+    if zoom != 1.0 or hasattr(root, "_loader_scale"):
+        root.tk.call("tk", "scaling", native * zoom)
+    return factor * zoom
+
+
+def _window_size(win: tk.Tk | tk.Toplevel, width: int, height: int) -> None:
+    scale = getattr(win._root(), "_loader_scale", 1.0)
+    max_width, max_height = win.maxsize()
+    win.geometry(f"{min(round(width * scale), max_width)}x{min(round(height * scale), max_height)}")
 
 
 def _open_folder_native(folder: Path) -> None:
@@ -756,7 +778,7 @@ class TkMediaLightbox:
 
         self.win = tk.Toplevel(parent)
         self.win.title(f"{title} — Media Viewer")
-        self.win.geometry("1000x660")
+        _window_size(self.win, 1000, 660)
         self.win.minsize(640, 440)
         self.win.configure(bg="#121212")
         self.win.transient(parent)
@@ -935,7 +957,7 @@ class _TkMediaShowcase(tk.Frame):
         self.pair_bar = tk.Frame(self.body, bg=SURFACE)
 
         # Compact 16:9 stage (176px height matching ~310px media column cleanly)
-        self.stage_frame = tk.Frame(self.body, bg=SURFACE, height=176)
+        self.stage_frame = tk.Frame(self.body, bg=SURFACE, height=round(176 * getattr(root_win, "_loader_scale", 1.0)))
         self.stage_frame.pack(fill="x")
         self.stage_frame.pack_propagate(False)
 
@@ -1214,7 +1236,7 @@ class TkConfigEditorDialog:
 
         self.win = tk.Toplevel(parent)
         self.win.title(f"Edit Config — {mod.name}")
-        self.win.geometry("680x460")
+        _window_size(self.win, 680, 460)
         self.win.minsize(480, 320)
         self.win.configure(bg=BG)
         self.win.transient(parent)
@@ -1348,7 +1370,7 @@ class TkMapEditBackupsDialog:
         self.win.title("Map Edit Backups")
         self.win.transient(parent)
         self.win.configure(bg=BG, padx=14, pady=12)
-        self.win.geometry("650x390")
+        _window_size(self.win, 650, 390)
         self.win.minsize(410, 246)
 
         listing = tk.Frame(self.win, bg=BG)
@@ -1467,7 +1489,7 @@ class TkSavesBackupsDialog:
 
         self.win = tk.Toplevel(parent)
         self.win.title("Dirt Town Saves & Backups")
-        self.win.geometry("680x470")
+        _window_size(self.win, 680, 470)
         self.win.minsize(520, 360)
         self.win.configure(bg=BG)
         self.win.transient(parent)
@@ -1877,7 +1899,7 @@ class TkTrustWarningDialog:
 
         # Measure wrapped copy at the opening width. The footer keeps its space
         # if the monitor or a manual resize makes the viewport shorter.
-        width = 560
+        width = min(round(560 * getattr(parent, "_loader_scale", 1.0)), self.win.maxsize()[0])
         self.win.update_idletasks()
         fit_content(width - 32 - scrollbar.winfo_reqwidth())
         self.win.update_idletasks()
@@ -2020,22 +2042,35 @@ class TkLoaderApp:
         self._active_media_key: tuple[str, int] | None = None
 
         root.title("Dirt Town Native Mod Loader")
-        root.geometry("1120x780")
-        root.minsize(780, 580)
+        percent = load_ui_scale(data_dir)
+        self.scale = root._loader_scale = _configure_scale(root, percent)
+        _window_size(root, 1120, 780)
+        root.minsize(min(round(780 * self.scale), root.maxsize()[0]),
+                     min(round(580 * self.scale), root.maxsize()[1]))
         root.configure(bg=BG)
 
         header = tk.Frame(root, bg=HEADER, padx=14, pady=10)
         header.pack(fill="x")
         tk.Label(header, text="Dirt Town Native Mod Loader", bg=HEADER, fg=FG, font=(UI_FONT, 11, "bold")).pack(side="left")
+        self.scale_var = tk.StringVar(value=f"UI scale {percent}%")
+        self.scale_menu = tk.OptionMenu(
+            header, self.scale_var, *(f"UI scale {value}%" for value in UI_SCALES), command=self._save_ui_scale,
+        )
+        self.scale_menu.configure(
+            bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG, relief="flat",
+            highlightthickness=0, font=(UI_FONT, 8), padx=6, pady=2,
+        )
+        self.scale_menu["menu"].configure(bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG)
+        self.scale_menu.pack(side="right", padx=(12, 0))
+        _TkTooltip(self.scale_menu, "Change the interface scale on the next loader start")
         self.header_meta_var = tk.StringVar(value=f"Runtime Host ABI v1 · Build {steam.BUILD}")
         tk.Label(header, textvariable=self.header_meta_var, bg=HEADER, fg=MUTED, font=(UI_FONT, 9)).pack(side="right")
         tk.Frame(root, bg=BORDER, height=1).pack(fill="x")
 
         body = tk.Frame(root, bg=BG)
-        body.pack(fill="both", expand=True)
 
         # Left Sidebar
-        left = tk.Frame(body, bg=BG, width=320, padx=10, pady=10)
+        left = tk.Frame(body, bg=BG, width=round(320 * self.scale), padx=10, pady=10)
         left.pack(side="left", fill="y")
         left.pack_propagate(False)
         mod_hdr = tk.Frame(left, bg=BG)
@@ -2181,7 +2216,7 @@ class TkLoaderApp:
             font=(UI_FONT, 9),
             justify="left",
             anchor="w",
-            wraplength=280,
+            wraplength=round(280 * self.scale),
         )
         self._empty_filter_lbl.pack(fill="x", pady=(0, 6))
         self._clear_filters_btn = tk.Button(
@@ -2210,7 +2245,7 @@ class TkLoaderApp:
         self.mp_summary_var = tk.StringVar(value="")
         self.mp_summary_lbl = tk.Label(
             self.mp_summary_frame, textvariable=self.mp_summary_var, bg=BG, fg=MUTED,
-            font=(UI_FONT, 8), justify="left", anchor="w", wraplength=286,
+            font=(UI_FONT, 8), justify="left", anchor="w", wraplength=round(286 * self.scale),
         )
         self.mp_summary_lbl.pack(fill="x")
         self._mp_summary_tip = _TkTooltip(self.mp_summary_frame)
@@ -2575,8 +2610,8 @@ class TkLoaderApp:
         )
         self.log.pack(fill="both", expand=True)
 
-        right_paned.add(right_wrap, minsize=220, height=415)
-        right_paned.add(install_wrap, minsize=185, height=240)
+        right_paned.add(right_wrap, minsize=round(220 * self.scale), height=round(415 * self.scale))
+        right_paned.add(install_wrap, minsize=round(185 * self.scale), height=round(240 * self.scale))
 
         def _sync_wrap(event) -> None:
             total_w = max(240, event.width - 36)
@@ -2589,9 +2624,7 @@ class TkLoaderApp:
 
         self._right.bind("<Configure>", _sync_wrap, add="+")
 
-        tk.Frame(root, bg=BORDER, height=1).pack(fill="x")
         footer = tk.Frame(root, bg=FOOTER, padx=12, pady=8)
-        footer.pack(fill="x")
         self.uninstall_btn = tk.Button(
             footer, text="Uninstall (Vanilla)", bg=FOOTER, fg="#b5b5b5", activebackground="#342121", activeforeground="#f0a19c",
             font=(UI_FONT, 9), relief="flat", highlightthickness=0,
@@ -2622,10 +2655,14 @@ class TkLoaderApp:
         )
         self.apply_btn.pack(side="right")
 
-        tk.Frame(root, bg="#262626", height=1).pack(fill="x")
         self.status_var = tk.StringVar(value="Ready.")
         self.status_lbl = tk.Label(root, textvariable=self.status_var, bg="#161616", fg=MUTED, font=(UI_FONT, 9), anchor="w", padx=14, pady=6)
-        self.status_lbl.pack(fill="x")
+        # Allocate the actions first so a tall inspector cannot push them off screen.
+        self.status_lbl.pack(side="bottom", fill="x")
+        tk.Frame(root, bg="#262626", height=1).pack(side="bottom", fill="x")
+        footer.pack(side="bottom", fill="x")
+        tk.Frame(root, bg=BORDER, height=1).pack(side="bottom", fill="x")
+        body.pack(fill="both", expand=True)
 
         self.refresh_profiles()
         self.reload_mods(restore_ingame=True)
@@ -2707,6 +2744,16 @@ class TkLoaderApp:
             w.bind("<MouseWheel>", self._on_mods_mousewheel, add="+")
             w.bind("<Button-4>", self._on_mods_mousewheel, add="+")
             w.bind("<Button-5>", self._on_mods_mousewheel, add="+")
+
+    def _save_ui_scale(self, label: str) -> None:
+        percent = int(label.removeprefix("UI scale ").removesuffix("%"))
+        try:
+            save_ui_scale(self.data_dir, percent)
+        except OSError as error:
+            self.scale_var.set(f"UI scale {load_ui_scale(self.data_dir)}%")
+            self._set_status_msg(f"Could not save UI scale. {error}", "error")
+            return
+        self._set_status_msg(f"Reopen the loader to use {percent}% UI scale.", "ok")
 
     def _load_prefs(self) -> dict:
         if self.prefs_path.is_file():
@@ -3144,7 +3191,7 @@ class TkLoaderApp:
             return
         cur_w = self.banner_canvas.winfo_width()
         w = max(240, cur_w if cur_w > 20 else 380)
-        target_h = max(76, min(114, int(round(w * 372.0 / 1300.0))))
+        target_h = max(76, min(round(114 * self.scale), int(round(w * 372.0 / 1300.0))))
         if (self._active_banner_path, w, target_h) == self._last_banner_render_key and self._banner_photo is not None:
             return
         if self._banner_resize_after_id is not None:
@@ -3160,7 +3207,7 @@ class TkLoaderApp:
             return
         cur_w = self.banner_canvas.winfo_width()
         w = max(240, cur_w if cur_w > 20 else 380)
-        target_h = max(76, min(114, int(round(w * 372.0 / 1300.0))))
+        target_h = max(76, min(round(114 * self.scale), int(round(w * 372.0 / 1300.0))))
         render_key = (self._active_banner_path, w, target_h)
         if render_key == self._last_banner_render_key and self._banner_photo is not None:
             return
@@ -3214,7 +3261,7 @@ class TkLoaderApp:
         self.media_showcase.pack_forget()
         if self.media_showcase.set_media(title, media):
             self._hero_vrule.pack(side="left", fill="y", padx=(12, 12))
-            self.media_showcase.configure(width=310)
+            self.media_showcase.configure(width=round(310 * self.scale))
             self.media_showcase.pack(side="left", fill="y", anchor="n")
 
         banner_path = media.banner if media is not None else None
@@ -4447,7 +4494,7 @@ class TkLoaderApp:
 
         win = tk.Toplevel(self.root)
         win.title("Archived Mods")
-        win.geometry("590x320")
+        _window_size(win, 590, 320)
         win.minsize(390, 220)
         win.transient(self.root)
         win.configure(bg=BG)
@@ -4523,7 +4570,7 @@ class TkLoaderApp:
     def create_mod_inbox_dialog(self) -> tuple[tk.Toplevel, tk.StringVar]:
         picker = tk.Toplevel(self.root)
         picker.title("Mod Inbox")
-        picker.geometry("590x350")
+        _window_size(picker, 590, 350)
         picker.minsize(390, 220)
         picker.transient(self.root)
         picker.configure(bg=BG, padx=14, pady=12)
@@ -5004,7 +5051,7 @@ class TkLoaderApp:
         dialog.title("Update Preview")
         dialog.transient(self.root)
         dialog.configure(bg=BG, padx=14, pady=12)
-        dialog.geometry("700x460")
+        _window_size(dialog, 700, 460)
         dialog.minsize(420, 300)
         tk.Label(
             dialog, text="Read-only comparison of available updates.",
@@ -5108,7 +5155,7 @@ class TkLoaderApp:
     def _confirm_loadout_recovery(self, report: str, can_stage: bool) -> bool:
         dialog = tk.Toplevel(self.root)
         dialog.title("Review Last Applied Loadout")
-        dialog.geometry("660x440")
+        _window_size(dialog, 660, 440)
         dialog.minsize(420, 260)
         dialog.transient(self.root)
         dialog.configure(bg=BG, padx=14, pady=12)
@@ -5351,7 +5398,7 @@ class TkLoaderApp:
 
         dialog = tk.Toplevel(self.root)
         dialog.title("Storage Locations")
-        dialog.geometry("680x460")
+        _window_size(dialog, 680, 460)
         dialog.minsize(380, 240)
         dialog.transient(self.root)
         dialog.configure(bg=BG, padx=14, pady=12)

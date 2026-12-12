@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 import json
+import os
 from pathlib import Path
 import queue
 import sys
@@ -149,6 +150,7 @@ from saves import SAVE_BACKUP_DIR_NAME, format_bytes
 import library
 import steam
 from verify import verify_win64_dll
+from theme import UI_SCALES, load_ui_scale, save_ui_scale
 from theme import KIND_BADGE_COLORS, MP_BADGE_COLORS, MP_SUMMARY_COLORS, STYLE
 from ui_pack_qt import (
     ALL_IN_ONE_BUNDLE_URL,
@@ -2407,6 +2409,13 @@ class Window(QMainWindow):
         hl.addStretch()
         self.header_meta_lbl = QLabel(f"Runtime Host ABI v1 · Build {steam.BUILD}", objectName="headerMeta")
         hl.addWidget(self.header_meta_lbl)
+        self.scale_combo = _ChevronComboBox(objectName="profileCombo")
+        self.scale_combo.setAccessibleName("UI scale")
+        self.scale_combo.setToolTip("Change the interface scale on the next loader start")
+        self.scale_combo.addItems([f"UI scale {percent}%" for percent in UI_SCALES])
+        self.scale_combo.setCurrentIndex(UI_SCALES.index(load_ui_scale(data_dir)))
+        self.scale_combo.activated.connect(self._save_ui_scale)
+        hl.addWidget(self.scale_combo)
         frame.addWidget(header)
 
         # Integrated 2-Pane Body Splitter
@@ -3058,7 +3067,20 @@ class Window(QMainWindow):
         self.status = QLabel("Ready.", objectName="message")
         self.status.setWordWrap(True)
         frame.addWidget(self.status)
-        self.setCentralWidget(root)
+        available = self.screen().availableGeometry()
+        if self.scale_combo.currentIndex() > 0 and (available.width() < 1000 or available.height() < 640):
+            # Keep the scale selector and footer reachable after moving to a smaller display.
+            hl.insertWidget(0, self.scale_combo)
+            viewport = QScrollArea()
+            viewport.setFrameShape(QFrame.Shape.NoFrame)
+            viewport.setWidgetResizable(True)
+            root.setMinimumSize(1000, 640)
+            viewport.setWidget(root)
+            self.setMinimumSize(300, 240)
+            self.setCentralWidget(viewport)
+            self.resize(min(1120, available.width()), min(780, available.height()))
+        else:
+            self.setCentralWidget(root)
 
         self.mod_list.currentRowChanged.connect(self.on_select_mod)
         self.mod_list.itemChanged.connect(self.on_checks_changed)
@@ -3085,6 +3107,16 @@ class Window(QMainWindow):
         self._initial_refresh_pending = False
         self._deferred_media_pending = False
         super().closeEvent(event)
+
+    def _save_ui_scale(self, index: int) -> None:
+        percent = UI_SCALES[index]
+        try:
+            save_ui_scale(self.data_dir, percent)
+        except OSError as error:
+            self.scale_combo.setCurrentIndex(UI_SCALES.index(load_ui_scale(self.data_dir)))
+            self._set_status_msg(f"Could not save UI scale. {error}", "error")
+            return
+        self._set_status_msg(f"Reopen the loader to use {percent}% UI scale.", "ok")
 
     def _apply_advanced_visibility(self) -> None:
         self.advanced_box.setVisible(self._advanced_expanded)
@@ -5816,13 +5848,30 @@ class Window(QMainWindow):
             self._set_status_msg(f"Launch failed: {err}", "error")
 
 
+def _create_application(data_dir: Path) -> QApplication:
+    # Qt samples the global scale at startup and already handles per-monitor DPI.
+    # Restore the environment so Steam and other child processes never inherit our zoom.
+    percent = load_ui_scale(data_dir)
+    if percent == 100:
+        return QApplication([])
+    previous = os.environ.get("QT_SCALE_FACTOR")
+    os.environ["QT_SCALE_FACTOR"] = str(percent / 100)
+    try:
+        return QApplication([])
+    finally:
+        if previous is None:
+            os.environ.pop("QT_SCALE_FACTOR", None)
+        else:
+            os.environ["QT_SCALE_FACTOR"] = previous
+
+
 def run(
     kit_dir: Path,
     data_dir: Path,
     loader_dir: Path,
     initial_paths: list[Path] | None = None,
 ) -> int:
-    app = QApplication([])
+    app = _create_application(data_dir)
     app.setStyle(_LoaderStyle())
     app.setApplicationName("Dirt Town Native Mod Loader")
     win = Window(

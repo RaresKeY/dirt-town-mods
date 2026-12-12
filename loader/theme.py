@@ -1,5 +1,32 @@
 """Charcoal integrated panes adapted from the user's default UI references."""
 
+from pathlib import Path
+
+from core import atomic_write
+
+
+UI_SCALES = (100, 125, 150, 175, 200)
+
+
+def load_ui_scale(data_dir: Path) -> int:
+    try:
+        with (data_dir / "ui-scale.txt").open("rb") as stream:
+            value = stream.read(16)
+        if len(value) < 16 and value.strip().isdigit():
+            percent = int(value)
+            if percent in UI_SCALES:
+                return percent
+    except OSError:
+        pass
+    return 100
+
+
+def save_ui_scale(data_dir: Path, percent: int) -> None:
+    if percent not in UI_SCALES:
+        raise ValueError("Unsupported interface scale")
+    atomic_write(data_dir / "ui-scale.txt", f"{percent}\n".encode("ascii"))
+
+
 COLORS = {
     'background': '#181818',
     'surface': '#1e1e1e',
