@@ -318,6 +318,13 @@ The check uses DLL bytes so changing the manifest version cannot bypass
 it. Update the affected package or deselect it and its hard dependents.
 The [runtime](runtime-host.md#avatar-crash-checks) checks manual installs too.
 
+On both expanded-avatar builds, Health checks the standard first-party
+DLL locations under `mods/` and `dt_mods/` even for manual installs.
+It reports matching crash-prone files and recommends updates for older
+multiplayer, glider and engine audio builds. Installed files can be
+disabled. Recommendations leave the selected loadout intact. For sessions
+above four players, check the host and every joining computer separately.
+
 When the desktop Apply would omit mods, confirm the reduced selection or
 cancel. CLI Apply uses this behavior when passed `--compatible-only`. Apply
 stops if no mod qualifies and no explicit chainload is selected. Omitted

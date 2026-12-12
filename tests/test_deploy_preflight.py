@@ -233,6 +233,25 @@ class TestDeployPreflight(unittest.TestCase):
             self.assertIn("outside the mod.toml game list", " ".join(result["warnings"]))
             self.assertIn("community_game", {i.code for i in self._inspect_game().health_issues})
 
+    def test_installed_advice_covers_unmanaged_and_isolated_dlls_by_hash(self) -> None:
+        old = self._native("multiplayer-optimizations")
+        data = old.plugin_dll.read_bytes()
+        regular = _write(self.game, "mods/qh400-helicopter/qh400_heli.dll", b"unsafe")
+        other = _write(self.game, "dt_mods/multiplayer-optimizations/multiplayer_optimizations.dll", data)
+        with patch.dict(core._RELEASE_ADVICE, {len(data): (sha256_bytes(data), "Update all peers")}), \
+             patch.dict(core._AVATAR_CRASH_DLLS, {6: sha256_bytes(b"unsafe")}):
+            self.assertEqual(core._installed_plugin_advice(self.game, core.STOCK_EXE_SHA256), [])
+            with patch.object(core, "_EXPANDED_AVATAR_EXES", {self.stock_sha}):
+                issues = {i.code for i in self._inspect_game().health_issues}
+                self.assertTrue({"installed_avatar_crash", "installed_plugin_update"} <= issues)
+                row = core.mod_build_compatibility([old], self.stock_sha, "27290801", None)[0]
+                self.assertEqual(row.status, "Supported")
+                self.assertIn("Update all peers", row.detail)
+                self.assertFalse(row.excluded)
+                regular.write_bytes(b"newdll")
+                other.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+                self.assertEqual(core._installed_plugin_advice(self.game, self.stock_sha), [])
+
     def test_hybrid_rechecks_disabled_and_changed_payloads(self) -> None:
         package = self._hybrid("machine")
         def preview():

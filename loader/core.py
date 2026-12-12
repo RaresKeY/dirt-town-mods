@@ -130,6 +130,25 @@ _AVATAR_CRASH_DLLS = {
 }
 _AVATAR_UPDATE = "Update this plugin before playing. This DLL can crash during avatar or terrain updates on this build."
 
+_INSTALLED_PLUGIN_FILES = {
+    "qh400-helicopter": "qh400_heli.dll",
+    "vehicle-framework": "vehicle_framework.dll",
+    "ridge10-glider": "ridge10_glider.dll",
+    "multiplayer-optimizations": "multiplayer_optimizations.dll",
+    "engine-sounds": "engine_sounds.dll",
+}
+_RELEASE_ADVICE = {
+    81408: ("5af48ebbd8f5ec1ac8fbf46bb35effae9b1745213f1666821395424b5f0bef6d",
+            "For 5–16 players, update Multiplayer Optimizations and enable Core Optimizations on the host "
+            "and every client. This build lacks the expanded client slot checks."),
+    214528: ("77bbf5e359c569073ab4fb43319409ab23af4e59eb99083182e08e108ac1ad40",
+             "Update RIDGE 10 to detect Jump and show the deploy prompt on this build."),
+    215040: ("4aea14097481c33b13d33f9d84e9ca712e070fe537db54f2d801132f74b81baf",
+             "Update Engine Sounds for the stock audio fallback when replacement audio is unavailable."),
+    246272: ("fb689a5ad23137867f849a8641fba43d7c34570c27297b3a5429db8de5d22e97",
+             "Update Engine Sounds for bank worker recovery and synchronized playback readiness."),
+}
+
 _DTML_240_DLL_SHA256 = "4a2563fe027e668fec244db45d37be26f2847be96d38b2cd0392b3ca8ff88898"
 _DTML_STARTUP_VERIFIED_BUILD = "27290801"
 _DTML_COMPANION_ROOT = PurePosixPath("mods/mod_loader")
@@ -4520,6 +4539,29 @@ def _latest_added_mods(old: dict[str, Any], enabled_ids: list[str], profile_dir:
     return None
 
 
+def _installed_plugin_advice(game: Path, exe_sha: str) -> list[GameHealthIssue]:
+    if exe_sha not in _EXPANDED_AVATAR_EXES:
+        return []
+    issues = []
+    for folder in ("mods", NATIVE_ISOLATED_MODS_DIR):
+        for mod_id, filename in _INSTALLED_PLUGIN_FILES.items():
+            rel = PurePosixPath(folder, mod_id, filename)
+            try:
+                size = _chainload_companion_source_info(game, rel).st_size
+                if size not in _AVATAR_CRASH_DLLS and size not in _RELEASE_ADVICE:
+                    continue
+                digest = _file_digest(game / rel)
+            except (OSError, ValueError):
+                continue
+            if digest == _AVATAR_CRASH_DLLS.get(size):
+                issues.append(GameHealthIssue("warn", "installed_avatar_crash",
+                                              f"Crash-prone {mod_id} installed", f"{rel} · {_AVATAR_UPDATE}"))
+            elif size in _RELEASE_ADVICE and digest == _RELEASE_ADVICE[size][0]:
+                issues.append(GameHealthIssue("warn", "installed_plugin_update",
+                                              f"Update available for {mod_id}", f"{rel} · {_RELEASE_ADVICE[size][1]}"))
+    return issues
+
+
 def _dtml_file_digest(game_dir: Path, relative: PurePosixPath) -> str | None:
     if _chainload_destination_info(game_dir, relative) is None:
         return None
@@ -5091,6 +5133,7 @@ def inspect_game(
             ),
             action="import_foreign_version_dll",
         ))
+    health_issues.extend(_installed_plugin_advice(game_dir, exe_hash))
     health_issues.extend(_inspect_dtml_deployment(
         game_dir, meta, chainloads, disabled_cl, host_confirmed, installed_sha, exe_hash,
     ))
@@ -5890,6 +5933,10 @@ def mod_build_compatibility(
                 status, detail = "Supported", f"The package matches official format {expected_format}."
         else:
             status, detail = "Unverified", "The package has no executable compatibility check."
+        if status == "Supported" and exe_sha in _EXPANDED_AVATAR_EXES and mod.plugin_dll:
+            advice = _RELEASE_ADVICE.get(mod.plugin_dll.stat().st_size)
+            if advice and _file_digest(mod.plugin_dll) == advice[0]:
+                detail = "Update recommended. " + advice[1]
         results[mod.id] = ModBuildCompatibility(mod.id, mod.name, status, detail)
 
     excluded = {result.mod_id for result in results.values() if result.excluded}
