@@ -94,6 +94,12 @@
   matching progress and keeps the active save when the loadout can share it.
   Verify repeated in-game transitions and live Steam Cloud sync.
   [Save switching](specs/mod-loader.md#vanilla-and-modded-save-switching)
+- [ ] **Make the main portable download work on Windows and Linux.** Check
+  Steam launch, Apply and vehicle visibility from the same archive.
+  [Portable loader and Steam](specs/mod-loader.md#portable-loader-and-steam)
+- [ ] **Make the desktop loader readable at 4K.** Scale the entire interface
+  up to 200%, including the mod list and checkboxes.
+  [Desktop accessibility](specs/mod-loader.md#desktop-accessibility)
 - [ ] **Look into broader mod loader support.** Cover more package formats,
   existing installs, chainload removal, and provider-aware deployment of
   DTML and its mods.

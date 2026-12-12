@@ -402,6 +402,28 @@ refusing a loadout with no surviving mod or chainload.
 - [x] Add an author package checker for missing files, dependencies, and build
   compatibility gaps. [Package check](#package-check)
 
+### Portable loader and Steam
+
+- [ ] **Support Windows and Linux from the same portable ZIP on Nexus and
+  GitHub.** Reuse the existing Linux launcher and document its dependencies
+  alongside the bundled Windows runtime. Check both entry points after fresh
+  extraction and upgrade, including Linux extraction without executable bits.
+  Keep the separate Linux download available.
+- [ ] **Reproduce and fix Linux Apply and Launch via Steam failures.** Test
+  native and Flatpak Steam with default and secondary libraries. Verify the
+  selected game folder, Proton prefix, profile, deployed files and DLL
+  override. Compare launching from the loader with starting directly from
+  Steam. Confirm the host and selected mods load in game after restarting.
+  Surface which step failed and a recovery action in the UI and diagnostics.
+
+### Desktop accessibility
+
+- [ ] **Scale the full Qt and Tk interface.** Respect system scaling and
+  offer a saved override up to 200%. Include the left pane, fonts, checkboxes,
+  click targets, icons, spacing, dialogs and footer. Check keyboard focus,
+  scrolling and resizing at 1080p and 4K from 100% through 200% on Windows
+  and Linux. Keep Apply and diagnostic export reachable without clipping.
+
 ### Chainload import and removal
 
 The December 11 report describes a detected root `version.dll`, a disabled
@@ -470,6 +492,21 @@ Apply reads the current hybrid manifests again before selecting a format.
 A disabled root skips the profile copy, including on a previously active
 install. A missing manifest stops the transaction and an unsupported format
 is skipped. An official payload only establishes that content route.
+
+- [ ] **Reproduce and fix missing vehicles and the missing F10 menu on
+  Linux.** Identify the reported D11 dozer archive and version before
+  assigning a loader. Collect the game build, Steam branch, loader versions
+  and desktop **Export diagnostics…** ZIP. Check a second affected vehicle
+  and compare with Windows on the same build.
+- [ ] **Test vehicle discovery across vanilla and modded installs.** Start
+  with a clean game and a game-format machine, then compare DTML alone,
+  DTML chainloaded by our host, and a mixed loadout with Vehicle Framework.
+  Check the active profile, companion files and loader logs. In a loaded
+  site, open F10 where supported and spawn each vehicle through its intended
+  menu. Verify stock and game-format machines remain available after Apply,
+  restart, disabling the other loader and returning to vanilla. Fix missing
+  or duplicate entries and explain unmet requirements or a different spawn
+  menu in the loader.
 
 - [ ] **Verify DTML standalone and chainloaded on the exact executable.**
   With DTML `2.4.0` on `27290801`, the private startup comparison passed
