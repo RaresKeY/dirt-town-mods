@@ -59,11 +59,25 @@ static_assert(static_cast<uint8_t>(DeployDiagnostic::JumpAccepted) < 32u);
 struct DeployTrace {
     uint32_t seen = 0u;
 
-    bool first(DeployDiagnostic event) {
-        const uint32_t bit = 1u << static_cast<uint8_t>(event);
-        if ((seen & bit) != 0u) return false;
+    DeployDiagnostic pending[static_cast<uint8_t>(DeployDiagnostic::JumpAccepted) + 1u]{};
+    uint8_t count = 0u;
+
+    void record(DeployDiagnostic event) {
+        const uint8_t index = static_cast<uint8_t>(event);
+        if (index > static_cast<uint8_t>(DeployDiagnostic::JumpAccepted)) return;
+        const uint32_t bit = 1u << index;
+        if ((seen & bit) != 0u) return;
         seen |= bit;
-        return true;
+        pending[count++] = event;
+    }
+
+    // The animated title screen steps a Walker too. Only a gameplay render
+    // confirms that the pending events came from a playable world.
+    template <typename Emit>
+    void render(bool gameplay, Emit emit) {
+        if (!gameplay) seen = 0u;
+        else for (uint8_t i = 0u; i < count; ++i) emit(pending[i]);
+        count = 0u;
     }
 };
 

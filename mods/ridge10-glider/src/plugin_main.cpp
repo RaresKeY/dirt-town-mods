@@ -516,7 +516,10 @@ void host_log(uint32_t level, const char* msg) {
 }
 
 void trace_deploy(r10::DeployDiagnostic event) {
-    if (!g_cfg.deploy_diagnostics || !g_deploy_trace.first(event)) return;
+    if (g_cfg.deploy_diagnostics) g_deploy_trace.record(event);
+}
+
+void log_deploy(r10::DeployDiagnostic event) {
     using enum r10::DeployDiagnostic;
     const char* message = nullptr;
     switch (event) {
@@ -1636,6 +1639,7 @@ void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
 
 template <int SiteIdx>
 void WIN_ABI hook_imgui_render_site() {
+    if (g_cfg.deploy_diagnostics) g_deploy_trace.render(SiteIdx == 1, log_deploy);
     if constexpr (SiteIdx != 1) {
         if (g_in_gameplay || g_last_world != nullptr) {
             reset_world_session();

@@ -1402,16 +1402,17 @@ void on_mod_settings_ui(float row_height, void*) {
         dirty = true;
     }
 
+    const UiVec2 volume_start = g_ui_cursor();
     if (g_ui_paper_button("Vol -10%###eng_vdown", 0u, 0u, 0.85f, nullptr)) {
         g_pool.settings.master_gain = dt_eng::clampf(g_pool.settings.master_gain - 0.10f, 0.0f, 1.5f);
         dirty = true;
     }
     g_ui_same_line(0.0f, unit * 0.35f);
+    const UiVec2 volume_up = g_ui_cursor();
     if (g_ui_paper_button("Vol +10%###eng_vup", 0u, 0u, 0.85f, nullptr)) {
         g_pool.settings.master_gain = dt_eng::clampf(g_pool.settings.master_gain + 0.10f, 0.0f, 1.5f);
         dirty = true;
     }
-    g_ui_same_line(0.0f, unit * 0.65f);
     g_ui_label_buf[0] = '\0';
     cstr_append(g_ui_label_buf, sizeof(g_ui_label_buf), "Gain ");
     append_u32(g_ui_label_buf, sizeof(g_ui_label_buf), static_cast<uint32_t>(g_pool.settings.master_gain * 100.0f + 0.5f));
@@ -1421,11 +1422,10 @@ void on_mod_settings_ui(float row_height, void*) {
     append_u32(g_ui_label_buf, sizeof(g_ui_label_buf), g_pool.count_mixed_voices());
     cstr_append(g_ui_label_buf, sizeof(g_ui_label_buf), "/");
     append_u32(g_ui_label_buf, sizeof(g_ui_label_buf), g_pool.count_in_use_voices());
-    const UiVec2 lbl_pos = g_ui_cursor();
-    g_ui_draw_label(0, {lbl_pos.x, lbl_pos.y + unit * 0.25f}, g_ui_label_buf, 0.0f, 0);
-    if (g_ui_set_cursor) {
-        g_ui_set_cursor({lbl_pos.x, lbl_pos.y + line_h});
-    }
+    // The volume buttons have equal widths. Draw beside them without putting
+    // the next button back on this line in the stock layout.
+    const float label_x = volume_up.x + (volume_up.x - volume_start.x) + unit * 0.30f;
+    g_ui_draw_label(0, {label_x, volume_up.y + unit * 0.25f}, g_ui_label_buf, 0.0f, 0);
 
     // Compact LayerMixControls trims (cycle 100% -> 130% -> 60% -> 0% -> 100%)
     auto cycle_trim = [](float v) -> float {
@@ -1461,7 +1461,6 @@ void on_mod_settings_ui(float row_height, void*) {
         lm.cvt_gain = cycle_trim(lm.cvt_gain);
         lm_changed = true;
     }
-    g_ui_same_line(0.0f, unit * 0.35f);
     if (make_trim_btn("Whl ", lm.gravel_gain, "eng_lm_whl")) {
         lm.gravel_gain = cycle_trim(lm.gravel_gain);
         lm_changed = true;

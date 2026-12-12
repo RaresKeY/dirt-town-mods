@@ -19,6 +19,10 @@
 
 namespace dt_vf {
 
+constexpr bool show_vehicle_hud(bool paused, bool menu_open, bool station_open) {
+    return !paused && !menu_open && !station_open;
+}
+
 enum class VfHudBadgeTone : uint8_t {
     Muted  = 0u, // Off / inactive subtle ink
     Normal = 1u, // Standard paper ink

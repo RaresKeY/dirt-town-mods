@@ -5374,7 +5374,10 @@ inline constexpr uint32_t ui_abgr(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 2
 void draw_vf_hud() {
     if (!g_active_world || !g_ui_get_main_viewport || !g_ui_get_fg_drawlist
         || !g_ui_add_rect_filled || !g_ui_add_rect || !g_ui_add_text) return;
-    if (g_menu_open_flag && *g_menu_open_flag != 0u) return;
+    if (!dt_vf::show_vehicle_hud(g_last_paused, ui_or_menu_captures_keyboard(), g_forward_station_open_frame)) {
+        g_frame_hover_valid = false;
+        return;
+    }
     void* vp = g_ui_get_main_viewport();
     void* dl = vp ? g_ui_get_fg_drawlist(vp) : nullptr;
     if (!dl) return;
@@ -6996,7 +6999,7 @@ void on_mod_settings_ui(float row_height, void*) {
                 g_ui_same_line(0.0f, unit * 0.35f);
                 const char* tool_lbl = ((tv.pose.module_mask & 0x04u) != 0u)
                     ? "Tool: Bucket###vf_tool" : "Tool: Forks###vf_tool";
-                if (g_ui_paper_button(tool_lbl, 0u, 0u, 0.85f, "Cycles owned attachments bought in Trailer -> SHOP -> ATTACHMENTS.")) {
+                if (g_ui_paper_button(tool_lbl, 0u, 0u, 0.85f, "Cycle owned tools")) {
                     if (g_vf.cycle_owned_attachment(tv.instance_uid, pslot, true)) {
                         if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
                         set_toast(((tv.pose.module_mask & 0x04u) != 0u) ? "Equipped: Digging Bucket" : "Equipped: Pallet Forks");

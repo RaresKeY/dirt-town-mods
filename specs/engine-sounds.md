@@ -13,6 +13,11 @@ Standalone freestanding `client_only` Win64 plugin (`engine_sounds.dll`, priorit
 
 ### Mixer settings persistence
 
+The gain and voice counts sit beside the two volume buttons. Engine, turbo
+and CVT trims use a separate row. Wheel, track and one-shot trims share
+the next row with Reset Mix.
+
+
 The mixer uses its current values while the settings directory or file is
 unavailable. The settings panel makes edits available after a successful
 read or confirmed absence. A mixer service setter still takes effect

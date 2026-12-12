@@ -40,6 +40,8 @@ Committed specification for the standalone 16-player co-op non-vehicle player ha
 - For a deploy investigation, set `deploy_diagnostics = true` in the copied
   profile's `settings.ridge10_glider.toml` before launch. RIDGE 10 logs the first
   occurrence of each deployment marker per world in `dt_mod_loader.log`.
+  Events wait until the next gameplay render. Loading and title screens
+  discard their own events, even when the background scene steps a Walker.
   The markers show whether the stock input resolved to a Jump edge, whether
   the player reached the airborne readiness check, and what blocked or
   accepted a Jump. Diagnostics default to off.

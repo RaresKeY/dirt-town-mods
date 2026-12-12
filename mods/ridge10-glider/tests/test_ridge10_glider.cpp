@@ -173,12 +173,31 @@ void test_deploy_gate_diagnostics() {
     step(false, 0.3f, -2.0f, DeployGate::Ready, true);
 
     r10::DeployTrace trace{};
-    for (uint8_t event = 0; event <= static_cast<uint8_t>(r10::DeployDiagnostic::JumpAccepted); ++event) {
-        const auto diagnostic = static_cast<r10::DeployDiagnostic>(event);
-        EXPECT_TRUE(trace.first(diagnostic) && !trace.first(diagnostic));
+    using Event = r10::DeployDiagnostic;
+    uint32_t emitted = 0;
+    auto record = [&](Event event) {
+        EXPECT_TRUE(static_cast<uint32_t>(event) == emitted);
+        ++emitted;
+    };
+    for (int frame = 0; frame < 400; ++frame) {
+        trace.record(Event::WorldTick);
+        trace.record(Event::NotControllingWalker);
+        trace.render(false, record);
     }
-    trace = {};
-    EXPECT_TRUE(trace.first(r10::DeployDiagnostic::Ready));
+    EXPECT_TRUE(emitted == 0u);
+    for (int tick = 0; tick < 3; ++tick) {
+        for (uint8_t i = 0; i <= static_cast<uint8_t>(Event::JumpAccepted); ++i) {
+            trace.record(static_cast<Event>(i));
+            trace.record(static_cast<Event>(i));
+        }
+        trace.render(true, record);
+    }
+    EXPECT_TRUE(emitted == static_cast<uint32_t>(Event::JumpAccepted) + 1u);
+    trace.render(false, record);
+    emitted = 0;
+    trace.record(Event::WorldTick);
+    trace.render(true, record);
+    EXPECT_TRUE(emitted == 1u);
 }
 
 void test_on_foot_deploy_prompt_follows_gate() {

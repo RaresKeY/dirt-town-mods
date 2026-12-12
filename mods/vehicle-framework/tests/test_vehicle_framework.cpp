@@ -2799,6 +2799,10 @@ int main() {
         const auto m_bug = dt_vf::map_vehicle_controls(false, dt_vf::SkidControlLayout::ClassicKb, dt_vf::VehicleKbMouseRaw{}, pad);
         assert(m_bug.cam_stick_x > 0.50f && m_bug.handbrake == 1.0f);
 
+        for (unsigned int state = 0; state < 8; ++state) {
+            assert(dt_vf::show_vehicle_hud(state & 1u, state & 2u, state & 4u) == (state == 0u));
+        }
+
         // 28d. Vanilla Dozer Bottom-Left Status Card + Bottom-Right Controls Card (vf_hud.h)
         sv.op.boom_float = 1u;
         sv.op.auto_level = 1u;
