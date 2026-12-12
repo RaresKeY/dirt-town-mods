@@ -20,6 +20,18 @@ import core  # noqa: E402
 
 
 class TestVehicleAndAudioMods(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("clang++"), "Requires Linux Clang and ELF section GC")
+    def test_vehicle_terrain_cuts(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "test_terrain_cut"
+            subprocess.run([
+                "clang++", "-std=c++20", "-fdeclspec", "-Wno-ignored-attributes",
+                "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                f"-I{ROOT / 'sdk'}", str(ROOT / "mods/vehicle-framework/tests/test_terrain_cut.cpp"),
+                "-o", str(exe),
+            ], check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_engine_sounds_assets_are_48khz_mono_pcm16(self):
         mod_dir = ROOT / "mods" / "engine-sounds"
         meta = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))

@@ -35,6 +35,15 @@ When Engine Sounds is enabled, the host initializes it ahead of Vehicle Framewor
   - **Class-1 Baja 1-Seater Turbo Buggy (`dt_buggy_maverick`, `mods/baja-buggy/`)**: Canonical `+X` left / `+Y` up / `+Z` forward frame (`760 kg`, `0.365 m × 0.250 m` Baja 29" wheels default with `kGrainToolWheelCyl` GPU grain cylinders + stock truck tyre donor swap with `0.44 / 0.365` visual wheel scaling, `1.520 m` track, `2.220 m` wheelbase, `0.5585 rad` steer, 43-part / 46-chunk / `122,868`-tri `assets/buggy_1seater.qh4m` double-wishbone/coilover DAG with all 13 linkage parts animated + spinning rear CV half-shafts, `media/card.png` `480×200` card thumbnail, 1-seater center-drive cockpit with head-only 1st-person cab hide + declarative `SeatIkDef` hand-over-hand steering, timed shifter reach & forward brake IK, 4 cameras (`chase`, `cockpit`, `hood`, `rear`), live motorsport digital center dash overlay (`panel_mode=4` over `p0 ch42`, temporal MV `0x1002u`) + backlit `15.5 psi` BoostNorm & RPM needles, declarative `VehicleLightBankDef` with 2-state headlights & permanently mounted `p2 roof_lightbar` housing toggled independently via `B`/`LB+RB`, 24 animation channels, 3 chain hooks incl. 20 m front winch isolated from `p9 rear_tow_ring`, flush `Y=0` static-sag probes, self-contained 17-WAV `utv_turbo_i3` engine bank aligned to `1150..8100 RPM` / `15.5 psi` boost under `assets/audio/banks/utv_turbo_i3/`, and 12 spatial SFX WAVs).
   - **STRATA TX240 Tracked Rock Trencher (`dt_trencher_tx240`, `mods/tx240-trencher/`)**: 24-tonne hydrostatic crawler rock trencher with 47-part DAG, 4 `SplineLoopDef` belts, elevating cab, hardness-scaled tactile trenching, dual-channel tree felling, 15-emitter lighting bank, and `tx240_diesel_i6` engine bank; see [tx240-trencher.md](tx240-trencher.md).
 
+## Terrain protection
+
+The S70 bucket and TX240 chain share a per-cell protection check. A cut that
+crosses a 32 × 32 cell chunk boundary may remove material only on the unlocked
+side. The world terrain lock vetoes the entire cut. Builds `27314317`,
+`27290801` and `27267753` use 72-byte chunk entries with the protection flag
+at byte offset 48. Builds `27184849` and `27140130` use 64-byte entries with
+the flag at byte offset 44.
+
 ## Vehicle HUD visibility
 
 Pause, menus that capture keyboard input and the Forward Station suppress

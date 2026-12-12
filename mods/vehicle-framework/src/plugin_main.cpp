@@ -245,6 +245,8 @@ struct VehicleFrameworkBuildTable {
     uint32_t off_world_ground;
     uint32_t off_world_terrain_lock;
     uint32_t off_world_chunk_meta;
+    uint32_t chunk_meta_stride;
+    uint32_t off_chunk_protected;
     uint32_t ground_read_cell;
     uint32_t ground_write_cell;
     uint32_t world_on_ground_modified;
@@ -344,7 +346,8 @@ constexpr VehicleFrameworkBuildTable kBuild27314317 = {
     0x110D13Fu, 0xD15080u, 0x110D147u, 0xD17620u, 0x110E300u, 0xDDFA90u,
     0x110D328u, 0xC897E0u, 0xC8996Du, 0x5471E0u, 0x54A3F9u, 0x545C30u, 0xC899B7u,
     -0x5AC0, 0x129D770u, 0x16335F0u, 0x406CB0u,
-    0x3990u, 0x1632Au, 0x16408u, 0x84FCF0u, 0x866DB0u, 0x11AB830u, 0x1991190u, 0xCC2230u,
+    0x3990u, 0x1632Au, 0x16408u, 0x48u, 0x30u,
+    0x84FCF0u, 0x866DB0u, 0x11AB830u, 0x1991190u, 0xCC2230u,
     0x1BBD900u, 0x1BCF490u, 0x1758u,
     0x1110587u, 0x12F1A60u, 0x12EB8A0u, 0x12EB040u, 0x4A90u, 0x166B8u, 0x267A8u, 0x15B90u,
     0x403C20u, 0x1619D20u,
@@ -388,7 +391,8 @@ constexpr VehicleFrameworkBuildTable kBuild27290801 = {
     0x10FE4DDu, 0xD09780u, 0x10FE4E5u, 0xD0BD20u, 0x10FF680u, 0xDD2AF0u,
     0x10FE6C8u, 0xC7DA80u, 0xC7DC92u, 0x52CF60u, 0x530179u, 0x52B9B0u, 0xC7DCDCu,
     -0x143C0, 0x128EE70u, 0x1624CF0u, 0x3F81B0u,
-    0x3990u, 0x1630Au, 0x163E8u, 0x838BB0u, 0x84FC30u, 0x119CB30u, 0x1980A90u, 0xCB6930u,
+    0x3990u, 0x1630Au, 0x163E8u, 0x48u, 0x30u,
+    0x838BB0u, 0x84FC30u, 0x119CB30u, 0x1980A90u, 0xCB6930u,
     0x1BAD900u, 0x1BBF4D0u, 0x1738u,
     0x1101C02u, 0x12E3160u, 0x12DCFA0u, 0x12DC740u, 0x4A70u, 0x16698u, 0x26788u, 0x15B70u,
     0x3F5120u, 0x160B420u,
@@ -432,7 +436,8 @@ constexpr VehicleFrameworkBuildTable kBuild27267753 = {
     0x10C2CBFu, 0xCCF100u, 0x10C2CC7u, 0xCD1500u, 0x10C4140u, 0xD98070u,
     0x10C2EA8u, 0xC438C0u, 0xC43AD2u, 0x4F49A0u, 0x4F7B76u, 0x4F33F0u, 0xC43B1Cu,
     -0x53940, 0x124E670u, 0x15E5770u, 0x3C0EB0u,
-    0x3970u, 0x162EAu, 0x163C8u, 0x7FFAB0u, 0x816B30u, 0x1160870u, 0x1941DF0u, 0xC7C1F0u,
+    0x3970u, 0x162EAu, 0x163C8u, 0x48u, 0x30u,
+    0x7FFAB0u, 0x816B30u, 0x1160870u, 0x1941DF0u, 0xC7C1F0u,
     0x1B6D900u, 0x1B7F4B0u, 0x1738u,
     0x10C63A9u, 0x12A3BE0u, 0x129DA20u, 0x129D1C0u, 0x4A50u, 0x16678u, 0x26768u, 0x15B50u,
     0x3BDE20u, 0x15CBEA0u,
@@ -476,7 +481,8 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0x1151FBEu, 0xD47B80u, 0x1151FC6u, 0xD49F80u, 0x1152FF7u, 0xE06A80u,
     0x1152343u, 0xCBE030u, 0xCBE242u, 0x456370u, 0x459596u, 0x454E00u, 0xCBE28Cu,
     0x73340, 0x130A2C0u, 0x16AC3F0u, 0x303650u,
-    0x3850u, 0x15A8Au, 0x15B68u, 0x750230u, 0x766470u, 0x1201370u, 0x19663A0u, 0xCE66F0u,
+    0x3850u, 0x15A8Au, 0x15B68u, 0x40u, 0x2Cu,
+    0x750230u, 0x766470u, 0x1201370u, 0x19663A0u, 0xCE66F0u,
     0x1B596A0u, 0x1B6B050u, 0x1518u,
     0x115561Fu, 0x13622A0u, 0x135BC20u, 0x135B3C0u, 0x4930u, 0x15E18u, 0x25748u, 0x15300u,
     0x3005C0u, 0x1692B20u,
@@ -520,7 +526,8 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0x10F39A2u, 0xCFA6C0u, 0x10F39AAu, 0xCFCAC0u, 0x10F4C2Au, 0xDB3E00u,
     0x10F3F60u, 0xC74C30u, 0xC74E32u, 0x433EB0u, 0x4370D6u, 0x432940u, 0xC74E7Cu,
     0, 0x1297880u, 0x16390B0u, 0x2E60D0u,
-    0x3830u, 0x157EAu, 0x158C8u, 0x71F470u, 0x7355B0u, 0x119FE30u, 0x18F1960u, 0xC9AA30u,
+    0x3830u, 0x157EAu, 0x158C8u, 0x40u, 0x2Cu,
+    0x71F470u, 0x7355B0u, 0x119FE30u, 0x18F1960u, 0xC9AA30u,
     0x1AE1680u, 0x1AF2EF0u, 0x14F8u,
     0x10F6F38u, 0x12EF260u, 0x12E8BE0u, 0x12E8380u, 0x4900u, 0x15A78u, 0x250C8u, 0x15080u,
     0x2E3040u, 0x161F7E0u,
@@ -535,6 +542,25 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0xBBD230u, 0xBE376Au, 0xBE7819u,
     0x118u, 0x3090u, 0x9Cu,
 };
+
+constexpr bool terrain_chunk_protected(const VehicleFrameworkBuildTable& build, const uint8_t* metadata,
+                                       uint32_t columns, uint32_t cx, uint32_t cz) {
+    const size_t index = static_cast<size_t>(cz >> 5u) * columns + (cx >> 5u);
+    return metadata[index * build.chunk_meta_stride + build.off_chunk_protected] != 0u;
+}
+
+// Straddle a chunk boundary on the second row. The two layouts must give opposite answers.
+static_assert([] {
+    uint8_t metadata[4 * 0x48u]{};
+    metadata[2 * 0x48u + 0x30u] = 1u;
+    metadata[3 * 0x40u + 0x2Cu] = 1u;
+    const auto check = [&](const VehicleFrameworkBuildTable& build, bool left_protected) {
+        return terrain_chunk_protected(build, metadata, 2u, 31u, 32u) == left_protected
+            && terrain_chunk_protected(build, metadata, 2u, 32u, 32u) != left_protected;
+    };
+    return check(kBuild27314317, true) && check(kBuild27290801, true) && check(kBuild27267753, true)
+        && check(kBuild27184849, false) && check(kBuild27140130, false);
+}());
 
 struct DtCamera {
     double pos_x, pos_y, pos_z, pad_18;
@@ -1729,8 +1755,7 @@ float live_cut_terrain(double x, double z, float target_y, float radius_m,
             const float d2 = (wx - fx) * (wx - fx) + (wz - fz) * (wz - fz);
             if (d2 > rad_sq) continue;
             const uint32_t cell_idx = cz * gw + cx;
-            const size_t chunk_idx = static_cast<size_t>(cz >> 5u) * chunk_cols + (cx >> 5u);
-            if (chunk_meta[chunk_idx * 0x40u + 0x2Cu] != 0u) continue; // Protected zone!
+            if (terrain_chunk_protected(*g_build, chunk_meta, chunk_cols, cx, cz)) continue;
 
             const GroundCell* src = g_ground_read_cell(ground, cell_idx);
             if (!src) continue;
