@@ -354,6 +354,13 @@ native manifest, two levels of blocked dependents, and an incompatible
 official format. Survival checks cover retaining independent mods and
 refusing a loadout with no surviving mod or chainload.
 
+Use `native-hooks --game GAME --from-build 27140130` to compare
+named host calls from the Legacy build with the selected executable.
+The read-only comparison joins the same role in both verified build
+profiles and checks both target signatures and the bundled host digest.
+It never applies a patch or authorizes a third-party DLL. Missing,
+ambiguous or changed evidence stops translation.
+
 - [ ] Pilot a per-mod address adapter with one legacy third-party plugin whose
   patching goes through `DtHostApi::hook_call` during initialization. Use the
   first-party profiles and verifier to find the equivalent call site and target
@@ -507,7 +514,7 @@ summary. Apply and the installed game check flag disabled manifests, missing
 providers, unverified loaders and requirements above the pinned DTML 2.4.0
 version. They check `needs` against ordinary files under `override/` if
 present or the package root otherwise. An independent game-format payload
-selected for a verified build skips these community requirements. The
+can replace a catalog. Other community features retain their own checks. The
 checks read manifests and file metadata. They cannot confirm startup or
 establish which features a third-party loader implements.
 
@@ -520,6 +527,47 @@ Apply reads the current hybrid manifests again before selecting a format.
 A disabled root skips the profile copy, including on a previously active
 install. A missing manifest stops the transaction and an unsupported format
 is skipped. An official payload only establishes that content route.
+
+#### Choosing a loader and a discovery folder
+
+On import, a top-level game format can include native Luau scripts.
+A community script outside an official pack without a game format is
+classified as community content even without a minimum loader version.
+A separate `[compatibility]` contract with launcher version bounds or
+capabilities requires its own launcher. Import refuses to treat that
+package as a generic overlay. A DLL redirected to its own folder does
+not count as a verified provider for the shared `mods/` directory.
+Apply and Health report missing shared providers and distinguish scripts,
+events and byte patches from a catalog supplied by the game.
+
+For a hybrid package, use `apply --game GAME --profile-dir PROFILE
+--mod ID --official-only ID` to copy matching game content without the
+parent package in the shared folder. Repeat the last two options per
+package. Add `--preview` to check the format first. This is a per-Apply
+option. A subsequent ordinary Apply with the same mod selected installs
+its community files again. The selected official content can include
+game Luau. Use only trusted content. The loader requires a known game
+executable and one selected profile and rejects an empty selection of
+matching payloads. Health checks the recorded profile and installed
+format again. Recovery omits these packages to avoid restoring community
+code on a different game build.
+
+A version proxy can declare ordering in `dt-chainload.json` schema 2.
+For example, a companion proxy that depends on a library proxy named
+`base-loader` can use the following descriptor.
+
+```json
+{"schema":2,"id":"companion-loader","companions":{},"load_after":["base-loader"],"priority":65}
+```
+
+Both additional fields are required. A dependency is the ID of another
+selected library proxy. Priority is an integer from 0 to 100. Among
+proxies whose dependencies have been placed, higher priorities come
+first and ties retain selection order. An explicit priority overrides
+the descriptor. Schema 1 keeps the original defaults. Missing providers,
+self-dependencies and cycles stop Apply before deployment. Preserved
+and manually selected DLLs retain their existing positions. These
+declarations neither select another DLL nor establish its compatibility.
 
 - [ ] **Reproduce and fix missing vehicles and the missing F10 menu on
   Linux.** Identify the reported D11 dozer archive and version before

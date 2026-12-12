@@ -3399,6 +3399,7 @@ def _classify_and_normalize_staged(
     has_catalog = has_events = has_byte_patch = False
     dll_files = [p for p in rel_files if p.suffix.lower() == ".dll"]
     has_code_dll = bool(dll_files)
+    has_luau = any(p.suffix.lower() == ".luau" and p.parts[0].lower() != "official" for p in rel_files)
     official_format: int | None = None
     if has_mod_toml:
         mt_text = (staged / "mod.toml").read_text(encoding="utf-8", errors="replace")
@@ -3410,9 +3411,13 @@ def _classify_and_normalize_staged(
         has_byte_patch = bool(mt.get("byte_patch"))
         official_format = _parse_official_format(mt)
 
+        if _requires_external_launcher(mt):
+            raise ValueError("This package declares an external launcher version or capability contract. "
+                             "It cannot be installed as a native, official or DTML mod.")
+
     # 5. Official Dirt Town 0.2.0+ Mod (`mod.toml` with `format = 1` or `format = 2` and no community/overlay/DLL payload,
     #    or standalone `official/<subid>/mod.toml` with `format = 1` or `format = 2`).
-    if has_mod_toml and official_format in OFFICIAL_MOD_FORMATS and not (has_catalog or has_events or has_byte_patch or has_code_dll or has_override_dir or site_edits):
+    if has_mod_toml and official_format in OFFICIAL_MOD_FORMATS and not (has_catalog or has_events or has_byte_patch or has_code_dll or has_override_dir or site_edits or (has_luau and "loader" in mt)):
         mod_id = _slugify_id(mt_id or mt_name or wrapper_hint or zip_stem, fallback="official-mod")
         official_id = mt_id if (mt_id and SAFE_DIRNAME_RE.fullmatch(mt_id)) else mod_id
         _write_pkg_meta(staged, {
@@ -3526,9 +3531,8 @@ def _classify_and_normalize_staged(
             return load_pkg_metadata(staged)
 
     # 7. Community `mod.toml` Mod (`[[catalog]]`, `events`, `[[byte_patch]]`, or `*.dll`).
-    has_luau = any(p.suffix.lower() == ".luau" and p.parts[0].lower() != "official" for p in rel_files)
     if has_mod_toml and (has_catalog or has_events or has_byte_patch or has_code_dll
-                         or ("loader" in mt and (has_luau or official_subdirs))):
+                         or has_luau or official_subdirs):
         for dll_rel in dll_files:
             verify_win64_dll(staged / dll_rel)
         mod_id = _slugify_id(mt_id or mt_name or wrapper_hint or zip_stem, fallback="community-mod")
@@ -3946,8 +3950,7 @@ def _check_chainload_companion_aliases(paths: Collection[PurePosixPath]) -> None
         files.add(key)
 
 
-def read_chainload_companions(root: Path) -> tuple[str, dict[PurePosixPath, PurePosixPath]] | None:
-    """Read an authored chainload descriptor and its package-relative to game-relative file map."""
+def _chainload_descriptor(root: Path) -> dict[str, Any] | None:
     descriptor = root / CHAINLOAD_MANIFEST_FILENAME
     try:
         info = _local_source_info(descriptor)
@@ -3965,9 +3968,20 @@ def read_chainload_companions(root: Path) -> tuple[str, dict[PurePosixPath, Pure
         raw = json.loads(contents.decode("utf-8"), object_pairs_hook=_unique_manifest_members)
     except (ValueError, RecursionError) as error:
         raise ValueError(f"Invalid {CHAINLOAD_MANIFEST_FILENAME}: {error}") from error
-    if (not isinstance(raw, dict) or set(raw) != {"schema", "id", "companions"}
-            or type(raw["schema"]) is not int or raw["schema"] != 1):
-        raise ValueError(f"Expected schema 1 with id and companions in {CHAINLOAD_MANIFEST_FILENAME}")
+    schema = raw.get("schema") if isinstance(raw, dict) else None
+    fields = {"schema", "id", "companions"}
+    if type(schema) is not int or schema not in (1, 2) or set(raw) != (
+        fields if schema == 1 else fields | {"load_after", "priority"}
+    ):
+        raise ValueError(f"Expected schema 1 or 2 with id and companions in {CHAINLOAD_MANIFEST_FILENAME}")
+    if schema == 2:
+        after = raw["load_after"]
+        if (not isinstance(after, list) or len(after) >= MAX_ACTIVE_CHAINLOADS
+                or not all(isinstance(key, str) and ID_PATTERN.fullmatch(key) for key in after)
+                or raw["id"] in after or len(set(after)) != len(after)):
+            raise ValueError(f"Invalid load_after in {CHAINLOAD_MANIFEST_FILENAME}")
+        if type(raw["priority"]) is not int or not 0 <= raw["priority"] <= 100:
+            raise ValueError(f"Invalid priority in {CHAINLOAD_MANIFEST_FILENAME}")
     mod_id = raw["id"]
     entries = raw["companions"]
     if not isinstance(mod_id, str) or not ID_PATTERN.fullmatch(mod_id):
@@ -3976,6 +3990,40 @@ def read_chainload_companions(root: Path) -> tuple[str, dict[PurePosixPath, Pure
     if not isinstance(entries, dict) or len(entries) > MAX_IMPORT_FILES:
         raise ValueError(f"Expected a bounded companion file map in {CHAINLOAD_MANIFEST_FILENAME}")
 
+    return raw
+
+
+def _order_chainload_proxies(proxies: list[ModPackage], priorities: dict[str, int]) -> list[ModPackage]:
+    # Only order already selected library proxies. Never implicitly enable another DLL.
+    pending = {m.id: m for m in proxies}
+    if len(pending) != len(proxies):
+        raise ValueError("Multiple selected version proxies target the same package ID.")
+    required: dict[str, set[str]] = {}
+    rank = {}
+    for mod in proxies:
+        descriptor = _chainload_descriptor(mod.root_dir) if mod.source_format == CHAINLOAD_ADAPTER_SOURCE_FORMAT else None
+        if descriptor and descriptor["id"] != mod.id:
+            raise ValueError(f"Chainload descriptor does not match {mod.id}")
+        required[mod.id] = set((descriptor or {}).get("load_after", ()))
+        missing = required[mod.id] - pending.keys()
+        if missing:
+            raise ValueError(f"{mod.id} requires selected chainload providers: {', '.join(sorted(missing))}")
+        rank[mod.id] = priorities.get(mod.id, (descriptor or {}).get("priority", mod.default_priority))
+    ordered = []
+    while pending:
+        ready = [key for key in pending if required[key].isdisjoint(pending)]
+        if not ready:
+            raise ValueError(f"Chainload dependency cycle involving {', '.join(sorted(pending))}")
+        ordered.append(pending.pop(max(ready, key=rank.get)))
+    return ordered
+
+
+def read_chainload_companions(root: Path) -> tuple[str, dict[PurePosixPath, PurePosixPath]] | None:
+    """Read an authored chainload descriptor and its package-relative to game-relative file map."""
+    raw = _chainload_descriptor(root)
+    if raw is None:
+        return None
+    mod_id, entries = raw["id"], raw["companions"]
     metadata_files = {CHAINLOAD_MANIFEST_FILENAME, PKG_META_FILENAME, "sha256sums", "mod.json"}
     reserved_names = _PROTECTED_GAME_FILES | metadata_files | {
         WINMM_DLL_NAME, PRESERVED_FOREIGN_WINMM_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME,
@@ -4639,6 +4687,13 @@ def _has_external_mods_scanner(game_dir: Path) -> bool:
     )
 
 
+def _requires_external_launcher(manifest: dict[str, Any]) -> bool:
+    contract = manifest.get("compatibility")
+    return isinstance(contract, dict) and any(
+        field in contract for field in ("min_loader_version", "max_loader_version", "required_capabilities")
+    )
+
+
 def _community_loader_floor(value: object) -> str | None:
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}(?:\.[0-9]{1,5})?", value):
         return value
@@ -4677,6 +4732,14 @@ def _community_game_issue(value: object, exe_sha: str) -> str:
     return f"Game {commit} is outside the mod.toml game list. Check for a compatible version."
 
 
+def _shared_loader_access(
+    known: Sequence[str], configured: Sequence[str], isolated: dict[str, str], external: bool,
+) -> tuple[bool, bool]:
+    redirected = {name.casefold() for name in isolated}
+    shared = {name.casefold() for name in configured} - redirected
+    return any(name.casefold() not in redirected for name in known), bool(shared or external)
+
+
 def _community_preview(mod: ModPackage, exe_sha: str, expected_format: int | None,
                        reviewed: bool, other: bool) -> tuple[str, str]:
     try:
@@ -4685,7 +4748,12 @@ def _community_preview(mod: ModPackage, exe_sha: str, expected_format: int | Non
         return "Unverified", f"Cannot verify the official payload. {error}"
     if candidates and exe_sha in KNOWN_STOCK_BUILDS and expected_format in OFFICIAL_MOD_FORMATS:
         names = ", ".join(key for key, _ in candidates)
-        return "Official payload", f"Game format {expected_format} can install {names} in the selected profile. Community code is unverified."
+        problems = _community_loader_issues(
+            mod.root_dir, mod.id, reviewed_provider=reviewed, other_provider=other, official=True, exe_sha=exe_sha,
+        )
+        detail = (f"Game format {expected_format} can install {names} in the selected profile. "
+                  f"Community code is unverified. To omit it, use --official-only {mod.id} with Apply.")
+        return "Official payload", " ".join([detail, *(problem.detail for problem in problems)])
     issues = _community_loader_issues(
         mod.root_dir, mod.id, reviewed_provider=reviewed, other_provider=other, official=False, exe_sha=exe_sha,
     )
@@ -4712,8 +4780,6 @@ def _selected_dtml(mod: ModPackage) -> bool:
 def _community_loader_issues(
     root: Path, mod_id: str, *, reviewed_provider: bool, other_provider: bool, official: bool, exe_sha: str,
 ) -> list[GameHealthIssue]:
-    if official:
-        return []
     try:
         manifest = _community_manifest(root)
     except (OSError, ValueError, RecursionError):
@@ -4729,10 +4795,33 @@ def _community_loader_issues(
         warn("community_disabled", "The package has enabled = false in mod.toml.")
         return issues
 
+    if _requires_external_launcher(manifest):
+        warn("community_external_launcher", "An external launcher contract cannot be satisfied by a chainloaded proxy.")
+        return issues
+
+    if official:
+        # A matching machine pack can replace a legacy catalog, never a script or DLL.
+        try:
+            extra = bool(manifest.get("events") or manifest.get("byte_patch")) or any(
+                Path(name).suffix.lower() in {".dll", ".luau", ".lua"} and name.split("/")[0].casefold() != "official"
+                for _, name, _ in _walk_local_source(root, False)
+            )
+        except (ValueError, OSError):
+            warn("community_files_invalid", "Cannot check the additional community files.")
+            return issues
+        if not extra:
+            return issues
+        warn("community_partial", "The official payload covers game content only. Community code may be skipped.")
+
     if problem := _community_game_issue(manifest.get("game"), exe_sha):
         warn("community_game", problem)
     if "loader" in manifest and floor is None:
         warn("community_loader_invalid", "Cannot verify the loader version declared in mod.toml.")
+    if "loader" not in manifest and not reviewed_provider:
+        if other_provider:
+            warn("community_loader_unverified", f"Verify that the configured loader scans mods/{mod_id}/.")
+        else:
+            warn("community_loader_missing", f"No community loader configured for mods/{mod_id}/.")
     if floor:
         version = tuple(int(part) for part in floor.split("."))
         if reviewed_provider:
@@ -4767,6 +4856,7 @@ def _community_loader_issues(
 def _inspect_dtml_deployment(
     game_dir: Path, meta: dict[str, Any], configured: tuple[str, ...],
     disabled: frozenset[str], host_confirmed: bool, root_sha256: str | None, exe_sha256: str,
+    isolated: dict[str, str], profile: Path | None,
 ) -> list[GameHealthIssue]:
     primary_digests = _recorded_file_digests(meta, "proxy_version_alias_sha256")
     recorded = {
@@ -4820,19 +4910,33 @@ def _inspect_dtml_deployment(
         ))
     managed = meta.get("managed_community_mods")
     official = meta.get("community_official_providers") if meta.get("exe_sha256") == exe_sha256 else None
+    only = _receipt_mod_ids(meta.get("official_only", [])) or ()
+    for key in only:
+        if not _installed_official_route(meta, profile, key, exe_sha256):
+            issues.append(GameHealthIssue("warn", "community_official_missing", f"Check {key}",
+                                          "Reapply matching official content with --official-only."))
     if isinstance(managed, list):
-        other_provider = bool(configured or (root_sha256 and not host_confirmed) or _has_external_mods_scanner(game_dir))
+        reviewed, other_provider = _shared_loader_access(
+            active, configured if host_confirmed else (), isolated if host_confirmed else {},
+            bool((root_sha256 and not host_confirmed) or _has_external_mods_scanner(game_dir)),
+        )
         for mod_id in managed:
             if not isinstance(mod_id, str) or not ID_PATTERN.fullmatch(mod_id):
                 continue
             try:
                 _chainload_companion_source_info(game_dir, PurePosixPath("mods", mod_id, "mod.toml"))
-            except ValueError:
+            except (OSError, ValueError):
+                issues.append(GameHealthIssue("warn", "community_manifest_invalid", f"Cannot verify {mod_id}",
+                                              "The installed community manifest is missing or unsafe."))
                 continue
+            has_content = isinstance(official, list) and mod_id in official
+            if has_content and not _installed_official_route(meta, profile, mod_id, exe_sha256):
+                issues.append(GameHealthIssue("warn", "community_official_missing", f"Check {mod_id}",
+                                              "Reapply the matching official payload to the selected profile."))
+                has_content = False
             issues.extend(_community_loader_issues(
-                game_dir / "mods" / mod_id, mod_id, reviewed_provider=bool(active),
-                other_provider=other_provider,
-                official=isinstance(official, list) and mod_id in official, exe_sha=exe_sha256,
+                game_dir / "mods" / mod_id, mod_id, reviewed_provider=reviewed,
+                other_provider=other_provider, official=has_content, exe_sha=exe_sha256,
             ))
     if active:
         issues.extend(
@@ -5165,6 +5269,7 @@ def inspect_game(
     health_issues.extend(_installed_plugin_advice(game_dir, exe_hash))
     health_issues.extend(_inspect_dtml_deployment(
         game_dir, meta, chainloads, disabled_cl, host_confirmed, installed_sha, exe_hash,
+        chainload_mods_dirs_map, resolved_profile,
     ))
 
     self_chainload_names: list[str] = []
@@ -6137,7 +6242,15 @@ def inspect_loadout_recovery(
     ) for mod_id in applied if mod_id not in packages)
 
     available = {entry.mod_id for entry in report if not entry.excluded and entry.mod_id in packages}
-    reduced, selection_notes = reconcile_mod_selection(list(packages.values()), available - recent_lookup)
+    # Recovery must never turn a content-only selection into an executable deployment.
+    content_only = _receipt_mod_ids(state.get("official_only", []))
+    if content_only is None:
+        return LoadoutRecoveryPreview(blockers=("Invalid official-only package selection.",))
+    reduced, selection_notes = reconcile_mod_selection(
+        list(packages.values()), available - recent_lookup - set(content_only),
+    )
+    if content_only:
+        selection_notes = [*selection_notes, "Omitted official-only packages. Reapply them with --official-only."]
     safe_ids = tuple(mod_id for mod_id in applied if mod_id in reduced)
     omitted_ids = tuple(mod_id for mod_id in applied if mod_id not in reduced)
     chainloads, isolation, notes = _recovery_chainloads(game, state, [packages[mod_id] for mod_id in safe_ids])
@@ -6893,12 +7006,35 @@ def _remove_chainload_companions(
     return preserved
 
 
+def _installed_official_route(meta: dict[str, Any], profile: Path | None, mod_id: str, exe_sha: str) -> bool:
+    routes = meta.get("community_official_targets")
+    names = routes.get(mod_id) if isinstance(routes, dict) else None
+    if (not profile or str(profile) != meta.get("profile_dir") or not isinstance(names, list)
+            or exe_sha != meta.get("exe_sha256")
+            or not names or len(names) > MAX_IMPORT_FILES or exe_sha not in KNOWN_STOCK_BUILDS):
+        return False
+    expected = expected_official_format_for_build(KNOWN_STOCK_BUILDS[exe_sha][0])
+    if expected not in OFFICIAL_MOD_FORMATS:
+        return False
+    for name in names:
+        if not isinstance(name, str) or not SAFE_DIRNAME_RE.fullmatch(name) or ".." in name:
+            return False
+        try:
+            payload = _community_manifest(profile, PurePosixPath("mods", name, "mod.toml"))
+        except (OSError, ValueError, RecursionError):
+            return False
+        if payload.get("enabled") is False or _parse_official_format(payload) != expected:
+            return False
+    return True
+
+
 def _select_hybrid_official_payloads(
     mod: ModPackage, expected_format: int | None, warnings: list[str], *, verified: bool,
 ) -> list[tuple[str, Path]]:
     if not mod.deploy_meta.get("has_official_subdir") or (verified and expected_format == 0):
         return []
-    if _community_manifest(mod.root_dir).get("enabled") is False:
+    parent = _community_manifest(mod.root_dir)
+    if parent.get("enabled") is False or _requires_external_launcher(parent):
         return []
     candidates = []
     for raw_id in mod.deploy_meta.get("official_subdirs", ()):
@@ -6910,6 +7046,10 @@ def _select_hybrid_official_payloads(
             actual = _community_manifest(mod.root_dir, PurePosixPath("official", sub_id, "mod.toml"))
         except (OSError, ValueError, RecursionError) as error:
             raise ValueError(f"Cannot verify hybrid official pack '{sub_id}'.") from error
+        if (actual.get("enabled") is False or _requires_external_launcher(actual)
+                or any(key in actual for key in ("events", "byte_patch", "loader", "catalog"))):
+            warnings.append(f"Skipped disabled or community-dependent official pack '{sub_id}'.")
+            continue
         declared_format = _parse_official_format(actual)
         if declared_format is None:
             nested = actual.get("mod")
@@ -6917,6 +7057,10 @@ def _select_hybrid_official_payloads(
                 warnings.append(f"Skipped hybrid official pack '{sub_id}' with an unsupported format.")
                 continue
             declared_format = 1
+        blocked = FORBIDDEN_ASSET_EXTENSIONS | _TOOL_EXEC_EXTENSIONS | {".lua", ".js", ".lnk", ".url"}
+        if any(path.suffix.lower() in blocked for path, _, _ in _walk_local_source(source, False)):
+            warnings.append(f"Skipped hybrid official pack '{sub_id}' containing a foreign executable or nested archive.")
+            continue
         candidates.append((sub_id, source, declared_format))
 
     # Steam can identify a preferred variant without verifying the executable.
@@ -7215,6 +7359,7 @@ def deploy_to_steam(
     switch_saves: bool = False,
     expected_profile_exe_sha256: str | None = None,
     load_preserved_chainload: bool | None = None,
+    official_only: Collection[str] = (),
 ) -> dict:
     """Deploy the selected loadout and undo recorded installation writes if Apply fails."""
     game_dir = game_dir.expanduser().resolve()
@@ -7443,12 +7588,19 @@ def deploy_to_steam(
 
         # Partition enabled mods by deployment domain.
         native_enabled = [m for m in effective_enabled if m.is_native]
-        proxy_version_mods = [m for m in effective_enabled if m.kind == "proxy_version"]
+        proxy_version_mods = _order_chainload_proxies(
+            [m for m in effective_enabled if m.kind == "proxy_version"], priorities,
+        )
         proxy_winmm_mods = [m for m in effective_enabled if m.kind == "proxy_winmm"]
         overlay_mods = _order_overlay_mods([m for m in effective_enabled if m.kind == "overlay"], overlay_order)
         official_mods = [m for m in effective_enabled if m.kind == "official"]
         map_mods = [m for m in effective_enabled if m.kind == "map"]
         community_mods = [m for m in effective_enabled if m.kind == "community"]
+
+        content_only = set(official_only)
+        if content_only - {mod.id for mod in community_mods}:
+            raise ValueError("--official-only requires an enabled hybrid community mod.")
+        shared_mods = [mod for mod in community_mods if mod.id not in content_only]
 
         # Resolve user profile dir (required only when official or map mods are enabled).
         effective_profile_dir = selected_profile
@@ -7459,7 +7611,9 @@ def deploy_to_steam(
             if discovered_profiles:
                 effective_profile_dir = discovered_profiles[0]
 
-        if (official_mods or map_mods) and effective_profile_dir is None:
+        if content_only and (not detected_build or (not selected_profile and len(discovered_profiles) != 1)):
+            raise ValueError("--official-only requires a verified executable and one selected profile.")
+        if (official_mods or map_mods or content_only) and effective_profile_dir is None:
             raise ValueError(
                 "Dirt Town user profile directory was not found. "
                 "Launch Dirt Town once to create it, or specify --profile-dir."
@@ -7535,7 +7689,7 @@ def deploy_to_steam(
                 preserved_foreign_winmm = PRESERVED_FOREIGN_WINMM_NAME
                 preserved_foreign_winmm_sha = sha256_bytes(foreign_winmm_backup_bytes)
 
-        for cmod in community_mods:
+        for cmod in shared_mods:
             for raw_dll in cmod.deploy_meta.get("code_dlls", []):
                 c_dll = cmod.root_dir / _safe_relpath(str(raw_dll))
                 verify_win64_dll(c_dll)
@@ -7886,8 +8040,8 @@ def deploy_to_steam(
             game_targets.append((native_dir_name, [mod.id for mod in installed_native], owned_native))
         if prev_native_mods:
             game_targets.append((prev_native_dir_name, (), ()))
-        if community_mods or prev_community_mods:
-            game_targets.append(("mods", [mod.id for mod in community_mods], owned_game_mods))
+        if shared_mods or prev_community_mods:
+            game_targets.append(("mods", [mod.id for mod in shared_mods], owned_game_mods))
         if overlay_mods or prev_overlays:
             game_targets.append((OVERLAYS_DIR_NAME, [mod.id for mod in overlay_mods], prev_overlays))
         _preflight_install_directories(game_dir, game_targets, "mod")
@@ -7918,11 +8072,16 @@ def deploy_to_steam(
             mod.id: _select_hybrid_official_payloads(mod, expected_off_fmt, warnings, verified=detected_build is not None)
             for mod in community_mods
         } if effective_profile_dir is not None else {}
+        for key in content_only:
+            if not hybrid_official.get(key):
+                raise ValueError(f"No matching independent official payload for {key}.")
+        reviewed, other = _shared_loader_access(
+            dtml_aliases, effective_chainloads, effective_iso_dirs, has_external_mods_scanner,
+        )
         provider_warnings = set()
-        for mod in community_mods:
+        for mod in shared_mods:
             problems = _community_loader_issues(
-                mod.root_dir, mod.id, reviewed_provider=bool(dtml_aliases),
-                other_provider=bool(effective_chainloads or has_external_mods_scanner),
+                mod.root_dir, mod.id, reviewed_provider=reviewed, other_provider=other,
                 official=bool(hybrid_official.get(mod.id) and detected_build), exe_sha=exe_hash,
             )
             if problems:
@@ -8410,15 +8569,15 @@ def deploy_to_steam(
 
         # 7. Deploy community mods into <game_dir>/mods/<id>/ (and hybrid official/<subid>/ on unknown/0.2.0 builds).
         community_root = game_dir / "mods"
-        new_community_ids = {m.id for m in community_mods}
+        new_community_ids = {m.id for m in shared_mods}
         for stale_cm in prev_community_mods - new_community_ids:
             if ID_PATTERN.fullmatch(stale_cm) and stale_cm not in installed_native_ids:
                 sdir = community_root / stale_cm
                 if sdir.is_dir() and not sdir.is_symlink():
                     _deployment_rmtree(sdir)
 
-        hybrid_official_syncs: list[tuple[str, Path]] = []
-        for cmod in community_mods:
+        hybrid_official_syncs = [entry for group in hybrid_official.values() for entry in group]
+        for cmod in shared_mods:
             cdst = community_root / cmod.id
             _sync_directory_atomic(
                 cmod.root_dir,
@@ -8430,7 +8589,6 @@ def deploy_to_steam(
                 full_verify=full_verify,
             )
             chosen_subs = hybrid_official.get(cmod.id, ())
-            hybrid_official_syncs.extend(chosen_subs)
             if not effective_chainloads and not chosen_subs and cmod.id not in provider_warnings:
                 warnings.append(
                     f"Community mod '{cmod.id}' was deployed to mods/{cmod.id}/; "
@@ -8662,6 +8820,10 @@ def deploy_to_steam(
             "managed_overlays": [m.id for m in overlay_mods],
             "overlay_order": [m.id for m in overlay_mods],
             "managed_community_mods": sorted(new_community_ids),
+            "official_only": sorted(content_only),
+            "community_official_targets": {
+                key: [name for name, _ in values] for key, values in hybrid_official.items() if values and detected_build
+            },
             "community_official_providers": sorted(
                 key for key, values in hybrid_official.items() if values and detected_build
             ),

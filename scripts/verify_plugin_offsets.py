@@ -2030,6 +2030,15 @@ def _hook_signature(op: HookOp) -> str | None:
     return None
 
 
+def host_call_roles(build_id: str) -> dict[str, list]:
+    calls = host_hook_ops(build_id)
+    roles = {op.detail: [op.rva, _hook_signature(op)] for op in calls}
+    if (not roles or len(roles) != len(calls) or len({op.rva for op in calls}) != len(calls)
+            or any(not op.detail or op.kind != "hook_call" or op.expected_target is None for op in calls)):
+        raise ValueError(f"Missing or ambiguous host call identity on {build_id}")
+    return roles
+
+
 def write_hook_catalog(output: Path, release_tag: str, release_dist: Path, executables: list[Path],
                        expected_revision: str | None = None) -> None:
     if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-rc\d+)?", release_tag):
@@ -2060,6 +2069,7 @@ def write_hook_catalog(output: Path, release_tag: str, release_dist: Path, execu
                 sites[op.mod].add((op.rva, op.length, op.kind, _hook_signature(op)))
         builds[digest] = {
             "build_id": build_id,
+            "host_call_roles": host_call_roles(build_id),
             "mods": {
                 mod_id: {
                     "dll_sha256": dll,

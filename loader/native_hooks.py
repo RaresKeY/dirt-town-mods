@@ -50,6 +50,13 @@ class HookCoverage:
 
 
 @dataclass(frozen=True)
+class HostCallTranslation:
+    role: str
+    source: HookSite
+    destination: HookSite
+
+
+@dataclass(frozen=True)
 class NativeHookReport:
     build_id: str | None
     exe_sha256: str
@@ -58,6 +65,8 @@ class NativeHookReport:
     overlaps: tuple[HookOverlap, ...]
     explicit_chainloads: bool = False
     note: str = ""
+    from_build: str | None = None
+    translations: tuple[HostCallTranslation, ...] = ()
 
 
 def _is_sha256(value: object) -> bool:
@@ -156,9 +165,50 @@ def _find_overlaps(sites: list[HookSite]) -> tuple[HookOverlap, ...]:
     return tuple(overlaps)
 
 
+def _host_calls(build: dict, host_digest: str) -> dict[str, HookSite]:
+    records = build.get("mods")
+    entry = records.get("<host>") if isinstance(records, dict) else None
+    roles = build.get("host_call_roles")
+    if (not isinstance(entry, dict) or entry.get("dll_sha256") != host_digest
+            or not isinstance(roles, dict) or not 1 <= len(roles) <= 64):
+        raise ValueError("No verified call roles for this host and build.")
+    sites = _parse_sites("<host>", entry.get("sites"))
+    calls = {site.rva: site for site in sites if site.kind == "hook_call"}
+    if len(calls) != sum(site.kind == "hook_call" for site in sites):
+        raise ValueError("Ambiguous host call address.")
+    by_role = {}
+    for role, pair in roles.items():
+        if (not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", role) or not isinstance(pair, list) or len(pair) != 2
+                or type(pair[0]) is not int or pair[0] not in calls
+                or not _is_sha256(pair[1]) or calls[pair[0]].signature != pair[1]):
+            raise ValueError("A named call differs from its audited target.")
+        by_role[role] = calls.pop(pair[0])
+    if calls:
+        raise ValueError("Incomplete host call roles.")
+    return by_role
+
+
+def _translate_host_calls(catalog: dict, host: Path, from_build: str, exe_sha: str) -> tuple[HostCallTranslation, ...]:
+    # A site's rank or proximity to another address does not identify its purpose.
+    host_digest = core.sha256_file(host)
+    def resolve(build_id: str) -> dict[str, HookSite]:
+        hashes = [sha for sha, (known, _) in core.KNOWN_STOCK_BUILDS.items() if known == build_id]
+        record = catalog["builds"].get(hashes[0]) if len(hashes) == 1 else None
+        if not isinstance(record, dict) or record.get("build_id") != build_id:
+            raise ValueError("Expected a supported build with an exact executable record.")
+        return _host_calls(record, host_digest)
+
+    if exe_sha not in core.KNOWN_STOCK_BUILDS or catalog["release"] != "v" + core.LOADER_VERSION:
+        raise ValueError("Translation requires a stock game and this release's catalog.")
+    source = resolve(from_build)
+    destination = resolve(core.KNOWN_STOCK_BUILDS[exe_sha][0])
+    return tuple(HostCallTranslation(key, source[key], destination[key])
+                 for key in sorted(source.keys() & destination.keys()))
+
+
 def inspect_native_hooks(
     game_dir: Path, mods: Sequence[core.ModPackage], kit_dir: Path, loader_dir: Path,
-    *, explicit_chainloads: bool = False,
+    *, explicit_chainloads: bool = False, from_build: str | None = None,
 ) -> NativeHookReport:
     """Compare reviewed sites only when the selected executable and binaries match the catalog."""
     game = game_dir.expanduser().resolve()
@@ -185,8 +235,8 @@ def inspect_native_hooks(
     coverage = []
     sites: list[HookSite] = []
     host = core.find_host_dll(kit_dir, loader_dir)
-    evidence, operations = _coverage_for("<host>", "Bundled runtime host", host, records)
-    coverage.append(evidence)
+    evidence_host, operations = _coverage_for("<host>", "Bundled runtime host", host, records)
+    coverage.append(evidence_host)
     sites.extend(operations)
     for mod in mods:
         if mod.is_native:
@@ -195,7 +245,13 @@ def inspect_native_hooks(
             sites.extend(operations)
         elif mod.kind in ("community", "proxy_version", "proxy_winmm"):
             coverage.append(HookCoverage(mod.id, mod.name, "unverified", "This package is outside the native SDK audit."))
-    return NativeHookReport(build_id, exe_sha, release, tuple(coverage), _find_overlaps(sites), explicit_chainloads, note)
+    translations = ()
+    if from_build is not None:
+        if note or evidence_host.status != "audited" or host is None or core.sha256_file(exe) != exe_sha:
+            raise ValueError("Translation requires an audited host and executable.")
+        translations = _translate_host_calls(catalog, host, from_build, exe_sha)
+    return NativeHookReport(build_id, exe_sha, release, tuple(coverage), _find_overlaps(sites),
+                            explicit_chainloads, note, from_build, translations)
 
 
 def format_native_hooks(report: NativeHookReport) -> str:
@@ -206,6 +262,11 @@ def format_native_hooks(report: NativeHookReport) -> str:
     for entry in report.coverage:
         detail = f"{entry.sites} audited site(s)" if entry.status == "audited" else entry.detail
         lines.append(f"[{entry.status}] {entry.name} ({entry.mod_id}) · {detail}")
+    if report.from_build is not None:
+        lines.append(f"Host calls from {report.from_build} to {build} · preview only")
+        for item in report.translations:
+            lines.append(f"{item.role}  0x{item.source.rva:X} → 0x{item.destination.rva:X}")
+        lines.append("Third-party calls, jumps and byte patches remain unverified.")
     if report.explicit_chainloads:
         lines.append("Explicit chainloads have no native hook evidence.")
     labels = {

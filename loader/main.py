@@ -728,6 +728,7 @@ def build_parser() -> argparse.ArgumentParser:
     hook_selection = p_hooks.add_mutually_exclusive_group()
     hook_selection.add_argument("--profile", metavar="NAME", help="Inspect the selections in a named loader profile")
     hook_selection.add_argument("--mod", metavar="ID", action="append", default=[], help="Mod ID to inspect (repeatable)")
+    p_hooks.add_argument("--from-build", metavar="ID", help="Compare audited host calls with a supported source build")
     p_hooks.add_argument("--json", action="store_true", help="Print the hook report as JSON")
 
     p_updates = sub.add_parser("updates", help="Preview a local bundle or mod update without installing it")
@@ -743,6 +744,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_inst.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (<AppData>/Dirt Town/<account_id>)")
     p_inst.add_argument("--mod", action="append", default=[], help="Mod ID to enable (repeatable for multiple mods)")
+    p_inst.add_argument("--official-only", action="append", default=[], metavar="ID",
+                        help="For a selected hybrid --mod ID, deploy only matching game-format content (repeatable)")
     p_inst.add_argument("--order", action="append", default=[], help="Overlay priority order mod ID (repeatable, later overrides earlier)")
     p_inst.add_argument("--ngx", type=Path, help="Shortcut for --provider ngx=PATH (nvngx_dlss.dll)")
     p_inst.add_argument("--fsr", type=Path, help="Shortcut for --provider fsr=PATH (amd_fidelityfx_upscaler_dx12.dll)")
@@ -1181,7 +1184,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 explicit_chainloads = bool(profile["chainload_dlls"])
             else:
                 chosen = select_mods(mods, args.mod) if args.mod else _default_enabled_mods(mods, kit_dir)
-            report = inspect_native_hooks(args.game, chosen, kit_dir, LOADER_DIR, explicit_chainloads=explicit_chainloads)
+            report = inspect_native_hooks(
+                args.game, chosen, kit_dir, LOADER_DIR, explicit_chainloads=explicit_chainloads,
+                **({"from_build": args.from_build} if args.from_build else {}),
+            )
             if args.json:
                 print(json.dumps(_serialize_json_item(report), indent=2))
             else:
@@ -1203,8 +1209,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command in ("apply", "install"):
             if args.preview and args.switch_saves:
                 raise ValueError("Use --preview or --switch-saves.")
-            if args.without_recent and (args.mod or args.order or args.chainload or args.chainload_mods_dir):
-                raise ValueError("--without-recent uses the recorded selections. Omit --mod, --order, --chainload, and --chainload-mods-dir.")
+            if args.without_recent and (args.mod or args.official_only or args.order or args.chainload or args.chainload_mods_dir):
+                raise ValueError("--without-recent uses the recorded selections. Omit --mod, --official-only, --order, --chainload, and --chainload-mods-dir.")
             mods = discover_mods(kit_dir, data_dir)
             profile_dir = args.profile_dir
             chainload_dlls = args.chainload
@@ -1241,6 +1247,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.preview or args.compatible_only:
                     label, report = inspect_mod_build_compatibility(args.game, chosen, LOADER_DIR)
                     print(format_mod_build_compatibility(label, report))
+                    for key in args.official_only:
+                        if not any(row.mod_id == key and row.status == "Official payload" for row in report):
+                            raise ValueError(f"No matching independent official payload for {key}.")
+                        print(f"{key}: only matching official content will be applied.")
                     if args.preview:
                         return 0
                     chosen, omitted = compatible_mod_subset(chosen, report, has_chainloads=bool(chainload_dlls))
@@ -1275,6 +1285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 backup_saves=not args.no_save_backup,
                 omitted_mod_ids=omitted,
                 switch_saves=args.switch_saves,
+                **({"official_only": args.official_only} if args.official_only else {}),
                 expected_profile_exe_sha256=expected_exe,
                 **({"load_preserved_chainload": args.preserved_chainload == "enable"} if args.preserved_chainload else {}),
             )

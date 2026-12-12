@@ -148,7 +148,7 @@ class TestLoadoutRecoveryCLI(unittest.TestCase):
         self._assert_read_only()
 
     def test_rejects_selection_overrides_before_planning(self):
-        for flag in ("--mod", "--order", "--chainload", "--chainload-mods-dir"):
+        for flag in ("--mod", "--official-only", "--order", "--chainload", "--chainload-mods-dir"):
             with self.subTest(flag=flag):
                 code, output, error = self._invoke("apply", "--without-recent", "--preview", flag, "value")
                 self.assertEqual((code, output), (1, ""))

@@ -52,6 +52,50 @@ class TestNativeHooks(unittest.TestCase):
             self.game, packages, self.kit, self.catalog_dir, explicit_chainloads=explicit_chainloads,
         )
 
+    def test_host_roles_translate_only_exact_named_calls_between_verified_builds(self):
+        host_sha = core.sha256_file(self.host)
+        source_sha = "1" * 64
+
+        def build(key, site, signature):
+            return {
+                "build_id": key,
+                "host_call_roles": {"title_site": [site, signature]},
+                "mods": {"<host>": {"dll_sha256": host_sha, "sites": [[site, 5, "hook_call", signature]]}},
+            }
+
+        source = build("27140130", 420, "2" * 64)
+        dest = build("27290801", 200, "3" * 64)
+        catalog = {"schema": 1, "release": "v" + core.LOADER_VERSION, "builds": {
+            source_sha: source, self.digest: dest,
+        }}
+
+        def translate():
+            (self.catalog_dir / native_hooks.CATALOG_FILENAME).write_text(json.dumps(catalog))
+            return native_hooks.inspect_native_hooks(self.game, [], self.kit, self.catalog_dir, from_build="27140130")
+
+        with patch.dict(core.KNOWN_STOCK_BUILDS, {
+            source_sha: ("27140130", ""), self.digest: ("27290801", ""),
+        }, clear=True):
+            report = translate()
+            item, = report.translations
+            self.assertEqual((item.role, item.source.rva, item.destination.rva), ("title_site", 420, 200))
+            self.assertIn("preview only", native_hooks.format_native_hooks(report))
+            self.assertEqual(self.exe.read_bytes(), b"exact game fixture")
+            source["host_call_roles"]["title_site"][1] = "4" * 64
+            with self.assertRaisesRegex(ValueError, "audited target"):
+                translate()
+            source["host_call_roles"]["title_site"][1] = "2" * 64
+            source["host_call_roles"]["other"] = [420, "2" * 64]
+            with self.assertRaisesRegex(ValueError, "audited target"):
+                translate()
+            del source["host_call_roles"]["other"]
+            source["mods"]["<host>"]["dll_sha256"] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "verified call roles"):
+                translate()
+            self.exe.write_bytes(b"other executable")
+            with self.assertRaisesRegex(ValueError, "audited host"):
+                translate()
+
     def test_exact_sites_distinguish_shared_exclusive_and_unknown_ranges(self):
         first_signature, different_signature = "a" * 64, "b" * 64
         self.add_record("<host>", self.host, [[100, 5, "hook_call", first_signature]])

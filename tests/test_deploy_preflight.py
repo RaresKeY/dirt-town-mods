@@ -308,6 +308,79 @@ class TestDeployPreflight(unittest.TestCase):
                 other.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
                 self.assertEqual(core._installed_plugin_advice(self.game, self.stock_sha), [])
 
+    def test_chainload_dependency_priority_and_selection_order(self):
+        def proxy(key, after, priority):
+            return self._package(key, {
+                "version.dll": make_synthetic_win64_dll(key.encode()),
+                core.CHAINLOAD_MANIFEST_FILENAME: json.dumps({
+                    "schema": 2, "id": key, "companions": {}, "priority": priority, "load_after": after,
+                }),
+            })
+        base = proxy("base", [], 5)
+        child = proxy("child", ["base"], 99)
+        peer = proxy("peer", [], 10)
+        self._expect_no_writes("requires selected chainload", child, peer)
+        self._expect_no_writes("cycle", proxy("left", ["right"], 1), proxy("right", ["left"], 1))
+        result = self._apply(child, base, peer)
+        self.assertEqual(result["chainload_dlls"], [core._proxy_version_target_name(m.id) for m in (peer, base, child)])
+        result = self._apply(child, base, peer, priorities={"base": 10})
+        self.assertEqual(result["chainload_dlls"], [core._proxy_version_target_name(m.id) for m in (base, child, peer)])
+        self.assertEqual(tuple(result["chainload_dlls"]), core.parse_chainload_toml((self.game / core.CONFIG_FILENAME).read_text()))
+        for index, (after, priority) in enumerate([(["bad/path"], 5), ([], True), (["a", "a"], 0), ([], 101)]):
+            with self.assertRaises(ValueError):
+                proxy(f"invalid{index}", after, priority)
+
+    def test_official_only_switch_removes_parent_and_checks_profile(self):
+        mod = self._package("hybrid-script", {
+            "mod.toml": 'id = "hauler"\nloader = "2.3"\n',
+            "scripts/main.luau": "-- script fixture",
+            "official/new/mod.toml": "format = 2\n",
+            "official/new/truck.luau": "-- game-format script fixture",
+            "official/old/mod.toml": "format = 1\n",
+        })
+        self.assertIn("content only", core.mod_build_compatibility([mod], self.stock_sha, "27290801", None)[0].detail)
+        self._apply(mod)
+        issues = {i.code for i in self._inspect_game().health_issues}
+        self.assertTrue({"community_partial", "community_loader_missing"} <= issues)
+        self.assertTrue((self.game / "mods" / mod.id / "scripts/main.luau").is_file())
+        result = self._apply(mod, official_only=[mod.id])
+        self.assertFalse((self.game / "mods" / mod.id).exists())
+        self.assertEqual(result["managed_community_mods"], [])
+        self.assertEqual(result["official_only"], [mod.id])
+        self.assertEqual(result["managed_official_mods"], ["new"])
+        self.assertTrue((self.profile / "mods/new/truck.luau").is_file())
+        self.assertNotIn("community_official_missing", {i.code for i in self._inspect_game().health_issues})
+        (self.profile / "mods/new/mod.toml").unlink()
+        self.assertIn("community_official_missing", {i.code for i in self._inspect_game().health_issues})
+
+    def test_official_only_rejects_changed_or_missing_payload_before_writes(self):
+        package = self._hybrid("machine")
+        self._expect_no_writes("enabled hybrid", package, official_only=["missing"])
+        script = _write(package.root_dir, "official/shared/extra.ZIP", b"-- inert")
+        self._expect_no_writes("No matching", package, official_only=[package.id])
+        script.unlink()
+        for content in ("format = 1", "format = 2\nenabled = false", 'format = 2\nloader = "2"'):
+            (package.root_dir / "official/shared/mod.toml").write_text(content)
+            self._expect_no_writes("No matching", package, official_only=[package.id])
+
+    def test_redirected_provider_does_not_claim_shared_discovery(self):
+        primary, companions = self._dtml_files()
+        proxy = self._dtml_archive(primary, companions)
+        mod = self._package("lua", {"mod.toml": 'name = "Script"\n', "main.luau": "-- inert"})
+        alias = core._proxy_version_target_name(proxy.id)
+        result = self._apply(proxy, mod, chainload_mods_dirs={alias.upper(): "isolated/one"})
+        self.assertIn("No community loader configured", " ".join(result["warnings"]))
+        self.assertIn("community_loader_missing", {i.code for i in self._inspect_game().health_issues})
+        self._apply(proxy, mod)
+        self.assertNotIn("community_loader_missing", {i.code for i in self._inspect_game().health_issues})
+
+    def test_launcher_contract_is_not_a_community_or_official_package(self):
+        with self.assertRaisesRegex(ValueError, "external launcher"):
+            self._package("other-loader", {
+                "mod.toml": 'format = 2\n[compatibility]\nmin_loader_version = "0.9"\nrequired_capabilities = ["input"]',
+                "override/test.txt": "fixture",
+            })
+
     def test_hybrid_rechecks_disabled_and_changed_payloads(self) -> None:
         package = self._hybrid("machine")
         def preview():

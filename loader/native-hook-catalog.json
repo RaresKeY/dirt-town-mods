@@ -4,6 +4,36 @@
   "builds": {
     "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee": {
       "build_id": "27140130",
+      "host_call_roles": {
+        "graphics_tail": [
+          19297710,
+          "543cb64112226eb7066f2f8e5dc358253d3fef6e32a38669cc10fe76f76176c4"
+        ],
+        "render_site_0": [
+          7923954,
+          "25a5b4d3d7daeca8b68ed051d01d22b489be701c0fa1dfb95ba0014ff81e3046"
+        ],
+        "render_site_1": [
+          7965658,
+          "25a5b4d3d7daeca8b68ed051d01d22b489be701c0fa1dfb95ba0014ff81e3046"
+        ],
+        "render_site_2": [
+          8353032,
+          "25a5b4d3d7daeca8b68ed051d01d22b489be701c0fa1dfb95ba0014ff81e3046"
+        ],
+        "render_site_3": [
+          8422323,
+          "25a5b4d3d7daeca8b68ed051d01d22b489be701c0fa1dfb95ba0014ff81e3046"
+        ],
+        "title_site": [
+          18995490,
+          "b5e6c3b45e7b2f32119485556b165777f86e2c9c706d5b18fb1a9f6df1321a23"
+        ],
+        "pause_end_card_site": [
+          18814972,
+          "8d401862b1bdde699edff8105256217b71dfaae8dae719a7662148bc8d6ae06f"
+        ]
+      },
       "mods": {
         "<host>": {
           "dll_sha256": "90c89d756240c937036831cef9804824df92e6c5b284e966c5e1a061c34b0247",
@@ -2961,6 +2991,36 @@
     },
     "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1": {
       "build_id": "27290801",
+      "host_call_roles": {
+        "graphics_tail": [
+          19288087,
+          "d15dcfa469e886902ce02e56cba9f4be2778bd3786b86097652e9796817f4895"
+        ],
+        "render_site_0": [
+          8952553,
+          "c64e76066e4ac588006603e09fa40f89970f4a28a256ac703f8b233d43d703a1"
+        ],
+        "render_site_1": [
+          9074198,
+          "c64e76066e4ac588006603e09fa40f89970f4a28a256ac703f8b233d43d703a1"
+        ],
+        "render_site_2": [
+          9484899,
+          "c64e76066e4ac588006603e09fa40f89970f4a28a256ac703f8b233d43d703a1"
+        ],
+        "render_site_3": [
+          9579216,
+          "c64e76066e4ac588006603e09fa40f89970f4a28a256ac703f8b233d43d703a1"
+        ],
+        "title_site": [
+          19027881,
+          "460d51333c7b7426944f756c0b1d78ddc55cac7fc2adad8d3c811a105d74d490"
+        ],
+        "pause_end_card_site": [
+          18851620,
+          "3f2bfc50dff865806e0701a81e7dbed2448fc252ebee3cfda8597a6b269afd55"
+        ]
+      },
       "mods": {
         "<host>": {
           "dll_sha256": "90c89d756240c937036831cef9804824df92e6c5b284e966c5e1a061c34b0247",
@@ -5840,6 +5900,36 @@
     },
     "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140": {
       "build_id": "27184849",
+      "host_call_roles": {
+        "graphics_tail": [
+          19765735,
+          "4e660b3be784299ad7fb4b17209d64ebad4e8ed690be9f51fbaba7e84c820cd2"
+        ],
+        "render_site_0": [
+          8123922,
+          "5b4a08e89ae913ddf594ca13dad24aa74b1947e81b80abbf42a08bcef2a96634"
+        ],
+        "render_site_1": [
+          8171610,
+          "5b4a08e89ae913ddf594ca13dad24aa74b1947e81b80abbf42a08bcef2a96634"
+        ],
+        "render_site_2": [
+          8585054,
+          "5b4a08e89ae913ddf594ca13dad24aa74b1947e81b80abbf42a08bcef2a96634"
+        ],
+        "render_site_3": [
+          8659811,
+          "5b4a08e89ae913ddf594ca13dad24aa74b1947e81b80abbf42a08bcef2a96634"
+        ],
+        "title_site": [
+          19462603,
+          "4f69361ad18d2257c7b0e24838b94d3edb8c30795105b3eb2c112d674a77de6a"
+        ],
+        "pause_end_card_site": [
+          19253996,
+          "af5636292884d58054535a2d1d69037511979fa40b2d290af25e73a7e50a8f7b"
+        ]
+      },
       "mods": {
         "<host>": {
           "dll_sha256": "90c89d756240c937036831cef9804824df92e6c5b284e966c5e1a061c34b0247",
@@ -8851,6 +8941,36 @@
     },
     "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd": {
       "build_id": "27314317",
+      "host_call_roles": {
+        "graphics_tail": [
+          19347735,
+          "9bcfdbdabb10c6079d6ed8963a8ecda63e433194ac11bc4e12a28de061626d5a"
+        ],
+        "render_site_0": [
+          9050345,
+          "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+        ],
+        "render_site_1": [
+          9171990,
+          "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+        ],
+        "render_site_2": [
+          9582755,
+          "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+        ],
+        "render_site_3": [
+          9677104,
+          "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+        ],
+        "title_site": [
+          19087209,
+          "1aed05d0b2d0efd593b8ec96649ba435f7169150a27cf0e82bdb7a3936ead793"
+        ],
+        "pause_end_card_site": [
+          18910948,
+          "0e72766d26c5a56c2a9a26a3d6a9e64dbf9edf4721227d401bf4bd6ff7cb0642"
+        ]
+      },
       "mods": {
         "<host>": {
           "dll_sha256": "90c89d756240c937036831cef9804824df92e6c5b284e966c5e1a061c34b0247",
@@ -11730,6 +11850,36 @@
     },
     "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f": {
       "build_id": "27267753",
+      "host_call_roles": {
+        "graphics_tail": [
+          19016791,
+          "ac5e91dc9a9fd3b6a01096a276a027a767b4d17c4c53077b05988bb0fda88c14"
+        ],
+        "render_site_0": [
+          8718761,
+          "a37e33a43c6563761e184f83ddee966b8e2e960c662e8138baef3ae7dd8036c5"
+        ],
+        "render_site_1": [
+          8828022,
+          "a37e33a43c6563761e184f83ddee966b8e2e960c662e8138baef3ae7dd8036c5"
+        ],
+        "render_site_2": [
+          9249507,
+          "a37e33a43c6563761e184f83ddee966b8e2e960c662e8138baef3ae7dd8036c5"
+        ],
+        "render_site_3": [
+          9344032,
+          "a37e33a43c6563761e184f83ddee966b8e2e960c662e8138baef3ae7dd8036c5"
+        ],
+        "title_site": [
+          18765390,
+          "e2d935ffcde9f183e4a8208d29de462f7b52bbef1063fc4791a69a95e8ceae69"
+        ],
+        "pause_end_card_site": [
+          18605412,
+          "0049809a42c6ce3bef1c734b9cba9b6031f196781e18e7f20eb24793d17b4322"
+        ]
+      },
       "mods": {
         "<host>": {
           "dll_sha256": "90c89d756240c937036831cef9804824df92e6c5b284e966c5e1a061c34b0247",
