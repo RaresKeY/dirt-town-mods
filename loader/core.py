@@ -70,6 +70,7 @@ from verify import (
     KNOWN_STOCK_BUILDS,
     PREV_BUILD_27140130,
     STAGING_BUILD_27267753,
+    STOCK_EXE_27140130_SHA256,
     STOCK_EXE_27267753_SHA256,
     STOCK_EXE_27290801_SHA256,
     STOCK_EXE_SHA256,
@@ -3484,7 +3485,9 @@ def _classify_and_normalize_staged(
             return load_pkg_metadata(staged)
 
     # 7. Community `mod.toml` Mod (`[[catalog]]`, `events`, `[[byte_patch]]`, or `*.dll`).
-    if has_mod_toml and (has_catalog or has_events or has_byte_patch or has_code_dll):
+    has_luau = any(p.suffix.lower() == ".luau" and p.parts[0].lower() != "official" for p in rel_files)
+    if has_mod_toml and (has_catalog or has_events or has_byte_patch or has_code_dll
+                         or ("loader" in mt and (has_luau or official_subdirs))):
         for dll_rel in dll_files:
             verify_win64_dll(staged / dll_rel)
         mod_id = _slugify_id(mt_id or mt_name or wrapper_hint or zip_stem, fallback="community-mod")
@@ -3510,6 +3513,7 @@ def _classify_and_normalize_staged(
                 "has_catalog": has_catalog,
                 "loader_minimum": _community_loader_floor(mt.get("loader")),
                 "has_events": has_events,
+                "has_luau": has_luau,
                 "has_byte_patch": has_byte_patch,
                 "site_names": sites_in_dir,
             },
@@ -4571,20 +4575,80 @@ def _community_loader_floor(value: object) -> str | None:
     return None
 
 
-def _community_loader_issues(
-    root: Path, mod_id: str, *, reviewed_provider: bool, other_provider: bool, official: bool,
-) -> list[GameHealthIssue]:
-    try:
-        info = _chainload_companion_source_info(root, PurePosixPath("mod.toml"))
-        if info.st_size > 1024 * 1024:
-            return []
-        manifest = _parse_toml_tolerant((root / "mod.toml").read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, RecursionError):
-        return []
-    floor = _community_loader_floor(manifest.get("loader"))
-    if floor is None or official:
-        return []
+_GAME_COMMITS = {
+    STOCK_EXE_27140130_SHA256: "32f1c090b71d",
+    STOCK_EXE_SHA256: "9b728dc85f75",
+    STOCK_EXE_27267753_SHA256: "48a77946f76f",
+    STOCK_EXE_27290801_SHA256: "5c25db8fe242",
+}
 
+
+def _community_manifest(root: Path, path: PurePosixPath = PurePosixPath("mod.toml")) -> dict[str, Any]:
+    info = _chainload_companion_source_info(root, path)
+    if info.st_size > 1024 * 1024:
+        raise ValueError("Community manifest exceeds 1 MiB.")
+    return _parse_toml_tolerant((root / path).read_text(encoding="utf-8-sig"))
+
+
+def _community_game_issue(value: object, exe_sha: str) -> str:
+    if value is None or value == []:
+        return ""
+    games = value if isinstance(value, list) else [value]
+    if len(games) > 64 or not all(isinstance(g, str) and re.fullmatch(r"any|[a-f0-9]{7,12}", g.lower()) for g in games):
+        return "Cannot verify the game IDs declared in mod.toml."
+    if any(g.lower() == "any" for g in games):
+        return ""
+    commit = _GAME_COMMITS.get(exe_sha)
+    if not commit:
+        return "Cannot verify the game requirement on an unknown executable."
+    if any(commit.startswith(g.lower()) for g in games):
+        return ""
+    return f"Game {commit} is outside the mod.toml game list. Check for a compatible version."
+
+
+def _community_preview(mod: ModPackage, exe_sha: str, expected_format: int | None,
+                       reviewed: bool, other: bool) -> tuple[str, str]:
+    try:
+        candidates = _select_hybrid_official_payloads(mod, expected_format, [], verified=exe_sha in KNOWN_STOCK_BUILDS)
+    except (OSError, ValueError, RecursionError) as error:
+        return "Unverified", f"Cannot verify the official payload. {error}"
+    if candidates and exe_sha in KNOWN_STOCK_BUILDS and expected_format in OFFICIAL_MOD_FORMATS:
+        names = ", ".join(key for key, _ in candidates)
+        return "Official payload", f"Game format {expected_format} can install {names} in the selected profile. Community code is unverified."
+    issues = _community_loader_issues(
+        mod.root_dir, mod.id, reviewed_provider=reviewed, other_provider=other, official=False, exe_sha=exe_sha,
+    )
+    if issues:
+        return "Unverified", " ".join(i.detail for i in issues)
+    kinds = [label for key, label in (
+        ("has_catalog", "catalog"), ("has_events", "events"), ("has_byte_patch", "byte patches"),
+        ("has_code_dll", "native DLL"), ("has_luau", "Luau"),
+    ) if mod.deploy_meta.get(key)]
+    requirements = ", ".join(kinds) or "community content"
+    provider = "DTML 2.4.0 selected" if reviewed else "Check the community loader"
+    return "Unverified", f"{provider} for {requirements} in mods/{mod.id}/. Startup and hooks are unverified."
+
+
+def _selected_dtml(mod: ModPackage) -> bool:
+    try:
+        rel = _chainload_companion_path(mod.deploy_meta.get("dll_rel"))
+        _chainload_companion_source_info(mod.root_dir, rel)
+        return _file_digest(mod.root_dir / rel) == _DTML_240_DLL_SHA256
+    except (ValueError, OSError):
+        return False
+
+
+def _community_loader_issues(
+    root: Path, mod_id: str, *, reviewed_provider: bool, other_provider: bool, official: bool, exe_sha: str,
+) -> list[GameHealthIssue]:
+    if official:
+        return []
+    try:
+        manifest = _community_manifest(root)
+    except (OSError, ValueError, RecursionError):
+        return [GameHealthIssue("warn", "community_manifest_invalid", f"Cannot verify {mod_id}",
+                               "Check that mod.toml is readable, safe and within 1 MiB.")]
+    floor = _community_loader_floor(manifest.get("loader"))
     issues: list[GameHealthIssue] = []
 
     def warn(code: str, detail: str) -> None:
@@ -4594,14 +4658,19 @@ def _community_loader_issues(
         warn("community_disabled", "The package has enabled = false in mod.toml.")
         return issues
 
-    version = tuple(int(part) for part in floor.split("."))
-    if reviewed_provider:
-        if version > (2, 4, 0):
-            warn("community_loader_old", f"mod.toml requires loader {floor} or newer. Configured DTML is 2.4.0.")
-    elif other_provider:
-        warn("community_loader_unverified", f"Verify that the configured loader supports {floor} and scans mods/{mod_id}/.")
-    else:
-        warn("community_loader_missing", f"No community loader configured for mods/{mod_id}/. The package requests loader {floor} or newer.")
+    if problem := _community_game_issue(manifest.get("game"), exe_sha):
+        warn("community_game", problem)
+    if "loader" in manifest and floor is None:
+        warn("community_loader_invalid", "Cannot verify the loader version declared in mod.toml.")
+    if floor:
+        version = tuple(int(part) for part in floor.split("."))
+        if reviewed_provider:
+            if version > (2, 4, 0):
+                warn("community_loader_old", f"mod.toml requires loader {floor} or newer. Configured DTML is 2.4.0.")
+        elif other_provider:
+            warn("community_loader_unverified", f"Verify that the configured loader supports {floor} and scans mods/{mod_id}/.")
+        else:
+            warn("community_loader_missing", f"No community loader configured for mods/{mod_id}/. The package requests loader {floor} or newer.")
 
     needs = manifest.get("needs", [])
     if not isinstance(needs, list) or len(needs) > 256:
@@ -4692,7 +4761,7 @@ def _inspect_dtml_deployment(
             issues.extend(_community_loader_issues(
                 game_dir / "mods" / mod_id, mod_id, reviewed_provider=bool(active),
                 other_provider=other_provider,
-                official=isinstance(official, list) and mod_id in official,
+                official=isinstance(official, list) and mod_id in official, exe_sha=exe_sha256,
             ))
     if active:
         issues.extend(
@@ -5791,6 +5860,8 @@ def mod_build_compatibility(
     mods: Sequence[ModPackage], exe_sha: str, detected_build: str | None, steam_branch: str | None,
 ) -> list[ModBuildCompatibility]:
     expected_format = expected_official_format_for_build(detected_build, steam_branch)
+    proxies = [mod for mod in mods if mod.kind == "proxy_version"]
+    reviewed = any(mod.kind == "community" for mod in mods) and any(_selected_dtml(mod) for mod in proxies)
     results: dict[str, ModBuildCompatibility] = {}
     for mod in mods:
         if mod.is_native:
@@ -5806,6 +5877,8 @@ def mod_build_compatibility(
                     status, detail = "Unverified", "The manifest matches, but the loader has no stock profile for this executable."
             else:
                 status, detail = "Unverified", "The mod permits unknown builds. Runtime compatibility still needs verification."
+        elif mod.kind == "community":
+            status, detail = _community_preview(mod, exe_sha, expected_format, reviewed, bool(proxies))
         elif mod.kind == "official" and expected_format is not None:
             package_format = official_mod_format(mod)
             if expected_format == 0:
@@ -6744,17 +6817,25 @@ def _select_hybrid_official_payloads(
 ) -> list[tuple[str, Path]]:
     if not mod.deploy_meta.get("has_official_subdir") or (verified and expected_format == 0):
         return []
-    formats = mod.deploy_meta.get("official_subdir_formats", {})
+    if _community_manifest(mod.root_dir).get("enabled") is False:
+        return []
     candidates = []
     for raw_id in mod.deploy_meta.get("official_subdirs", ()):
         sub_id = str(raw_id)
-        if not SAFE_DIRNAME_RE.fullmatch(sub_id):
-            continue
+        if not SAFE_DIRNAME_RE.fullmatch(sub_id) or ".." in sub_id:
+            raise ValueError("Invalid hybrid official package ID")
         source = mod.root_dir / "official" / sub_id
-        if not source.is_dir() or source.is_symlink():
-            continue
-        value = formats.get(sub_id) if isinstance(formats, dict) else None
-        declared_format = value if type(value) is int else 1
+        try:
+            actual = _community_manifest(mod.root_dir, PurePosixPath("official", sub_id, "mod.toml"))
+        except (OSError, ValueError, RecursionError) as error:
+            raise ValueError(f"Cannot verify hybrid official pack '{sub_id}'.") from error
+        declared_format = _parse_official_format(actual)
+        if declared_format is None:
+            nested = actual.get("mod")
+            if "format" in actual or (isinstance(nested, dict) and "format" in nested):
+                warnings.append(f"Skipped hybrid official pack '{sub_id}' with an unsupported format.")
+                continue
+            declared_format = 1
         candidates.append((sub_id, source, declared_format))
 
     # Steam can identify a preferred variant without verifying the executable.
@@ -7731,7 +7812,7 @@ def deploy_to_steam(
             problems = _community_loader_issues(
                 mod.root_dir, mod.id, reviewed_provider=bool(dtml_aliases),
                 other_provider=bool(effective_chainloads or has_external_mods_scanner),
-                official=bool(hybrid_official.get(mod.id) and detected_build),
+                official=bool(hybrid_official.get(mod.id) and detected_build), exe_sha=exe_hash,
             )
             if problems:
                 provider_warnings.add(mod.id)

@@ -212,6 +212,49 @@ class TestDeployPreflight(unittest.TestCase):
         self.assertNotEqual(left.id, right.id)
         self._expect_no_writes("Multiple selected mods target the same profile directory", left, right)
 
+    def test_community_build_and_provider_are_checked_from_bytes(self) -> None:
+        package = self._package("luau-machine", {
+            "mod.toml": 'loader = "2.4"\ngame = ["48a7794", "5C25DB8"]\n',
+            "scripts/main.luau": "-- fixture",
+        })
+        self.assertEqual(package.kind, "community")
+        primary, companions = self._dtml_files()
+        proxy = self._dtml_archive(primary, companions)
+        def preview(sha):
+            return core.mod_build_compatibility([package, proxy], sha, "27290801", None)[0].detail
+        self.assertIn("DTML 2.4.0 selected for Luau", preview(core.STOCK_EXE_27290801_SHA256))
+        self.assertIn("DTML 2.4.0 selected for Luau", preview(core.STOCK_EXE_27267753_SHA256))
+        self.assertIn("outside the mod.toml game list", preview(core.STOCK_EXE_SHA256))
+        self.assertIn("unknown executable", preview("0" * 64))
+        (proxy.root_dir / proxy.deploy_meta["dll_rel"]).write_bytes(b"changed")
+        self.assertIn("Verify that the configured loader", preview(core.STOCK_EXE_27290801_SHA256))
+        with patch.dict(core._GAME_COMMITS, {self.stock_sha: "9b728dc85f75"}):
+            result = self._apply(package)
+            self.assertIn("outside the mod.toml game list", " ".join(result["warnings"]))
+            self.assertIn("community_game", {i.code for i in self._inspect_game().health_issues})
+
+    def test_hybrid_rechecks_disabled_and_changed_payloads(self) -> None:
+        package = self._hybrid("machine")
+        def preview():
+            return core.mod_build_compatibility([package], self.stock_sha, "27290801", None)[0]
+        self.assertEqual(preview().status, "Official payload")
+        self.assertEqual(self._apply(package)["managed_official_mods"], ["shared"])
+        manifest = package.root_dir / "mod.toml"
+        original = manifest.read_text()
+        manifest.write_text("enabled = false\n" + original)
+        self.assertIn("enabled = false", preview().detail)
+        self.assertEqual(self._apply(package)["managed_official_mods"], [])
+        self.assertFalse((self.profile / "mods/shared").exists())
+        manifest.write_text(original)
+        sub = package.root_dir / "official/shared/mod.toml"
+        sub.write_text("format = 1\n")
+        self.assertEqual(preview().status, "Unverified")
+        self.assertEqual(self._apply(package)["managed_official_mods"], [])
+        sub.write_text("format = 3\n")
+        self.assertIn("unsupported format", " ".join(self._apply(package)["warnings"]))
+        sub.unlink()
+        self._expect_no_writes("Cannot verify hybrid", package)
+
     def test_loader_floor_and_required_files_follow_actual_provider(self) -> None:
         package = self._package("community", {
             "mod.toml": 'id = "machine"\nloader = "2.5"\nneeds = ["tuning.ini"]\n[[catalog]]\nid = "item"\n',

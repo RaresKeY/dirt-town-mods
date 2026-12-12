@@ -448,6 +448,16 @@ selected for a verified build skips these community requirements. The
 checks read manifests and file metadata. They cannot confirm startup or
 establish which features a third-party loader implements.
 
+Compatibility previews resolve the selected proxy by its actual DLL digest.
+Community game lists accept `any` or a 7–12 digit hexadecimal prefix of the
+known executable's embedded commit. Unknown builds remain unverified.
+Apply and Health use the same game check. A package with a loader declaration
+and a Luau script can use community discovery without a native DLL.
+Apply reads the current hybrid manifests again before selecting a format.
+A disabled root skips the profile copy, including on a previously active
+install. A missing manifest stops the transaction and an unsupported format
+is skipped. An official payload only establishes that content route.
+
 - [ ] **Verify DTML standalone and chainloaded on the exact executable.**
   With DTML `2.4.0` on `27290801`, the private startup comparison passed
   DTML initialization in both lanes. File-level checks exercised managed
