@@ -2437,7 +2437,41 @@ static void test_iat_mods_virtualization_and_pe64_patching() {
     std::printf("[PASS] test_iat_mods_virtualization_and_pe64_patching\n");
 }
 
+static void test_render_translation() {
+    struct Profile { uint32_t stock_render, render_sites[4]; };
+    Profile profiles[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
+        profiles[i].stock_render = 100 + i;
+        for (uint32_t j = 0; j < 4; ++j)
+            profiles[i].render_sites[j] = i * 10 + j + 1;
+    }
+    uint32_t site, target;
+    for (auto& from : profiles) for (auto& to : profiles) for (uint32_t j = 0; j < 4; ++j) {
+        assert(translate_ui_render_call(&from, &to, from.render_sites[j], from.stock_render,
+                                        &site, &target) == DT_MOD_OK);
+        assert(site == to.render_sites[j] && target == to.stock_render);
+    }
+    auto reject = [&](const Profile* from, const Profile* to, uint32_t caller, uint32_t fn, uint32_t rc) {
+        site = target = 99;
+        assert(translate_ui_render_call(from, to, caller, fn, &site, &target) == rc);
+        assert(site == 0 && target == 0);
+    };
+    reject(nullptr, profiles, 1, 100, DT_MOD_ERR_UNSUPPORTED_BUILD);
+    reject(profiles, nullptr, 1, 100, DT_MOD_ERR_UNSUPPORTED_BUILD);
+    reject(profiles, profiles, 1, 101, DT_MOD_ERR_BYTES_MISMATCH);
+    reject(profiles, profiles, 5, 100, DT_MOD_ERR_BYTES_MISMATCH);
+    assert(translate_ui_render_call(profiles, profiles, 1, 100, &site, &site) == DT_MOD_ERR_INVALID_ARG);
+    profiles[0].render_sites[1] = 1;
+    reject(profiles, profiles+1, 1, 100, DT_MOD_ERR_CONFLICT);
+    reject(profiles+1, profiles, 11, 101, DT_MOD_ERR_CONFLICT);
+    DtHostApi old{};
+    old.struct_size = offsetof(DtHostApi, translate_ui_render_call);
+    const DtHostApi* api = &old;
+    assert(DT_HOST_HAS_FIELD(api, find_rdata_string_xref) && !DT_HOST_HAS_FIELD(api, translate_ui_render_call));
+}
+
 int main() {
+    test_render_translation();
     test_json_scoped_manifest_parsing();
     test_versioned_requires_manifest();
     test_versioned_dependency_planning_and_choices();

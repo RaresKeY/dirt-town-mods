@@ -1958,21 +1958,28 @@ void mod_settings_render_hook() {
     g_ms_render_chain[Site]();
 }
 
+const ModSettingsBuildTable* ui_profile(const char* id) {
+    if (cstr_eq(id, "27290801")) return &kModSettings27290801;
+    if (cstr_eq(id, "27267753")) return &kModSettings27267753;
+    if (cstr_eq(id, "27184849")) return &kModSettings27184849;
+    if (cstr_eq(id, "27140130")) return &kModSettings27140130;
+    return nullptr;
+}
+
+uint32_t api_translate_ui_render_call(
+    const char* source_sha, uint32_t site, uint32_t target, uint32_t* out_site, uint32_t* out_target
+) {
+    return translate_ui_render_call(ui_profile(resolve_known_build_id(source_sha)), ui_profile(g_build_id),
+                                    site, target, out_site, out_target);
+}
+
 __attribute__((noinline))
 uint32_t ensure_host_ui_hooks_installed() {
     if (g_mod_settings_hooked)
         return DT_MOD_OK;
 
-    const ModSettingsBuildTable* tbl = nullptr;
-    if (cstr_eq(g_build_id, "27290801"))
-        tbl = &kModSettings27290801;
-    else if (cstr_eq(g_build_id, "27267753"))
-        tbl = &kModSettings27267753;
-    else if (cstr_eq(g_build_id, "27184849"))
-        tbl = &kModSettings27184849;
-    else if (cstr_eq(g_build_id, "27140130"))
-        tbl = &kModSettings27140130;
-    else {
+    const auto* tbl = ui_profile(g_build_id);
+    if (!tbl) {
         if (!g_mod_settings_unsupported_logged) {
             g_mod_settings_unsupported_logged = true;
             char msg[240];
@@ -3425,6 +3432,7 @@ void dt_host_bootstrap_phase2() {
         api.exe_commit_id = g_exe_commit_id;
         api.find_pattern = api_find_pattern;
         api.find_rdata_string_xref = api_find_rdata_string_xref;
+        api.translate_ui_render_call = api_translate_ui_render_call;
 
         static char dll_u8[kMaxPath];
         if (!format_plugin_dll_path(mod_dir, p, dll_u8, sizeof(dll_u8))) {

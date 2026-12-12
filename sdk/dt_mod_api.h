@@ -226,6 +226,13 @@ typedef struct DtHostApi {
         uint32_t* out_ins_rva,
         uint32_t* out_str_rva
     );
+
+    /* Optional ABI v1 tail. Translate one known void(void) UI render call to this
+     * executable by its role. This is a lookup only. hook_call still verifies the site. */
+    uint32_t (*translate_ui_render_call)(
+        const char* source_exe_sha256, uint32_t source_site, uint32_t source_target,
+        uint32_t* out_site, uint32_t* out_target
+    );
 } DtHostApi;
 
 #undef DT_ENUM_U32

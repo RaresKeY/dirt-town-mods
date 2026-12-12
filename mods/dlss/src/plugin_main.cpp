@@ -493,7 +493,7 @@ bool str_eq(const char* a, const char* b) {
 } // namespace
 
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
-    if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi))
+    if (!api || api->api_version != DT_HOST_API_VERSION || !DT_HOST_HAS_FIELD(api, find_rdata_string_xref))
         return DT_MOD_ERR_INVALID_ARG;
     g_host_log = api->log;
 

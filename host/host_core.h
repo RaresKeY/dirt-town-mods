@@ -1371,6 +1371,35 @@ inline const char* resolve_known_build_id(const char* exe_sha256) {
     return "unknown";
 }
 
+template <typename Table>
+inline uint32_t translate_ui_render_call(
+    const Table* source, const Table* current, uint32_t site, uint32_t target,
+    uint32_t* out_site, uint32_t* out_target
+) {
+    if (out_site) *out_site = 0;
+    if (out_target) *out_target = 0;
+    if (!out_site || !out_target || out_site == out_target || !site || !target)
+        return DT_MOD_ERR_INVALID_ARG;
+    if (!source || !current || !current->stock_render)
+        return DT_MOD_ERR_UNSUPPORTED_BUILD;
+    if (source->stock_render != target) return DT_MOD_ERR_BYTES_MISMATCH;
+
+    // Render sites are indexed by screen in every verified UI profile.
+    size_t role = 4;
+    for (size_t i = 0; i < 4; ++i) {
+        if (source->render_sites[i] != site) continue;
+        if (role != 4) return DT_MOD_ERR_CONFLICT;
+        role = i;
+    }
+    if (role == 4 || !current->render_sites[role]) return DT_MOD_ERR_BYTES_MISMATCH;
+    for (size_t i = 0; i < 4; ++i)
+        if (i != role && current->render_sites[i] == current->render_sites[role])
+            return DT_MOD_ERR_CONFLICT;
+    *out_site = current->render_sites[role];
+    *out_target = current->stock_render;
+    return DT_MOD_OK;
+}
+
 inline bool is_known_build_id(const char* build_id) {
     return build_id != nullptr
         && (cstr_eq(build_id, "27290801")

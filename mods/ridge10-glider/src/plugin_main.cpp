@@ -1895,7 +1895,7 @@ int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
 }
 
 __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
-    if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi)) {
+    if (!api || api->api_version != DT_HOST_API_VERSION || !DT_HOST_HAS_FIELD(api, find_rdata_string_xref)) {
         return DT_MOD_ERR_INVALID_ARG;
     }
 
@@ -2021,6 +2021,19 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return _rc; \
     } \
 } while (0)
+
+    // Before installing anything, cross-check the host's render roles against this build's table.
+    if (DT_HOST_HAS_FIELD(api, translate_ui_render_call) && api->translate_ui_render_call) {
+        for (size_t i = 0; i < 4; ++i) {
+            uint32_t site = 0, target = 0;
+            CHECK_OK(api->translate_ui_render_call(kBuild27184849Sha, kBuild27184849.imgui_render_sites[i],
+                                                  kBuild27184849.imgui_render_target, &site, &target), "render role");
+            if (site != g_build->imgui_render_sites[i] || target != g_build->imgui_render_target) {
+                api->log(DT_LOG_ERROR, kLogTag, "Host and glider disagree on the UI render site");
+                return DT_MOD_ERR_BYTES_MISMATCH;
+            }
+        }
+    }
 
     CHECK_OK(api->hook_call(g_build->update_camera_site, g_build->update_camera_target, reinterpret_cast<void*>(&hook_update_camera), &g_orig_update_camera), "update_camera");
     CHECK_OK(api->hook_call(g_build->scene_post_site, g_build->scene_post_target, reinterpret_cast<void*>(&hook_scene_post), &g_orig_scene_post), "scene_post");
