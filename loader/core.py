@@ -1630,11 +1630,11 @@ def find_proton_user_reg(game_dir: Path, *, search_steam_roots: bool = True) -> 
     sibling = resolved.parent.parent / "compatdata" / steam.APP_ID / "pfx" / "user.reg"
     if sibling.is_file() and not sibling.is_symlink():
         return sibling
-    if search_steam_roots and resolved in steam.discover():
-        for root in steam.steam_roots():
-            cand = root / "steamapps" / "compatdata" / steam.APP_ID / "pfx" / "user.reg"
-            if cand.is_file() and not cand.is_symlink():
-                return cand.resolve()
+    if search_steam_roots:
+        candidates = [root / "pfx/user.reg" for root in steam.primary_prefixes_for_game(resolved)]
+        matches = {p.resolve() for p in candidates if p.is_file() and not p.is_symlink()}
+        if len(matches) == 1:
+            return matches.pop()
     return None
 
 
@@ -8690,8 +8690,10 @@ def deploy_to_steam(
         if need_host and sys.platform.startswith("linux"):
             try:
                 proton_reg = ensure_proton_dll_override(game_dir)
+                if proton_reg is None:
+                    state["proton_notice"] = steam.PROTON_MISSING
             except (OSError, ValueError):
-                proton_reg = None
+                state["proton_notice"] = steam.PROTON_WRITE_FAILED
         state["proton_override"] = proton_reg is not None
         if save_switch is not None:
             if saves.is_dirt_town_running():

@@ -404,12 +404,20 @@ refusing a loadout with no surviving mod or chainload.
 
 ### Portable loader and Steam
 
-- [ ] **Support Windows and Linux from the same portable ZIP on Nexus and
-  GitHub.** Reuse the existing Linux launcher and document its dependencies
-  alongside the bundled Windows runtime. Check both entry points after fresh
-  extraction and upgrade, including Linux extraction without executable bits.
-  Keep the separate Linux download available.
-- [ ] **Reproduce and fix Linux Apply and Launch via Steam failures.** Test
+The Windows portable ZIPs include both launchers. Windows uses bundled
+Python with `Start Loader.cmd`. Linux and Steam Deck use system Python
+3.10+ with Tk or PySide6. Run `bash 'Start Loader.sh'` even when extraction
+lost executable permissions. The smaller cross-platform ZIP remains available.
+
+Apply checks the game library's own Proton registry first. A fallback
+must belong to a Steam installation that lists this game directory.
+An ambiguous registry is left alone. A failed override write and a missing
+prefix have separate recovery messages. Launch via Steam reports dispatch
+and watches for a failing desktop handler without freezing the window.
+The most recent handler failure is available to diagnostics in that session.
+
+- [ ] Check fresh extraction and upgrades on native Windows and Linux.
+- [ ] **Reproduce Linux Apply and Launch via Steam failures.** Test
   native and Flatpak Steam with default and secondary libraries. Verify the
   selected game folder, Proton prefix, profile, deployed files and DLL
   override. Confirm the GitHub release tag and archive used. Even with the

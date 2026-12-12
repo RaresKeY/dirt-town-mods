@@ -34,6 +34,7 @@ from core import (
     OVERLAYS_DIR_NAME,
     PRESERVED_FOREIGN_HOST_NAME,
     discover_mods,
+    find_proton_user_reg,
     inspect_game,
     inspect_save_overview,
     sha256_file,
@@ -552,8 +553,10 @@ def _collect_proton_info(game_dir: Path) -> dict | None:
     if not sys.platform.startswith("linux"):
         return None
     compat_dir: Path | None = None
-    # Standard Steam layout: <steamapps>/common/Dirt Town -> <steamapps>/compatdata/5275590
-    if game_dir.parent.name == "common":
+    registry = find_proton_user_reg(game_dir)
+    if registry is not None:
+        compat_dir = registry.parent.parent
+    elif game_dir.parent.name == "common":
         cand = game_dir.parent.parent / "compatdata" / steam.APP_ID
         if cand.is_dir():
             compat_dir = cand
@@ -1001,6 +1004,8 @@ def _build_quick_findings(env_info: dict, cpu_info: dict, proton_info: dict | No
     if not (game_info.get("game_dir_access") or {}).get("writable", True):
         findings.append("[WARN] Game directory is NOT writable (Windows Program Files UAC or read-only permissions).")
 
+    if issue := steam.last_launch_issue():
+        findings.append(f"[WARN] {issue}")
     if proton_info is not None:
         if not proton_info.get("prefix_found"):
             findings.append("[WARN] Proton prefix not found; verify Steam Launch Options include WINEDLLOVERRIDES=\"version=n,b\" %command%.")

@@ -5322,14 +5322,14 @@ class TkLoaderApp:
                 if state.get("proton_override"):
                     self.append_log("Configured Proton DLL override (version=native,builtin) automatically — no Steam Launch Options needed.")
                 else:
-                    self.append_log('Proton prefix not found yet: launch Dirt Town once and re-apply, or set Steam Launch Option -> WINEDLLOVERRIDES="version=n,b" %command%')
+                    self.append_log(state.get("proton_notice", steam.PROTON_MISSING))
             extra_parts: list[str] = []
             if state.get("chainload_dlls"):
                 extra_parts.append(f"{len(state['chainload_dlls'])} chainload DLL(s)")
             if state.get("skipped_mods"):
                 extra_parts.append(f"{len(state['skipped_mods'])} skipped")
             extra = f" · {' · '.join(extra_parts)}" if extra_parts else ""
-            sev = "warning" if state.get("skipped_mods") else "ok"
+            sev = "warning" if state.get("proton_notice") or state.get("skipped_mods") else "ok"
             self._set_status_msg(f"Applied ({len(state['enabled_mods'])} mod(s) active{extra}). Launch via Steam.", sev)
         except Exception as err:
             self.append_log(f"Apply failed: {err}")
@@ -5536,15 +5536,26 @@ class TkLoaderApp:
         try:
             game = self._active_game_dir()
             require_steam_launch_ready(game, self.data_dir, self._typed_profile_dir())
+            notice = None
             if sys.platform.startswith("linux") and game is not None and (game / HOST_DLL_NAME).is_file():
                 try:
                     if ensure_proton_dll_override(game):
                         self.append_log("Verified Proton DLL override (version=native,builtin) for Steam launch.")
+                    else:
+                        notice = steam.PROTON_MISSING
                 except (OSError, ValueError):
-                    pass
-            steam.launch_via_steam()
+                    notice = steam.PROTON_WRITE_FAILED
+                if notice:
+                    self.append_log(notice)
+            request = steam.launch_via_steam()
             self.append_log(f"Requested Steam launch (steam://rungameid/{steam.APP_ID}).")
-            self._set_status_msg("Launched Dirt Town via Steam.", "ok")
+            self._set_status_msg(notice or "Steam launch requested.", "warning" if notice else "info")
+            if request is not None:
+                def failed(message: str) -> None:
+                    self.append_log(message)
+                    self._set_status_msg(message, "error")
+
+                steam.monitor_launch(request, self.root.after, failed)
         except Exception as err:
             self.append_log(f"Launch failed: {err}")
             self._set_status_msg(f"Launch failed: {err}", "error")

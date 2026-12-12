@@ -9,7 +9,7 @@ import re
 import stat
 import subprocess
 import sys
-from typing import BinaryIO
+from typing import BinaryIO, Callable
 
 
 APP_ID = "5275590"
@@ -268,6 +268,12 @@ def _collect_profile_account_dirs(appdata_dt_root: Path, found: set[Path]) -> No
         return
 
 
+def primary_prefixes_for_game(game_dir: Path) -> list[Path]:
+    """Only consider Steam installations that actually list this library."""
+    roots = dict.fromkeys(root.resolve() for root in steam_roots() if root.is_dir())
+    return [root / "steamapps/compatdata" / APP_ID for root in roots if game_dir in discover([root])]
+
+
 def _settings_dir_candidates(game_dir: Path | None) -> list[Path]:
     if sys.platform == "win32":
         appdata = os.environ.get("APPDATA")
@@ -283,8 +289,8 @@ def _settings_dir_candidates(game_dir: Path | None) -> list[Path]:
         sibling_root = resolved.parent.parent / proton_sub
         roots = [sibling_root]
         # Only a discovered Steam install can use the primary prefix as a fallback.
-        if not sibling_root.is_dir() and resolved in discover():
-            roots.extend(sroot / "steamapps" / proton_sub for sroot in steam_roots())
+        if not sibling_root.is_dir():
+            roots.extend(prefix / pfx_roaming for prefix in primary_prefixes_for_game(resolved))
         return roots
 
     libraries: set[Path] = set()
@@ -345,12 +351,55 @@ def discover_settings_dirs(game_dir: Path, profile_dir: Path | None = None) -> l
     return list(found)
 
 
-def launch_via_steam() -> None:
-    """Ask the local Steam client to launch Dirt Town via the standard Steam URI."""
+PROTON_MISSING = (
+    'Proton prefix not found. Start Dirt Town once from Steam, close it and reapply, '
+    'or set Steam Launch Options to WINEDLLOVERRIDES="version=n,b" %command%.'
+)
+PROTON_WRITE_FAILED = (
+    'Could not update the Proton DLL override. Close the game and check prefix permissions, '
+    'or set Steam Launch Options to WINEDLLOVERRIDES="version=n,b" %command%.'
+)
+_last_launch_issue: str | None = None
+
+
+def last_launch_issue() -> str | None:
+    return _last_launch_issue
+
+
+def _handler_error(code: int | None = None) -> str:
+    global _last_launch_issue
+    detail = f" (exit {code})" if code is not None else ""
+    _last_launch_issue = (
+        f"The desktop could not open the Steam link{detail}. Try Play in Steam. "
+        "If that works, check the desktop Steam URI handler"
+        + (" and Flatpak integration." if sys.platform.startswith("linux") else ".")
+    )
+    return _last_launch_issue
+
+
+def launch_via_steam() -> subprocess.Popen | None:
+    """Request a launch. A successful URI handoff does not prove the game started."""
+    global _last_launch_issue
+    _last_launch_issue = None
     uri = f"steam://rungameid/{APP_ID}"
-    if sys.platform == "win32":
-        os.startfile(uri)  # type: ignore[attr-defined]
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", uri], start_new_session=True)
-    else:
-        subprocess.Popen(["xdg-open", uri], start_new_session=True)
+    try:
+        if sys.platform == "win32":
+            os.startfile(uri)  # type: ignore[attr-defined]
+            return None
+        opener = "open" if sys.platform == "darwin" else "xdg-open"
+        return subprocess.Popen([opener, uri], start_new_session=True)
+    except OSError as exc:
+        raise RuntimeError(_handler_error()) from exc
+
+
+def monitor_launch(request: subprocess.Popen, schedule: Callable, failed: Callable[[str], None]) -> None:
+    """Observe short-lived desktop handlers without blocking or killing a Steam client."""
+    def poll(remaining: int = 100) -> None:
+        status = request.poll()
+        if status is None:
+            if remaining:
+                schedule(100, lambda: poll(remaining - 1))
+        elif status:
+            failed(_handler_error(status))
+
+    poll()

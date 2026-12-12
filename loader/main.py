@@ -1299,7 +1299,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if state.get("proton_override"):
                     print("Configured Proton DLL override (version=native,builtin) automatically — no Steam Launch Options needed.")
                 else:
-                    print('Proton prefix not found yet; launch Dirt Town once and re-apply, or set Steam Launch Option: WINEDLLOVERRIDES="version=n,b" %command%')
+                    print(state.get("proton_notice", steam.PROTON_MISSING))
         elif args.command == "recover-apply":
             from core import recover_failed_apply
 

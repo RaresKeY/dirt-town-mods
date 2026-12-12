@@ -53,6 +53,7 @@ class DesktopLaunchRecoveryTests(unittest.TestCase):
                 desktop._active_game_dir = lambda: window._active_game_dir(desktop)
                 desktop._typed_profile_dir = lambda: window._typed_profile_dir(desktop)
                 side_effects = Mock()
+                side_effects.steam.return_value = None
                 side_effects.proton.return_value = self.game / "user.reg"
                 stack.enter_context(patch.object(module, "ensure_proton_dll_override", side_effects.proton))
                 stack.enter_context(patch.object(module.steam, "launch_via_steam", side_effects.steam))
@@ -73,7 +74,7 @@ class DesktopLaunchRecoveryTests(unittest.TestCase):
                 else:
                     expected = [call.proton(self.game)] if sys.platform.startswith("linux") and not no_game else []
                     self.assertEqual(side_effects.mock_calls, [*expected, call.steam()])
-                    desktop._set_status_msg.assert_called_once_with("Launched Dirt Town via Steam.", "ok")
+                    desktop._set_status_msg.assert_called_once_with("Steam launch requested.", "info")
                     if showerror is not None:
                         showerror.assert_not_called()
 
