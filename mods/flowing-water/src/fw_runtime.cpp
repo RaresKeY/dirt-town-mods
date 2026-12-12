@@ -1,7 +1,7 @@
 /* Dirt Town Flowing Water — Standalone Runtime Plugin (flowing_water.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 36).
- * Supports Steam App 5275590 Builds 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27314317, 27290801, 27267753, 27184849, and 27140130.
  * Zero conflicts with Visual Overhaul, Heavy Shaders, Materials, DLSS, FSR, or Outlines:
  *   - Overrides ONLY water_patch_fs.dxil, water_patch_culvert_fs.dxil, and water_fs.dxil.
  *   - Uses +1 Texture2D<float4> sampler at space2[stock_samplers] (disjoint from +2/+3 atlas mods).
@@ -86,6 +86,7 @@ using namespace dt_fw;
 #endif
 
 constexpr char kTag[] = "flowing-water";
+constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
@@ -226,6 +227,13 @@ struct WaterBuildTable {
     uint32_t ui_end_combo;
     uint32_t ui_selectable;
     uint32_t ui_default_focus;
+};
+
+constexpr WaterBuildTable kBuild27314317 = {
+    -0x5C60, 0xDADE0u,
+    0x12E5467u, 0x12E559Du, 0x12E4B10u,
+    0x1768FD0u, 0x1768FF0u, 0x1769B30u, 0x1276800u,
+    0x1769270u, 0x17FAB60u, 0x17FB1C0u, 0x180A050u, 0x176A4A0u,
 };
 
 constexpr WaterBuildTable kBuild27290801 = {
@@ -1013,7 +1021,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
 
     const WaterBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27314317Sha)) {
+        tbl = &kBuild27314317;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
         tbl = &kBuild27290801;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
         tbl = &kBuild27267753;

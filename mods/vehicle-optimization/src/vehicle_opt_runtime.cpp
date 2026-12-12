@@ -1,7 +1,7 @@
 /* Dirt Town Stock Vehicle Optimization — Native Runtime Plugin (vehicle_optimization.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 55).
- * Supports Steam App 5275590 Builds 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Distance-based Multi-LOD + Dynamic Load: chains ReadPackOrFile (LoadDigm,
@@ -122,6 +122,7 @@ namespace {
 using namespace dt_vopt;
 
 constexpr char kTag[] = "vehicle-opt";
+constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
@@ -149,12 +150,6 @@ constexpr uint32_t kSdlMipLinear = 1u;
 constexpr uint32_t kSdlAddrClamp = 2u;
 constexpr int kComboHeightRegular = 1 << 2;
 constexpr int kSelectableDisabled = 1 << 3;
-
-// Verified Renderer field offsets (shared across Builds 27290801, 27267753, 27184849, & 27140130).
-constexpr uint32_t kOffRendererCoarseM = 0x614u;
-constexpr uint32_t kOffRendererCoarseFarM = 0x624u;
-constexpr uint32_t kOffRendererCoarseShadow = 0x634u;
-constexpr uint32_t kOffRendererQualityPreset = 0x870u;
 
 struct Point {
     float x, y;
@@ -330,6 +325,10 @@ struct VehicleOptBuildTable {
     uint32_t off_renderer_is_mirror_pass;
     uint32_t off_renderer_debug_flags;
     uint32_t off_world_draws;
+    uint32_t off_renderer_coarse_m;
+    uint32_t off_renderer_coarse_far_m;
+    uint32_t off_renderer_coarse_shadow;
+    uint32_t off_renderer_quality_preset;
     uint32_t read_shader_0;
     uint32_t read_shader_1;
     uint32_t read_shader_target;
@@ -347,12 +346,26 @@ struct VehicleOptBuildTable {
     uint32_t ui_default_focus;
 };
 
+constexpr VehicleOptBuildTable kBuild27314317 = {
+    0x887C2Au, 0xE76D42u, 0xEB8589u, 0x12CF5C0u,
+    0xEB8561u, 0x12CCA90u,
+    0xBCE9EEu, 0x12E3810u,
+    0xC07D6Cu, 0xC07278u, 0xBEBF95u, 0xBDB860u,
+    0xB78u, 0x8D30u, 0x16C20u,
+    0x61Cu, 0x62Cu, 0x63Cu, 0x878u,
+    0x12E5467u, 0x12E559Du, 0x12E4B10u,
+    -0x5C60, 0xDADE0u,
+    0x12DA670u, 0x1768FD0u, 0x1768FF0u, 0x1769B30u, 0x1276800u,
+    0x1769270u, 0x17FAB60u, 0x17FB1C0u, 0x180A050u, 0x176A4A0u,
+};
+
 constexpr VehicleOptBuildTable kBuild27290801 = {
     0x86FE2Au, 0xE69D42u, 0xEAB3D9u, 0x12C0CC0u,
     0xEAB3B1u, 0x12BE190u,
     0xBB6BAEu, 0x12D4F10u,
     0xBEFF2Cu, 0xBEF438u, 0xBD4155u, 0xBC3A20u,
     0xB78u, 0x8D30u, 0x16C00u,
+    0x614u, 0x624u, 0x634u, 0x870u,
     0x12D6B67u, 0x12D6C9Du, 0x12D6210u,
     -0x14560, 0xCAE20u,
     0x12CBD70u, 0x175A6D0u, 0x175A6F0u, 0x175B230u, 0x1267F00u,
@@ -365,6 +378,7 @@ constexpr VehicleOptBuildTable kBuild27267753 = {
     0xB7CC2Eu, 0x1295990u,
     0xBB5F6Cu, 0xBB5478u, 0xB9A1D5u, 0xB89AA0u,
     0xB78u, 0x8D30u, 0x16BE0u,
+    0x614u, 0x624u, 0x634u, 0x870u,
     0x12975E7u, 0x129771Du, 0x1296C90u,
     -0x53AE0, 0x8AE20u,
     0x128C830u, 0x171B150u, 0x171B170u, 0x171BCB0u, 0x1225B40u,
@@ -377,6 +391,7 @@ constexpr VehicleOptBuildTable kBuild27184849 = {
     0xBF6AEEu, 0x13563C0u,
     0xC2A0EBu, 0xC2A7F5u, 0xC11F95u, 0xC02D70u,
     0xB60u, 0x8CF0u, 0x16380u,
+    0x614u, 0x624u, 0x634u, 0x870u,
     0x1358117u, 0x135824Du, 0x13577C0u,
     0x73200, 0x780E0u,
     0x134D3B0u, 0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x12DDBA0u,
@@ -389,6 +404,7 @@ constexpr VehicleOptBuildTable kBuild27140130 = {
     0xBB0F6Eu, 0x12E3580u,
     0xBE376Au, 0xBE3ED5u, 0xBCC685u, 0xBBD230u,
     0xB20u, 0x8C90u, 0x15DF8u,
+    0x614u, 0x624u, 0x634u, 0x870u,
     0x12E5137u, 0x12E525Du, 0x12E47E0u,
     0, 0x0u,
     0x12DA670u, 0x176EA90u, 0x176EAB0u, 0x176F5F0u, 0x126B6E0u,
@@ -450,9 +466,7 @@ struct RuntimeState {
     DtVehicleLodMode lod_mode;
     uint32_t mesh_redirects;
     uint32_t dtuv_uploads;
-    uint32_t off_renderer_is_mirror_pass;
-    uint32_t off_renderer_debug_flags;
-    uint32_t off_world_draws;
+    const VehicleOptBuildTable* profile;
     char game_dir[kMaxPathLen];
     char mod_dir[kMaxPathLen];
     DtUvCatalog catalog;
@@ -2049,9 +2063,9 @@ void WIN_ABI destroy_device_hook(void* device) {
 }
 
 void apply_lod_table_if_changed(uint8_t* renderer_bytes, const LodTableValues& vals) {
-    auto* cm = reinterpret_cast<float*>(renderer_bytes + kOffRendererCoarseM);
-    auto* cf = reinterpret_cast<float*>(renderer_bytes + kOffRendererCoarseFarM);
-    auto* cs = reinterpret_cast<int32_t*>(renderer_bytes + kOffRendererCoarseShadow);
+    auto* cm = reinterpret_cast<float*>(renderer_bytes + g_rt.profile->off_renderer_coarse_m);
+    auto* cf = reinterpret_cast<float*>(renderer_bytes + g_rt.profile->off_renderer_coarse_far_m);
+    auto* cs = reinterpret_cast<int32_t*>(renderer_bytes + g_rt.profile->off_renderer_coarse_shadow);
     for (uint32_t i = 0; i < 4u; ++i) {
         if (cm[i] != vals.coarse_m[i])
             cm[i] = vals.coarse_m[i];
@@ -2190,16 +2204,16 @@ void on_mod_settings_section(float row_height, void*) {
 
 extern "C" void WIN_ABI dt_vopt_pre_mesh_draw(void* renderer, const void* world,
                                               uint32_t site_index, uint8_t is_shadow) {
-    if (!renderer || !world)
+    if (!renderer || !world || !g_rt.profile)
         return;
     ensure_initialized();
 
     auto* r = static_cast<uint8_t*>(renderer);
     const auto* w = static_cast<const uint8_t*>(world);
 
-    const int32_t preset = *reinterpret_cast<const int32_t*>(r + kOffRendererQualityPreset);
-    const uint8_t is_mirror_pass = (g_rt.off_renderer_is_mirror_pass != 0u)
-        ? *(r + g_rt.off_renderer_is_mirror_pass)
+    const int32_t preset = *reinterpret_cast<const int32_t*>(r + g_rt.profile->off_renderer_quality_preset);
+    const uint8_t is_mirror_pass = (g_rt.profile->off_renderer_is_mirror_pass != 0u)
+        ? *(r + g_rt.profile->off_renderer_is_mirror_pass)
         : 0u;
     const bool advance_frame = should_advance_lod_sample(site_index, is_shadow, is_mirror_pass);
 
@@ -2218,9 +2232,9 @@ extern "C" void WIN_ABI dt_vopt_pre_mesh_draw(void* renderer, const void* world,
 
     LodTableValues stock_snap{};
     if (need_capture_stock) {
-        const auto* cm = reinterpret_cast<const float*>(r + kOffRendererCoarseM);
-        const auto* cf = reinterpret_cast<const float*>(r + kOffRendererCoarseFarM);
-        const auto* cs = reinterpret_cast<const int32_t*>(r + kOffRendererCoarseShadow);
+        const auto* cm = reinterpret_cast<const float*>(r + g_rt.profile->off_renderer_coarse_m);
+        const auto* cf = reinterpret_cast<const float*>(r + g_rt.profile->off_renderer_coarse_far_m);
+        const auto* cs = reinterpret_cast<const int32_t*>(r + g_rt.profile->off_renderer_coarse_shadow);
         for (uint32_t i = 0; i < 4u; ++i) {
             stock_snap.coarse_m[i] = cm[i];
             stock_snap.coarse_far_m[i] = cf[i];
@@ -2229,8 +2243,8 @@ extern "C" void WIN_ABI dt_vopt_pre_mesh_draw(void* renderer, const void* world,
     }
 
     if (need_sample) {
-        const uint8_t* draws_begin = *reinterpret_cast<const uint8_t* const*>(w + g_rt.off_world_draws);
-        const uint8_t* draws_end = *reinterpret_cast<const uint8_t* const*>(w + g_rt.off_world_draws + 8u);
+        const uint8_t* draws_begin = *reinterpret_cast<const uint8_t* const*>(w + g_rt.profile->off_world_draws);
+        const uint8_t* draws_end = *reinterpret_cast<const uint8_t* const*>(w + g_rt.profile->off_world_draws + 8u);
         active_vehicles = count_active_vehicles_in_draws(draws_begin, draws_end);
     }
 
@@ -2251,7 +2265,7 @@ extern "C" void WIN_ABI dt_vopt_pre_mesh_draw(void* renderer, const void* world,
 
 extern "C" uint8_t WIN_ABI dt_vopt_mirror_pre(void* renderer, const void* world) {
     (void)world;
-    if (!renderer || g_rt.off_renderer_debug_flags == 0u)
+    if (!renderer || !g_rt.profile || g_rt.profile->off_renderer_debug_flags == 0u)
         return 0u;
     ensure_initialized();
 
@@ -2266,15 +2280,15 @@ extern "C" uint8_t WIN_ABI dt_vopt_mirror_pre(void* renderer, const void* world)
     }
 
     auto* debug_flags = reinterpret_cast<uint32_t*>(
-        static_cast<uint8_t*>(renderer) + g_rt.off_renderer_debug_flags);
+        static_cast<uint8_t*>(renderer) + g_rt.profile->off_renderer_debug_flags);
     return begin_mirror_lod0_guard(debug_flags, should_force_mirror_lod0(enabled, mode, has_mod_meshes));
 }
 
 extern "C" void WIN_ABI dt_vopt_mirror_post(void* renderer, uint8_t guard_token) {
-    if (!renderer || guard_token == 0u || g_rt.off_renderer_debug_flags == 0u)
+    if (!renderer || guard_token == 0u || !g_rt.profile || g_rt.profile->off_renderer_debug_flags == 0u)
         return;
     auto* debug_flags = reinterpret_cast<uint32_t*>(
-        static_cast<uint8_t*>(renderer) + g_rt.off_renderer_debug_flags);
+        static_cast<uint8_t*>(renderer) + g_rt.profile->off_renderer_debug_flags);
     end_mirror_lod0_guard(debug_flags, guard_token);
 }
 
@@ -2285,7 +2299,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const VehicleOptBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27314317Sha)) {
+        tbl = &kBuild27314317;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
         tbl = &kBuild27290801;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
         tbl = &kBuild27267753;
@@ -2294,14 +2310,13 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27290801, 27267753, 27184849, or 27140130); skipping");
+        if (api->log)
+            api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town executable for Vehicle Optimization");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
     g_host_log = api->log;
-    g_rt.off_renderer_is_mirror_pass = tbl->off_renderer_is_mirror_pass;
-    g_rt.off_renderer_debug_flags = tbl->off_renderer_debug_flags;
-    g_rt.off_world_draws = tbl->off_world_draws;
+    g_rt.profile = tbl;
     if (api->game_dir && api->game_dir[0] != '\0')
         str_copy(g_host_game_dir, sizeof(g_host_game_dir), api->game_dir);
     if (api->mod_dir && api->mod_dir[0] != '\0')
