@@ -307,6 +307,22 @@ void test_profile(GameBuild build, const TowBuildTable& profile, const char* exe
     api.exe_sha256 = exe_sha;
     host.reset();
     test_exported_startup(host, api);
+    assert(dt_core_opt::g_core_ctx.build == build);
+    uint8_t ground[0x960]{};
+    const bool shifted = build == GameBuild::Build27314317;
+    auto* fields = dt_core_opt::ground_fields(ground);
+    assert(fields + 0x09C == ground + (shifted ? 0x0B4 : 0x09C));
+    assert(fields + 0x790 == ground + (shifted ? 0x7A8 : 0x790));
+    assert(fields + 0x818 == ground + (shifted ? 0x830 : 0x818));
+
+    DtHostApi unknown = api;
+    std::string different_sha(exe_sha);
+    different_sha.back() = different_sha.back() == '0' ? '1' : '0';
+    unknown.exe_sha256 = different_sha.c_str();
+    host.reset();
+    const auto unsupported = run_startup(host, unknown);
+    assert(unsupported.status == DT_MOD_ERR_UNSUPPORTED_BUILD && !unsupported.multiplayer_eligible);
+    assert(unsupported.transaction_writes == 0 && host.resolved.empty());
 
     for (const CpuFeatures cpu : {CpuFeatures{}, CpuFeatures{true, false, false}}) {
         host.reset();
@@ -402,4 +418,5 @@ int main() {
     test_profile(GameBuild::Build27184849, kBuild27184849, kBuild27184849Sha, 29);
     test_profile(GameBuild::Build27267753, kBuild27267753, kBuild27267753Sha, 6);
     test_profile(GameBuild::Build27290801, kBuild27290801, kBuild27290801Sha, 6);
+    test_profile(GameBuild::Build27314317, kBuild27314317, kBuild27314317Sha, 6);
 }

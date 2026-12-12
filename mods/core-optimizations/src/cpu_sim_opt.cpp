@@ -1,7 +1,7 @@
 /* Dirt Town Core Optimizations — Core CPU Simulation Module (cpu_sim_opt.cpp)
  *
  * Freestanding Win64 compilation unit (zero CRT imports, zero OS imports).
- * Implements dt_core_opt::init_cpu_sim_opt(api, cpu) for Steam builds 27184849 & 27140130:
+ * Implements dt_core_opt::init_cpu_sim_opt(api, cpu) for supported Steam builds:
  *   1. Ground FastDiv32 + pooled O(1) ShadowEditIndex + fused layer fast paths
  *      (readCell, topCell, resolveLayer, clipSheetHeight, readSurfaceHeight)
  *      synchronized across all Ground edit-map & terrain mutators.
@@ -19,7 +19,7 @@ namespace dt_core_opt {
 namespace {
 
 // ============================================================================
-// Verified Steam builds 27184849 & 27140130 RVAs & immutable .rdata bounds
+// Verified Steam build RVAs & immutable .rdata bounds
 // ============================================================================
 struct CpuSimProfile {
     uint32_t rdata_begin;
@@ -55,6 +55,16 @@ constexpr CpuSimProfile kCpuSim27267753 = {
     0x0080E570u, 0x00813B60u, 0x00815BC0u, 0x00816B30u, 0x00819460u, 0x0081CF20u,
     0x00E126D0u, 0x01007010u, 0x010070D0u, 0x01007510u,
     0x3970u, 0x263E8u, 0x940u,
+};
+
+constexpr CpuSimProfile kCpuSim27314317 = {
+    0x01BD0000u, 0x0021C588u,
+    0x01BA5B40u, 0x0045D890u, 0x00460D7Eu,
+    0x004796A0u,
+    0x0084FCF0u, 0x008612D0u, 0x00861420u, 0x00861B90u,
+    0x0085E7E0u, 0x00863DE0u, 0x00865E40u, 0x00866DB0u, 0x0086A360u, 0x0086DE20u,
+    0x00E5A090u, 0x010502D0u, 0x01050390u, 0x010507D0u,
+    0x3990u, 0x26428u, 0x958u,
 };
 
 constexpr CpuSimProfile kCpuSim27290801 = {
@@ -233,9 +243,9 @@ inline void bump_terrain_epoch() {
 // Exact stock edit_map lookup (fallback & new-node pointer capture)
 // ============================================================================
 __attribute__((noinline)) GroundCell* find_in_stock_edit_map(const uint8_t* ground, uint32_t cell) {
-    const uint64_t count = rd_u64(ground + kOffGroundEditMapSize);
+    const uint64_t count = rd_u64(ground_fields(ground) + kOffGroundEditMapSize);
     if (count == 0u) {
-        uint8_t* node = rd_ptr<uint8_t>(ground + kOffGroundEditMapBeforeBegin);
+        uint8_t* node = rd_ptr<uint8_t>(ground_fields(ground) + kOffGroundEditMapBeforeBegin);
         while (node != nullptr) {
             if (rd_u32(node + 0x10u) == cell)
                 return reinterpret_cast<GroundCell*>(node + 0x20u);
@@ -243,11 +253,11 @@ __attribute__((noinline)) GroundCell* find_in_stock_edit_map(const uint8_t* grou
         }
         return nullptr;
     }
-    const uint64_t bucket_count = rd_u64(ground + kOffGroundEditMapBucketCount);
+    const uint64_t bucket_count = rd_u64(ground_fields(ground) + kOffGroundEditMapBucketCount);
     if (bucket_count == 0u)
         return nullptr;
     const uint64_t bkt = static_cast<uint64_t>(cell) % bucket_count;
-    uint8_t* const* buckets = rd_ptr<uint8_t* const>(ground + kOffGroundEditMapBuckets);
+    uint8_t* const* buckets = rd_ptr<uint8_t* const>(ground_fields(ground) + kOffGroundEditMapBuckets);
     if (!buckets)
         return nullptr;
     uint8_t* const* prev = reinterpret_cast<uint8_t* const*>(buckets[bkt]);
@@ -278,29 +288,29 @@ inline GroundCell* read_cell_known(
     uint32_t block,
     uint32_t local_idx
 ) {
-    const uint32_t* cpu_gen = rd_ptr<const uint32_t>(ground + kOffGroundBlockCpuGen);
-    const uint32_t* gpu_gen = rd_ptr<const uint32_t>(ground + kOffGroundBlockGpuGen);
+    const uint32_t* cpu_gen = rd_ptr<const uint32_t>(ground_fields(ground) + kOffGroundBlockCpuGen);
+    const uint32_t* gpu_gen = rd_ptr<const uint32_t>(ground_fields(ground) + kOffGroundBlockGpuGen);
     if (cpu_gen[block] < gpu_gen[block]) {
-        uint8_t* stale = rd_ptr<uint8_t>(ground + kOffGroundBlockStaleFlags);
+        uint8_t* stale = rd_ptr<uint8_t>(ground_fields(ground) + kOffGroundBlockStaleFlags);
         // Non-atomic read guard before LOCK OR, matching exact stock semantics.
         if ((stale[block] & 1u) == 0u) {
             __atomic_fetch_or(&stale[block], static_cast<uint8_t>(1u), __ATOMIC_SEQ_CST);
         }
     }
 
-    const uint32_t* blk_edits = rd_ptr<const uint32_t>(ground + kOffGroundBlockEditCount);
+    const uint32_t* blk_edits = rd_ptr<const uint32_t>(ground_fields(ground) + kOffGroundBlockEditCount);
     if (blk_edits[block] != 0u) {
         // Restrict ShadowEditIndex fast path to the sim owner thread so worker threads
         // never race with writeCell / flushBlock / Ground::init mutations.
         if (is_sim_owner_strict(g_sim_owner_tid)) {
-            const uint64_t edit_size = rd_u64(ground + kOffGroundEditMapSize);
+            const uint64_t edit_size = rd_u64(ground_fields(ground) + kOffGroundEditMapSize);
             if (g_shadow_index.can_serve(ground, edit_size)) {
                 bool has_slot = false;
                 void* edited = g_shadow_index.lookup_in_block(block, local_idx, has_slot);
                 if (has_slot) {
                     if (edited != nullptr)
                         return static_cast<GroundCell*>(edited);
-                    return rd_ptr<GroundCell>(ground + kOffGroundBaseCells) + cell;
+                    return rd_ptr<GroundCell>(ground_fields(ground) + kOffGroundBaseCells) + cell;
                 }
             }
         }
@@ -309,15 +319,15 @@ inline GroundCell* read_cell_known(
             return edited;
     }
 
-    return rd_ptr<GroundCell>(ground + kOffGroundBaseCells) + cell;
+    return rd_ptr<GroundCell>(ground_fields(ground) + kOffGroundBaseCells) + cell;
 }
 
 // ============================================================================
 // Hooked Ground hot readers & layer resolvers
 // ============================================================================
 GroundCell* DT_WIN_ABI hook_ground_read_cell(uint8_t* ground, uint32_t cell) {
-    const uint32_t width = rd_u32(ground + kOffGroundWidth);
-    const uint32_t blocks_x = rd_u32(ground + kOffGroundBlocksX);
+    const uint32_t width = rd_u32(ground_fields(ground) + kOffGroundWidth);
+    const uint32_t blocks_x = rd_u32(ground_fields(ground) + kOffGroundBlocksX);
     const FastDiv32 fd = resolve_fast_div(width);
     uint32_t row = 0u;
     uint32_t col = 0u;
@@ -328,8 +338,8 @@ GroundCell* DT_WIN_ABI hook_ground_read_cell(uint8_t* ground, uint32_t cell) {
 }
 
 const GroundCell* DT_WIN_ABI hook_ground_top_cell(uint8_t* ground, uint32_t cell) {
-    const uint32_t width = rd_u32(ground + kOffGroundWidth);
-    const uint32_t blocks_x = rd_u32(ground + kOffGroundBlocksX);
+    const uint32_t width = rd_u32(ground_fields(ground) + kOffGroundWidth);
+    const uint32_t blocks_x = rd_u32(ground_fields(ground) + kOffGroundBlocksX);
     const FastDiv32 fd = resolve_fast_div(width);
     uint32_t row = 0u;
     uint32_t col = 0u;
@@ -337,11 +347,11 @@ const GroundCell* DT_WIN_ABI hook_ground_top_cell(uint8_t* ground, uint32_t cell
     uint32_t local_idx = 0u;
     fd.cell_to_block_local(cell, blocks_x, row, col, block, local_idx);
 
-    const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground + kOffGroundBlockSheetIds)[block];
+    const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground_fields(ground) + kOffGroundBlockSheetIds)[block];
     const int32_t count = static_cast<int32_t>(vec.end - vec.begin);
     const GroundCell* best = read_cell_known(ground, cell, block, local_idx);
     if (count > 0) {
-        const GroundCell* sheets = rd_ptr<const GroundCell>(ground + kOffGroundSheetCells);
+        const GroundCell* sheets = rd_ptr<const GroundCell>(ground_fields(ground) + kOffGroundSheetCells);
         const uint32_t* ids = vec.begin;
         for (int32_t i = 0; i < count; ++i) {
             const GroundCell* cand = sheets + (static_cast<uint64_t>(ids[i]) << 10u) + local_idx;
@@ -356,8 +366,8 @@ const GroundCell* DT_WIN_ABI hook_ground_top_cell(uint8_t* ground, uint32_t cell
 
 // Exact Win64 sret ABI: rcx=LayerRef* out, rdx=Ground*, r8d=cell, xmm3=y; returns out in rax.
 LayerRef* DT_WIN_ABI hook_ground_resolve_layer(LayerRef* out, uint8_t* ground, uint32_t cell, float y) {
-    const uint32_t width = rd_u32(ground + kOffGroundWidth);
-    const uint32_t blocks_x = rd_u32(ground + kOffGroundBlocksX);
+    const uint32_t width = rd_u32(ground_fields(ground) + kOffGroundWidth);
+    const uint32_t blocks_x = rd_u32(ground_fields(ground) + kOffGroundBlocksX);
     const FastDiv32 fd = resolve_fast_div(width);
     uint32_t row = 0u;
     uint32_t col = 0u;
@@ -369,7 +379,7 @@ LayerRef* DT_WIN_ABI hook_ground_resolve_layer(LayerRef* out, uint8_t* ground, u
     out->sheet_idx = -1;
     out->local_idx = local_idx;
 
-    const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground + kOffGroundBlockSheetIds)[block];
+    const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground_fields(ground) + kOffGroundBlockSheetIds)[block];
     const int32_t count = static_cast<int32_t>(vec.end - vec.begin);
     if (count == 0)
         return out;
@@ -381,7 +391,7 @@ LayerRef* DT_WIN_ABI hook_ground_resolve_layer(LayerRef* out, uint8_t* ground, u
     float best_base_y = base->base_y;
     uint32_t best_idx = 0u;
     bool found = false;
-    const GroundCell* sheets = rd_ptr<const GroundCell>(ground + kOffGroundSheetCells);
+    const GroundCell* sheets = rd_ptr<const GroundCell>(ground_fields(ground) + kOffGroundSheetCells);
     const uint32_t* ids = vec.begin;
 
     for (int32_t i = 0; i < count; ++i) {
@@ -404,8 +414,8 @@ LayerRef* DT_WIN_ABI hook_ground_resolve_layer(LayerRef* out, uint8_t* ground, u
 }
 
 float DT_WIN_ABI hook_ground_clip_sheet_height(uint8_t* ground, uint32_t cell, float y) {
-    const uint32_t width = rd_u32(ground + kOffGroundWidth);
-    const uint32_t blocks_x = rd_u32(ground + kOffGroundBlocksX);
+    const uint32_t width = rd_u32(ground_fields(ground) + kOffGroundWidth);
+    const uint32_t blocks_x = rd_u32(ground_fields(ground) + kOffGroundBlocksX);
     const FastDiv32 fd = resolve_fast_div(width);
     uint32_t row = 0u;
     uint32_t col = 0u;
@@ -413,12 +423,12 @@ float DT_WIN_ABI hook_ground_clip_sheet_height(uint8_t* ground, uint32_t cell, f
     uint32_t local_idx = 0u;
     fd.cell_to_block_local(cell, blocks_x, row, col, block, local_idx);
 
-    const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground + kOffGroundBlockSheetIds)[block];
+    const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground_fields(ground) + kOffGroundBlockSheetIds)[block];
     const int32_t count = static_cast<int32_t>(vec.end - vec.begin);
     if (count <= 0)
         return y;
 
-    const GroundCell* sheets = rd_ptr<const GroundCell>(ground + kOffGroundSheetCells);
+    const GroundCell* sheets = rd_ptr<const GroundCell>(ground_fields(ground) + kOffGroundSheetCells);
     const uint32_t* ids = vec.begin;
     for (int32_t i = 0; i < count; ++i) {
         const GroundCell* cand = sheets + (static_cast<uint64_t>(ids[i]) << 10u) + local_idx;
@@ -457,11 +467,11 @@ inline float read_surface_height_coords(
 
     const GroundCell* chosen = read_cell_known(ground, cell, block, local_idx);
     if constexpr (CheckSheets) {
-        const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground + kOffGroundBlockSheetIds)[block];
+        const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground_fields(ground) + kOffGroundBlockSheetIds)[block];
         const int32_t count = static_cast<int32_t>(vec.end - vec.begin);
         if (count > 0) {
             float best_base_y = chosen->base_y;
-            const GroundCell* sheets = rd_ptr<const GroundCell>(ground + kOffGroundSheetCells);
+            const GroundCell* sheets = rd_ptr<const GroundCell>(ground_fields(ground) + kOffGroundSheetCells);
             const uint32_t* ids = vec.begin;
             for (int32_t i = 0; i < count; ++i) {
                 const GroundCell* cand = sheets + (static_cast<uint64_t>(ids[i]) << 10u) + local_idx;
@@ -483,8 +493,8 @@ inline float read_surface_height_coords(
 
 float DT_WIN_ABI hook_world_read_surface_height(uint8_t* world, uint32_t cell, float y) {
     uint8_t* ground = world + g_off_world_ground;
-    const uint32_t width = rd_u32(ground + kOffGroundWidth);
-    const uint32_t blocks_x = rd_u32(ground + kOffGroundBlocksX);
+    const uint32_t width = rd_u32(ground_fields(ground) + kOffGroundWidth);
+    const uint32_t blocks_x = rd_u32(ground_fields(ground) + kOffGroundBlocksX);
     const FastDiv32 fd = resolve_fast_div(width);
     uint32_t row = 0u;
     uint32_t col = 0u;
@@ -493,11 +503,11 @@ float DT_WIN_ABI hook_world_read_surface_height(uint8_t* world, uint32_t cell, f
     fd.cell_to_block_local(cell, blocks_x, row, col, block, local_idx);
 
     const GroundCell* chosen = read_cell_known(ground, cell, block, local_idx);
-    const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground + kOffGroundBlockSheetIds)[block];
+    const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground_fields(ground) + kOffGroundBlockSheetIds)[block];
     const int32_t count = static_cast<int32_t>(vec.end - vec.begin);
     if (count > 0) {
         float best_base_y = chosen->base_y;
-        const GroundCell* sheets = rd_ptr<const GroundCell>(ground + kOffGroundSheetCells);
+        const GroundCell* sheets = rd_ptr<const GroundCell>(ground_fields(ground) + kOffGroundSheetCells);
         const uint32_t* ids = vec.begin;
         for (int32_t i = 0; i < count; ++i) {
             const GroundCell* cand = sheets + (static_cast<uint64_t>(ids[i]) << 10u) + local_idx;
@@ -520,15 +530,15 @@ float DT_WIN_ABI hook_world_read_surface_height(uint8_t* world, uint32_t cell, f
 // 512-Slot Epoch-Keyed Soil-Stencil Hooks (neighborWallHeight & ridgeFactor)
 // ============================================================================
 inline bool world_has_any_sheets(const uint8_t* ground) {
-    return rd_u64(ground + kOffGroundSheetCells) != rd_u64(ground + kOffGroundSheetCellsEnd);
+    return rd_u64(ground_fields(ground) + kOffGroundSheetCells) != rd_u64(ground_fields(ground) + kOffGroundSheetCellsEnd);
 }
 
 float DT_WIN_ABI hook_world_neighbor_wall_height(uint8_t* world, uint32_t cell, float y) {
     uint8_t* ground = world + g_off_world_ground;
-    const uint32_t width = rd_u32(ground + kOffGroundWidth);
-    const uint32_t height = rd_u32(ground + kOffGroundHeight);
-    const uint32_t blocks_x = rd_u32(ground + kOffGroundBlocksX);
-    const uint32_t blocks_y = rd_u32(ground + kOffGroundBlocksY);
+    const uint32_t width = rd_u32(ground_fields(ground) + kOffGroundWidth);
+    const uint32_t height = rd_u32(ground_fields(ground) + kOffGroundHeight);
+    const uint32_t blocks_x = rd_u32(ground_fields(ground) + kOffGroundBlocksX);
+    const uint32_t blocks_y = rd_u32(ground_fields(ground) + kOffGroundBlocksY);
 
     const FastDiv32 fd = resolve_fast_div(width);
     uint32_t row = 0u;
@@ -539,7 +549,7 @@ float DT_WIN_ABI hook_world_neighbor_wall_height(uint8_t* world, uint32_t cell, 
     const uint32_t by = row >> 5u;
     const bool any_sheets = world_has_any_sheets(ground);
     const auto* block_sheets = any_sheets
-        ? rd_ptr<const BlockSheetVec>(ground + kOffGroundBlockSheetIds)
+        ? rd_ptr<const BlockSheetVec>(ground_fields(ground) + kOffGroundBlockSheetIds)
         : nullptr;
     const bool use_cache = is_sim_owner_strict(g_sim_owner_tid);
 
@@ -589,10 +599,10 @@ float DT_WIN_ABI hook_world_ridge_factor(
     float y
 ) {
     uint8_t* ground = world + g_off_world_ground;
-    const uint32_t width = rd_u32(ground + kOffGroundWidth);
-    const uint32_t height = rd_u32(ground + kOffGroundHeight);
-    const uint32_t blocks_x = rd_u32(ground + kOffGroundBlocksX);
-    const uint32_t blocks_y = rd_u32(ground + kOffGroundBlocksY);
+    const uint32_t width = rd_u32(ground_fields(ground) + kOffGroundWidth);
+    const uint32_t height = rd_u32(ground_fields(ground) + kOffGroundHeight);
+    const uint32_t blocks_x = rd_u32(ground_fields(ground) + kOffGroundBlocksX);
+    const uint32_t blocks_y = rd_u32(ground_fields(ground) + kOffGroundBlocksY);
 
     const FastDiv32 fd = resolve_fast_div(width);
     uint32_t row = 0u;
@@ -605,7 +615,7 @@ float DT_WIN_ABI hook_world_ridge_factor(
     const uint32_t cell_top_bits = float_to_bits(cell_top);
     const bool any_sheets = world_has_any_sheets(ground);
     const auto* block_sheets = any_sheets
-        ? rd_ptr<const BlockSheetVec>(ground + kOffGroundBlockSheetIds)
+        ? rd_ptr<const BlockSheetVec>(ground_fields(ground) + kOffGroundBlockSheetIds)
         : nullptr;
     const bool use_cache = is_sim_owner_strict(g_sim_owner_tid);
 
@@ -704,7 +714,7 @@ inline void sync_shadow_after_write(uint8_t* ground, uint32_t cell, uint64_t bef
         __atomic_store_n(&g_shadow_index.overflowed, 1u, __ATOMIC_RELEASE);
         return;
     }
-    const uint64_t after_size = rd_u64(ground + kOffGroundEditMapSize);
+    const uint64_t after_size = rd_u64(ground_fields(ground) + kOffGroundEditMapSize);
     if (g_shadow_index.bound_ground != ground) {
         if (before_size == 0u) {
             g_shadow_index.reset_for(ground);
@@ -715,8 +725,8 @@ inline void sync_shadow_after_write(uint8_t* ground, uint32_t cell, uint64_t bef
     if (after_size == before_size)
         return;
     if (after_size == before_size + 1u && g_shadow_index.overflowed == 0u) {
-        const uint32_t width = rd_u32(ground + kOffGroundWidth);
-        const uint32_t blocks_x = rd_u32(ground + kOffGroundBlocksX);
+        const uint32_t width = rd_u32(ground_fields(ground) + kOffGroundWidth);
+        const uint32_t blocks_x = rd_u32(ground_fields(ground) + kOffGroundBlocksX);
         if (width == 0u) {
             g_shadow_index.overflowed = 1u;
             return;
@@ -1000,13 +1010,13 @@ namespace dt_core_opt {
 namespace {
 
 void DT_WIN_ABI hook_ground_write_cell(uint8_t* ground, uint32_t cell, const GroundCell* val) {
-    const uint64_t before_size = ground ? rd_u64(ground + kOffGroundEditMapSize) : 0u;
+    const uint64_t before_size = ground ? rd_u64(ground_fields(ground) + kOffGroundEditMapSize) : 0u;
     dt_tramp_write_cell(ground, cell, val);
     sync_shadow_after_write(ground, cell, before_size);
 }
 
 void DT_WIN_ABI hook_ground_write_cell_quiet(uint8_t* ground, uint32_t cell, const GroundCell* val) {
-    const uint64_t before_size = ground ? rd_u64(ground + kOffGroundEditMapSize) : 0u;
+    const uint64_t before_size = ground ? rd_u64(ground_fields(ground) + kOffGroundEditMapSize) : 0u;
     dt_tramp_write_cell_quiet(ground, cell, val);
     sync_shadow_after_write(ground, cell, before_size);
 }
@@ -1014,8 +1024,8 @@ void DT_WIN_ABI hook_ground_write_cell_quiet(uint8_t* ground, uint32_t cell, con
 void DT_WIN_ABI hook_ground_flush_block(uint8_t* ground, uint32_t block) {
     bool had_edits = false;
     if (ground) {
-        const uint32_t* edit_cnt = rd_ptr<const uint32_t>(ground + kOffGroundBlockEditCount);
-        const uint32_t* water_cnt = rd_ptr<const uint32_t>(ground + kOffGroundBlockWaterEditCount);
+        const uint32_t* edit_cnt = rd_ptr<const uint32_t>(ground_fields(ground) + kOffGroundBlockEditCount);
+        const uint32_t* water_cnt = rd_ptr<const uint32_t>(ground_fields(ground) + kOffGroundBlockWaterEditCount);
         had_edits = (edit_cnt && edit_cnt[block] != 0u) || (water_cnt && water_cnt[block] != 0u);
     }
     dt_tramp_flush_block(ground, block);
@@ -1023,7 +1033,7 @@ void DT_WIN_ABI hook_ground_flush_block(uint8_t* ground, uint32_t block) {
         return;
     if (had_edits)
         bump_terrain_epoch();
-    const uint64_t after_size = rd_u64(ground + kOffGroundEditMapSize);
+    const uint64_t after_size = rd_u64(ground_fields(ground) + kOffGroundEditMapSize);
     if (!is_sim_owner_strict(g_sim_owner_tid)) {
         __atomic_store_n(&g_shadow_index.overflowed, 1u, __ATOMIC_RELEASE);
         return;
@@ -1044,8 +1054,9 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     if (!api || !api->resolve_rva || !api->hook_jump || !api->hook_call)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27290801) ? kCpuSim27290801
-                            : (g_core_ctx.build == GameBuild::Build27267753) ? kCpuSim27267753
+    const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27314317) ? kCpuSim27314317
+                           : (g_core_ctx.build == GameBuild::Build27290801) ? kCpuSim27290801
+                           : (g_core_ctx.build == GameBuild::Build27267753) ? kCpuSim27267753
                            : (g_core_ctx.build == GameBuild::Build27184849) ? kCpuSim27184849
                                                                             : kCpuSim27140130;
     g_off_world_ground = p.off_world_ground;
@@ -1072,6 +1083,9 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     static constexpr uint8_t kExpPush8[12] = {
         0x41u, 0x57u, 0x41u, 0x56u, 0x41u, 0x55u, 0x41u, 0x54u,
         0x55u, 0x57u, 0x56u, 0x53u
+    };
+    static constexpr uint8_t kExpGroundReadCell27314317[10] = {
+        0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x30u, 0x08u, 0x00u, 0x00u
     };
     static constexpr uint8_t kExpGroundReadCell[10] = {
         0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x18u, 0x08u, 0x00u, 0x00u
@@ -1167,7 +1181,9 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
 
     // 2. Install Ground FastDiv + O(1) ShadowEditIndex & layer fast paths.
     rc = api->hook_jump(
-        p.ground_read_cell, kExpGroundReadCell, sizeof(kExpGroundReadCell),
+        p.ground_read_cell,
+        g_core_ctx.build == GameBuild::Build27314317 ? kExpGroundReadCell27314317 : kExpGroundReadCell,
+        sizeof(kExpGroundReadCell),
         reinterpret_cast<void*>(&hook_ground_read_cell), nullptr
     );
     if (rc != DT_MOD_OK) {

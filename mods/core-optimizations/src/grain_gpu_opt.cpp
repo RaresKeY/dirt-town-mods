@@ -61,6 +61,18 @@ constexpr GrainGpuProfile kGrainGpu27267753 = {
     {0x48u, 0x83u, 0xECu, 0x38u, 0x48u, 0x83u, 0x3Du, 0xD4u, 0x8Eu, 0xE3u, 0x00u, 0x00u},
 };
 
+constexpr GrainGpuProfile kGrainGpu27314317 = {
+    0x110DF37u, 0x12F74B0u, 0x110D569u, 0xC2AFB0u,
+    0x12E8360u, 0x12E8470u, 0x14AF330u,
+    0x12FB044u, 0xC2D2EFu, 0x12E3530u,
+    0x212B3A0u, 0x2129300u, 0x2129301u, 0x2129302u, 0x2129304u,
+    0x2129318u, 0x2129320u, 0x2129340u, 0x212B350u, 0x212B370u, 0x212B3B8u,
+    0xE6A496u, 0xBA1192u, 0x12F64A0u,
+    0x12F80CFu, 0x12F3B30u, 0x1BA5B40u, 0x1BA5AE0u,
+    0xC2C601u, 0xC2C6B8u,
+    {0x48u, 0x83u, 0xECu, 0x38u, 0x48u, 0x83u, 0x3Du, 0x34u, 0x30u, 0xE4u, 0x00u, 0x00u},
+};
+
 constexpr GrainGpuProfile kGrainGpu27290801 = {
     0x10FF2B8u, 0x12E8BB0u, 0x10FE909u, 0xC13070u,
     0x12D9A60u, 0x12D9B70u, 0x14A0A30u,
@@ -140,6 +152,13 @@ constexpr size_t kGroundFlagCPtr = 0x4C0u;
 constexpr size_t kGroundFlagDPtr = 0x4F0u;
 
 // Expected stock bytes at ground_flag_pack_site (32 bytes: 4 pointer loads + lea r8, [r14+rdx]).
+constexpr uint8_t kExpectedGroundFlagPack27314317[32] = {
+    0x49u, 0x8Bu, 0xBFu, 0xA8u, 0x07u, 0x00u, 0x00u,
+    0x49u, 0x8Bu, 0xB7u, 0xA8u, 0x04u, 0x00u, 0x00u,
+    0x4Du, 0x8Bu, 0x9Fu, 0xD8u, 0x04u, 0x00u, 0x00u,
+    0x4Du, 0x8Bu, 0xAFu, 0x08u, 0x05u, 0x00u, 0x00u,
+    0x4Du, 0x8Du, 0x04u, 0x16u,
+};
 constexpr uint8_t kExpectedGroundFlagPack[32] = {
     0x49u, 0x8Bu, 0xBFu, 0x90u, 0x07u, 0x00u, 0x00u,
     0x49u, 0x8Bu, 0xB7u, 0x90u, 0x04u, 0x00u, 0x00u,
@@ -454,7 +473,7 @@ extern "C" __attribute__((used)) void DT_WIN_ABI dt_ground_flag_pack_dispatch(
 ) {
     if (!ground || !dst || count == 0u)
         return;
-    const auto* const g = static_cast<const uint8_t*>(ground);
+    const auto* const g = ground_fields(static_cast<const uint8_t*>(ground));
     const auto* const src_base = *reinterpret_cast<const uint8_t* const*>(g + kGroundBaseFlagsPtr);
     const auto* const flag_b = *reinterpret_cast<const uint8_t* const*>(g + kGroundFlagBPtr);
     const auto* const flag_c = *reinterpret_cast<const uint8_t* const*>(g + kGroundFlagCPtr);
@@ -498,6 +517,7 @@ uint32_t init_grain_gpu_opt(const DtHostApi* api, const CpuFeatures& cpu) {
         return DT_MOD_ERR_INVALID_ARG;
 
     switch (g_core_ctx.build) {
+        case GameBuild::Build27314317: g_gpu_prof = &kGrainGpu27314317; break;
         case GameBuild::Build27290801: g_gpu_prof = &kGrainGpu27290801; break;
         case GameBuild::Build27267753: g_gpu_prof = &kGrainGpu27267753; break;
         case GameBuild::Build27184849: g_gpu_prof = &kGrainGpu27184849; break;
@@ -609,7 +629,7 @@ uint32_t init_grain_gpu_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     // 4. Branchless AVX2 / scalar ground flag packing.
     rc = api->hook_jump(
         p.ground_flag_pack_site,
-        kExpectedGroundFlagPack,
+        g_core_ctx.build == GameBuild::Build27314317 ? kExpectedGroundFlagPack27314317 : kExpectedGroundFlagPack,
         sizeof(kExpectedGroundFlagPack),
         reinterpret_cast<void*>(&dt_ground_flag_pack_trampoline),
         nullptr

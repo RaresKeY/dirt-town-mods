@@ -19,6 +19,8 @@
 
 namespace dt_core_opt {
 
+constexpr char kBuild27314317Sha[] =
+    "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] =
     "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] =
@@ -33,7 +35,14 @@ enum class GameBuild : uint8_t {
     Build27184849 = 1,
     Build27267753 = 2,
     Build27290801 = 3,
+    Build27314317 = 4,
 };
+
+// Ground dimensions, storage, generation counters and GPU flag sources moved together.
+// World and revision offsets remain absolute in the CPU profile.
+constexpr size_t ground_field_shift(GameBuild build) {
+    return build == GameBuild::Build27314317 ? 0x18u : 0u;
+}
 
 struct CpuFeatures {
     bool has_avx2 = false;
@@ -52,6 +61,11 @@ struct CoreRuntimeContext {
 };
 
 extern CoreRuntimeContext g_core_ctx;
+
+template <typename Byte>
+inline Byte* ground_fields(Byte* ground) {
+    return ground + ground_field_shift(g_core_ctx.build);
+}
 
 inline uintptr_t game_va(uint32_t rva) {
     return g_core_ctx.game_base + static_cast<uintptr_t>(rva);
