@@ -6653,12 +6653,12 @@ def _remove_chainload_companions(
 
 
 def _select_hybrid_official_payloads(
-    mod: ModPackage, expected_format: int | None, warnings: list[str],
+    mod: ModPackage, expected_format: int | None, warnings: list[str], *, verified: bool,
 ) -> list[tuple[str, Path]]:
-    if not mod.deploy_meta.get("has_official_subdir") or expected_format == 0:
+    if not mod.deploy_meta.get("has_official_subdir") or (verified and expected_format == 0):
         return []
     formats = mod.deploy_meta.get("official_subdir_formats", {})
-    selected: list[tuple[str, Path]] = []
+    candidates = []
     for raw_id in mod.deploy_meta.get("official_subdirs", ()):
         sub_id = str(raw_id)
         if not SAFE_DIRNAME_RE.fullmatch(sub_id):
@@ -6668,6 +6668,14 @@ def _select_hybrid_official_payloads(
             continue
         value = formats.get(sub_id) if isinstance(formats, dict) else None
         declared_format = value if type(value) is int else 1
+        candidates.append((sub_id, source, declared_format))
+
+    # Steam can identify a preferred variant without verifying the executable.
+    # Keep a sole fallback until the executable itself rules it out.
+    if not verified and not any(fmt == expected_format for _, _, fmt in candidates):
+        return [(sub_id, source) for sub_id, source, _ in candidates]
+    selected = []
+    for sub_id, source, declared_format in candidates:
         if expected_format in OFFICIAL_MOD_FORMATS and declared_format != expected_format:
             warnings.append(
                 f"Skipped hybrid official pack '{sub_id}' from '{mod.id}'. "
@@ -7630,9 +7638,9 @@ def deploy_to_steam(
         cleanup_profile = prev_profile_dir
         same_profile = cleanup_profile == effective_profile_dir
         expected_off_fmt = expected_official_format_for_build(active_build, steam_branch)
-        verified_hybrid_format = expected_off_fmt if detected_build is not None else None
         hybrid_official = {
-            mod.id: _select_hybrid_official_payloads(mod, verified_hybrid_format, warnings) for mod in community_mods
+            mod.id: _select_hybrid_official_payloads(mod, expected_off_fmt, warnings, verified=detected_build is not None)
+            for mod in community_mods
         } if effective_profile_dir is not None else {}
         requested_maps = [str(name) for mod in map_mods for name in mod.deploy_meta.get("site_names", ())]
         requested_official = [str(mod.deploy_meta.get("official_id", mod.id)) for mod in official_mods]
