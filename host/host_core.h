@@ -1403,6 +1403,35 @@ inline bool detect_graphics_settings_reg(const uint8_t prev3[3], bool& out_use_r
     return false;
 }
 
+// Match released DLL bytes, since package versions can be reused across builds.
+struct AvatarCrashDll {
+    uint32_t size;
+    const char* sha256;
+};
+
+constexpr AvatarCrashDll kAvatarCrashDlls[] = {
+    {193024u, "688c468b77ece96456433a44855b62feda194f1ef841e44f23464c12ed6cc1e3"},
+    {193536u, "be322ae8b4e32b85fc98554d36e0db92c202d2f42bc7f9e442fd2c2b743f0561"},
+    {367616u, "cd0d5832a2babace5d34cdde4f7975cefad6f037b599be389d5c829249204579"},
+    {368128u, "73382757ab00c9ab08ad8f260302fa7b3f118e1a3251138ebcc85d285eba6ebe"},
+    {369152u, "9941276e87f0c37c714e5eb136e2a694a2771614cacc76e8bfb3b86610941360"},
+    {915968u, "cd78d252b53a0135e551549e36708f42bf67d08cadec806bdd8687ddac7656f0"},
+    {916992u, "14366a6d97633a100969c22a64e32f99543fb939184ec3b237222747aa46e48a"},
+    {934912u, "eb1012580ff2d3dfe549138b79345b858236ca8ebfaf88115b2773f9d2b3f783"},
+    {967680u, "7ea69ca235ed854b64ff1358b3bfbb7a2804ddecbaff75ee1f2efccb4e3bd830"},
+};
+
+inline bool uses_expanded_avatar(const char* exe_sha) {
+    return exe_sha && (cstr_eq(exe_sha, kStockBuild27290801Sha) || cstr_eq(exe_sha, kStockBuild27267753Sha));
+}
+
+inline const char* avatar_crash_digest(uint32_t size) {
+    for (const auto& entry : kAvatarCrashDlls) {
+        if (entry.size == size) return entry.sha256;
+    }
+    return nullptr;
+}
+
 inline bool plugin_supports_exe(const DiscoveredPlugin& p, const char* exe_sha256) {
     if (!exe_sha256 || !exe_sha256[0])
         return p.allow_unknown_build;

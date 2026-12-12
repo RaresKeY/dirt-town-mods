@@ -1745,6 +1745,39 @@ class TestLoader(unittest.TestCase):
                 self.assertFalse(gone.exists(), f"Stale managed artifact remained after uninstall: {gone}")
             self.assertEqual((profile_dir / "saves/slot1.sav").read_bytes(), b"PLAYER_SAVE")
 
+    def test_known_avatar_crash_requires_exact_plugin_and_game(self):
+        import re
+
+        header = (ROOT / "host/host_core.h").read_text()
+        entries = re.findall(r'\{(\d+)u, "([0-9a-f]{64})"\}', header.split("kAvatarCrashDlls[] = {")[1].split("};")[0])
+        self.assertEqual(len(entries), len(core._AVATAR_CRASH_DLLS))
+        self.assertEqual({int(size): digest for size, digest in entries}, core._AVATAR_CRASH_DLLS)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit, data, game = root / "kit", root / "data", root / "game"
+            (kit / "runtime").mkdir(parents=True)
+            (kit / "runtime/version.dll").write_bytes(make_synthetic_win64_dll(b"HOST"))
+            game.mkdir()
+            (game / "dirttown.exe").write_bytes(b"new layout")
+            exe = sha256_file(game / "dirttown.exe")
+            source = root / "vehicle.zip"
+            dll = make_synthetic_plugin_zip(source, "vehicle", "Vehicle", "renamed.dll", exe)
+            vehicle = core.import_mod_zip(source, data)
+            child = replace(vehicle, id="child", requires=("vehicle",), plugin_dll=None)
+            with patch.dict(core.KNOWN_STOCK_BUILDS, {exe: ("27290801", core.STOCK_MANIFEST)}), \
+                 patch.object(core, "_EXPANDED_AVATAR_EXES", {exe}), \
+                 patch.dict(core._AVATAR_CRASH_DLLS, {len(dll): sha256_bytes(dll)}):
+                report = core.mod_build_compatibility([vehicle, child], exe, "27290801", "public")
+                self.assertEqual([r.status for r in report], ["Plugin update required", "Blocked by dependency"])
+                self.assertTrue(all(r.excluded for r in report))
+                self.assertFalse(replace(vehicle, allow_unknown_build=True).supports_exe(exe))
+                self.assertTrue(replace(vehicle, stock_exe_sha256=core.STOCK_EXE_SHA256).supports_exe(core.STOCK_EXE_SHA256))
+                with self.assertRaisesRegex(ValueError, "Update this plugin"):
+                    core.deploy_to_steam(game, [vehicle], kit, data, LOADER_DIR, verify_depot=False)
+                self.assertEqual(list(game.iterdir()), [game / "dirttown.exe"])
+                vehicle.plugin_dll.write_bytes(dll[:-1] + bytes([dll[-1] ^ 1]))
+                self.assertTrue(vehicle.supports_exe(exe))
+
     def test_staging_build_compatibility_preview_and_subset_apply(self) -> None:
         import main as cli
 

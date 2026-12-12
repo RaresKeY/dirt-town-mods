@@ -309,6 +309,15 @@ and the declared official format on recognized builds. It identifies excluded
 mods, unverified packages, and dependencies blocked by exclusions or missing
 selections. Apply separately validates files, providers, and conflicts.
 
+On executables 27267753 and 27290801, **Plugin update required** flags
+specific QH-400 and Vehicle Framework DLLs from 0.6.2 through 0.6.9,
+ the affected Vehicle Framework 0.2.2 build, and RIDGE 10 DLLs from
+0.6.2 through 0.6.5. Their manifests can list
+the build even though boarding or sampling terrain can crash the game.
+The check uses DLL bytes so changing the manifest version cannot bypass
+it. Update the affected package or deselect it and its hard dependents.
+The [runtime](runtime-host.md#avatar-crash-checks) checks manual installs too.
+
 When the desktop Apply would omit mods, confirm the reduced selection or
 cancel. CLI Apply uses this behavior when passed `--compatible-only`. Apply
 stops if no mod qualifies and no explicit chainload is selected. Omitted

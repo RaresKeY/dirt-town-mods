@@ -70,6 +70,7 @@ from verify import (
     KNOWN_STOCK_BUILDS,
     PREV_BUILD_27140130,
     STAGING_BUILD_27267753,
+    STOCK_EXE_27267753_SHA256,
     STOCK_EXE_27290801_SHA256,
     STOCK_EXE_SHA256,
     format_build_label,
@@ -112,6 +113,22 @@ LEGACY_TOW_ID = "tow-optimization"
 INGAME_HEADER = "# Base SHA-256: "
 HOST_DLL_NAME = "version.dll"
 WINMM_DLL_NAME = "winmm.dll"
+# Older QH-400, Vehicle Framework and RIDGE 10 releases can corrupt avatar
+# state or omit the terrain normal. Check exact bytes even for renamed copies.
+_EXPANDED_AVATAR_EXES = frozenset((STOCK_EXE_27267753_SHA256, STOCK_EXE_27290801_SHA256))
+_AVATAR_CRASH_DLLS = {
+    193024: "688c468b77ece96456433a44855b62feda194f1ef841e44f23464c12ed6cc1e3",
+    193536: "be322ae8b4e32b85fc98554d36e0db92c202d2f42bc7f9e442fd2c2b743f0561",
+    367616: "cd0d5832a2babace5d34cdde4f7975cefad6f037b599be389d5c829249204579",
+    368128: "73382757ab00c9ab08ad8f260302fa7b3f118e1a3251138ebcc85d285eba6ebe",
+    369152: "9941276e87f0c37c714e5eb136e2a694a2771614cacc76e8bfb3b86610941360",
+    915968: "cd78d252b53a0135e551549e36708f42bf67d08cadec806bdd8687ddac7656f0",
+    916992: "14366a6d97633a100969c22a64e32f99543fb939184ec3b237222747aa46e48a",
+    934912: "eb1012580ff2d3dfe549138b79345b858236ca8ebfaf88115b2773f9d2b3f783",
+    967680: "7ea69ca235ed854b64ff1358b3bfbb7a2804ddecbaff75ee1f2efccb4e3bd830",
+}
+_AVATAR_UPDATE = "Update this plugin before playing. This DLL can crash during avatar or terrain updates on this build."
+
 _DTML_240_DLL_SHA256 = "4a2563fe027e668fec244db45d37be26f2847be96d38b2cd0392b3ca8ff88898"
 _DTML_STARTUP_VERIFIED_BUILD = "27290801"
 _DTML_COMPANION_ROOT = PurePosixPath("mods/mod_loader")
@@ -464,7 +481,18 @@ class ModPackage:
     def save_impact(self) -> SaveImpact:
         return classify_mod_save_impact(self)
 
+    def has_avatar_crash(self, exe_sha: str) -> bool:
+        if exe_sha not in _EXPANDED_AVATAR_EXES or self.plugin_dll is None:
+            return False
+        expected = _AVATAR_CRASH_DLLS.get(self.plugin_dll.stat().st_size)
+        return expected is not None and _file_digest(self.plugin_dll) == expected
+
     def supports_exe(self, exe_sha: str) -> bool:
+        if self.has_avatar_crash(exe_sha):
+            return False
+        return self.manifest_supports_exe(exe_sha)
+
+    def manifest_supports_exe(self, exe_sha: str) -> bool:
         if self.allow_unknown_build or not self.is_native:
             return True
         return exe_sha == self.stock_exe_sha256 or exe_sha in self.supported_exe_sha256
@@ -489,7 +517,7 @@ class ModBuildCompatibility:
     @property
     def excluded(self) -> bool:
         return self.status in (
-            "Author port required", "Unsupported executable", "Incompatible format", "Blocked by dependency",
+            "Plugin update required", "Author port required", "Unsupported executable", "Incompatible format", "Blocked by dependency",
         )
 
 
@@ -5679,7 +5707,9 @@ def mod_build_compatibility(
     results: dict[str, ModBuildCompatibility] = {}
     for mod in mods:
         if mod.is_native:
-            if not mod.supports_exe(exe_sha):
+            if mod.has_avatar_crash(exe_sha):
+                status, detail = "Plugin update required", _AVATAR_UPDATE
+            elif not mod.manifest_supports_exe(exe_sha):
                 status = "Author port required" if detected_build else "Unsupported executable"
                 detail = "The manifest excludes this executable SHA-256."
             elif exe_sha == mod.stock_exe_sha256 or exe_sha in mod.supported_exe_sha256:
@@ -7045,7 +7075,10 @@ def deploy_to_steam(
         stock_manifest: dict[str, str] = {}
 
         # Determine whether update-safe survival mode applies on an unrecognized build.
-        candidate_surviving = [mod for mod in enabled_mods if mod.supports_exe(exe_hash)]
+        for mod in enabled_mods:
+            if mod.has_avatar_crash(exe_hash):
+                raise ValueError(f"{mod.name} ({mod.id}): {_AVATAR_UPDATE}")
+        candidate_surviving = [mod for mod in enabled_mods if mod.manifest_supports_exe(exe_hash)]
         incompatible_pins = [mod.id for mod in enabled_mods if mod.id in selected_revisions
                              and not _pinned_revision_fits(mod, exe_hash, detected_build, steam_branch)]
         if incompatible_pins:
@@ -7112,7 +7145,7 @@ def deploy_to_steam(
                 active_build = detected_build
 
             for mod in enabled_mods:
-                if not mod.supports_exe(exe_hash):
+                if not mod.manifest_supports_exe(exe_hash):
                     raise ValueError(
                         f"{mod.name} ({mod.id}) targets Dirt Town build {mod.steam_build_id} "
                         f"and does not support the installed build ({active_build})."
@@ -7962,6 +7995,8 @@ def deploy_to_steam(
                     )
                 dll_key = f"{mod_rel_prefix}/{mod.plugin_dll_name}"
                 digest = _file_digest(mod.plugin_dll)
+                if exe_hash in _EXPANDED_AVATAR_EXES and digest in _AVATAR_CRASH_DLLS.values():
+                    raise ValueError(f"{mod.name} ({mod.id}): {_AVATAR_UPDATE}")
                 _copy_file_incremental(
                     mod.plugin_dll,
                     dst / mod.plugin_dll_name,

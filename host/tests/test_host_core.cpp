@@ -774,6 +774,19 @@ static void test_dual_root_discovery_and_paths() {
     std::printf("[PASS] test_dual_root_discovery_and_paths\n");
 }
 
+static void test_avatar_crash_filter() {
+    assert(uses_expanded_avatar(kStockBuild27290801Sha));
+    assert(uses_expanded_avatar(kStockBuild27267753Sha));
+    assert(!uses_expanded_avatar(kStockBuild27184849Sha));
+    assert(!uses_expanded_avatar(kStockBuild27140130Sha));
+    assert(!uses_expanded_avatar(nullptr));
+    assert(!avatar_crash_digest(0));
+    for (const auto& dll : kAvatarCrashDlls) {
+        assert(cstr_eq(avatar_crash_digest(dll.size), dll.sha256));
+        assert(!avatar_crash_digest(dll.size + 1));
+    }
+}
+
 static void test_unknown_build_survival() {
     // Known build IDs retain their own profiles across Staging updates.
     assert(cstr_eq(resolve_known_build_id(kStockBuild27290801Sha), "27290801"));
@@ -2439,6 +2452,7 @@ int main() {
     test_soft_recommended_ordering();
     test_chainload_toml_parsing_and_safety();
     test_dual_root_discovery_and_paths();
+    test_avatar_crash_filter();
     test_unknown_build_survival();
     test_chainload_forwarding_resolution();
     test_mod_status_provider_checks_and_large_manifest();

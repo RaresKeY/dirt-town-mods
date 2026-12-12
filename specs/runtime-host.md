@@ -28,6 +28,14 @@
      - Immediately restores the original 14 bytes of `AddressOfEntryPoint` and flushes the instruction cache.
      - Allocates the 256 KiB W^X near-exe trampoline slab (`kMaxHooks = 1024`, `kMaxMods = 256`, `kConfigCapacity = 64 KiB`), discovers native plugins in `<game_dir>/dt_mods/<id>/mod.json` then `<game_dir>/mods/<id>/mod.json` (performing read-only detection of loose unextracted `*.zip` files directly inside either root and skipping superseded legacy `ingame-control` plugins when `[ui] mods_menu = true`), installs the shared host UI hooks cleanly on verified known builds (`27290801`, `27267753`, `27184849`, `27140130`) whenever `[ui] mods_menu = true` (even with 0 plugins or 0 `MOD SETTINGS` sections; logging a single `DT_LOG_WARN` on unknown builds while keeping plugins and chainloading active), applies `dt_mods.toml` `[enabled]`/`[priority]` and `dt_mods.ingame.toml`, resolves conflicts/dependencies/topological order, wraps `LoadLibraryExW` with `g_native_load_tid`, invokes `dt_mod_init(&api)` inside a `HookTransaction`, locks the trampoline slab RX (W^X), initializes the built-in **MODS** panel with its resolved hotkey, fires `post_init` callbacks, flushes `dt_mod_loader.log`, and jumps cleanly to the restored `dirttown.exe` entry point.
 
+### Avatar crash checks
+
+On 27267753 and 27290801 the host checks for known QH-400, Vehicle
+Framework and RIDGE 10 DLLs with incompatible avatar or terrain access
+before loading a native plugin. File size only selects a possible match.
+An exact SHA-256 match skips the plugin and records an update message.
+Hard dependents still require a successfully initialized provider.
+
 ## Plugin ABI v1 ([sdk/dt_mod_api.h](../sdk/dt_mod_api.h))
 
 Every plugin exports:

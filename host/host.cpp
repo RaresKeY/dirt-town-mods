@@ -2130,6 +2130,33 @@ bool read_exact_bytes(HANDLE h, uint8_t* dst, size_t want) {
     return true;
 }
 
+bool known_avatar_crash_dll(const char16_t* path) {
+    if (!uses_expanded_avatar(g_exe_sha256)) return false;
+    HANDLE h = CreateFileW(path, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kFileAttrNormal, nullptr);
+    if (!h || h == invalid_handle()) return false;
+    ByHandleFileInfo info{};
+    const char* expected = GetFileInformationByHandle(h, &info) && !info.file_size_high
+        ? avatar_crash_digest(info.file_size_low) : nullptr;
+    bool match = false;
+    if (expected) {
+        static uint8_t buf[65536];
+        dt_sha256::State hash;
+        dt_sha256::init(hash);
+        size_t remaining = info.file_size_low;
+        while (remaining) {
+            const size_t n = remaining < sizeof(buf) ? remaining : sizeof(buf);
+            if (!read_exact_bytes(h, buf, n)) break;
+            dt_sha256::update(hash, buf, n);
+            remaining -= n;
+        }
+        char digest[65];
+        dt_sha256::final_hex(hash, digest);
+        match = !remaining && cstr_eq(digest, expected);
+    }
+    CloseHandle(h);
+    return match;
+}
+
 bool read_exe_hash_cache_file(const char16_t* cache_path, ExeHashCacheRecord& out) {
     HANDLE ch = CreateFileW(cache_path, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kFileAttrNormal, nullptr);
     if (ch == invalid_handle() || !ch)
@@ -3408,6 +3435,13 @@ void dt_host_bootstrap_phase2() {
         }
         static char16_t dll_w[kMaxPath];
         utf8_to_wide(dll_u8, dll_w, kMaxPath);
+
+        if (known_avatar_crash_dll(dll_w)) {
+            p.skip_reason = SkipReason::UnsupportedBuild;
+            cstr_copy(p.skip_detail, sizeof(p.skip_detail), "Update this plugin to prevent an avatar crash on this build");
+            host_log(DT_LOG_ERROR, p.id, p.skip_detail);
+            continue;
+        }
 
         // Suppress forwarded ModLoaderApi on this thread only during LoadLibraryExW so dual-ABI
         // native mod.json plugins (supporting both dt_mod_init and MLBind) initialize cleanly via
