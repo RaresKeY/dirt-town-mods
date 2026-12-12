@@ -49,7 +49,7 @@ struct UiFuncs {
 
 struct ModsMenuCallbacks {
     bool (*is_foreground)();
-    void (*close_mod_settings)();
+    void (*on_mods_open)();
     uint32_t (*save_ingame)(
         const uint8_t* mod_enabled,
         size_t mod_count,
@@ -60,6 +60,36 @@ struct ModsMenuCallbacks {
     );
     bool (*export_diagnostics)(char* detail_out, size_t detail_cap);
     void (*set_suppress_trust_warning)(bool suppress);
+};
+
+// The Pause footer is drawn before gameplay's ImGui render (site 1).
+// Both panels are mutually exclusive, so only the latest open owns this lifetime.
+struct PausePanelLifetime {
+    bool footer_seen;
+    bool opened_from_pause;
+    bool opening;
+
+    void panel_opened() {
+        opening = true;
+        opened_from_pause = footer_seen;
+    }
+
+    bool begin_render(size_t site) {
+        if (site != 1u)
+            footer_seen = false;
+        if (!opened_from_pause || footer_seen)
+            return false;
+        opened_from_pause = false;
+        return true;
+    }
+
+    void end_render() {
+        // An API call can open Settings before the stock footer runs.
+        if (opening)
+            opened_from_pause = footer_seen;
+        opening = false;
+        footer_seen = false;
+    }
 };
 
 enum class ModsMenuTab : uint8_t {
@@ -194,8 +224,8 @@ inline void open_mods_menu(
     const dt_host::ChainloadEntry* chainloads,
     size_t chain_count
 ) {
-    if (cb.close_mod_settings)
-        cb.close_mod_settings();
+    if (cb.on_mods_open)
+        cb.on_mods_open();
     sync_drafts_from_host(st, mods, mod_count, chainloads, chain_count);
     if (mod_count == 0u) {
         st.mod_page = 0u;

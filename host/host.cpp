@@ -900,6 +900,7 @@ size_t patch_module_iat_for_vfs_slot(HMODULE mod, size_t slot) {
 }
 HostUiConfig g_ui_config{};
 dt_host_ui::ModsMenuState g_mods_menu{};
+dt_host_ui::PausePanelLifetime g_pause_panel{};
 uint32_t g_unextracted_zip_count = 0u;
 
 void (*g_ms_render_chain[4])() = {};
@@ -1669,7 +1670,8 @@ uint32_t save_ingame_config(
 );
 bool export_diagnostics_file(char* detail_out, size_t detail_cap);
 
-void close_mod_settings_only() {
+void on_mods_open() {
+    g_pause_panel.panel_opened();
     g_mod_settings_open = false;
     g_mod_settings_esc_down = false;
 }
@@ -1682,8 +1684,10 @@ void set_mod_settings_open_state(bool open) {
                 g_chainload_entries, g_chainload_entry_count
             );
         }
-        if (!g_mod_settings_open)
+        if (!g_mod_settings_open) {
+            g_pause_panel.panel_opened();
             g_mod_settings_esc_down = true; // Require a fresh ESC press after opening.
+        }
     }
     g_mod_settings_open = open;
     if (!open)
@@ -1744,7 +1748,7 @@ void host_set_suppress_trust_warning(bool suppress) {
 dt_host_ui::ModsMenuCallbacks host_mods_menu_callbacks() {
     return {
         is_game_foreground,
-        close_mod_settings_only,
+        on_mods_open,
         save_ingame_config,
         export_diagnostics_file,
         host_set_suppress_trust_warning,
@@ -1898,6 +1902,7 @@ void draw_mod_settings_menu() {
 }
 
 void mod_settings_title_hook(float offset, float spacing) {
+    g_pause_panel.footer_seen = false;
     g_ms_title_same_line_chain(offset, spacing);
     const auto& ui = g_ui_funcs;
     if (!ui.paper_button || !ui.same_line)
@@ -1927,6 +1932,7 @@ void mod_settings_title_hook(float offset, float spacing) {
 }
 
 void mod_settings_pause_footer_hook(void* card) {
+    g_pause_panel.footer_seen = true;
     const auto& ui = g_ui_funcs;
     if (ui.same_line && ui.paper_button && ui.font_size) {
         const float gap = ui.font_size() * 0.65f;
@@ -1958,6 +1964,16 @@ void mod_settings_pause_footer_hook(void* card) {
 
 template <size_t Site>
 void mod_settings_render_hook() {
+    // Stock can consume an entire ESC tap between two async key polls.
+    if (g_pause_panel.begin_render(Site)) {
+        set_mod_settings_open_state(false);
+        if (g_mods_menu.open) {
+            dt_host_ui::close_mods_menu_discard(
+                g_mods_menu, g_plugins, g_plugin_count,
+                g_chainload_entries, g_chainload_entry_count
+            );
+        }
+    }
     if (g_mods_menu.ready) {
         dt_host_ui::tick_and_draw_mods_menu(
             g_mods_menu, g_ui_funcs, host_mods_menu_callbacks(),
@@ -1978,6 +1994,7 @@ void mod_settings_render_hook() {
         if (g_mod_settings_open)
             draw_mod_settings_menu();
     }
+    g_pause_panel.end_render();
     g_ms_render_chain[Site]();
 }
 

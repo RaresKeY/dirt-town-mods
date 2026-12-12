@@ -1172,6 +1172,62 @@ static void test_mod_hover_keeps_pager_position() {
     std::printf("[PASS] test_mod_hover_keeps_pager_position\n");
 }
 
+static void test_pause_panel_lifetime() {
+    using namespace dt_host_ui;
+    constexpr size_t gameplay = 1u, title = 3u;
+    static PausePanelLifetime panel{};
+    for (size_t next_site = 0; next_site < 4; ++next_site) {
+        panel.footer_seen = true;
+        panel.panel_opened();
+        assert(!panel.begin_render(gameplay));
+        panel.end_render();
+        panel.footer_seen = true;
+        assert(!panel.begin_render(gameplay));
+        panel.end_render();
+        // The stock game consumed a short Escape tap. No key edge reaches the host.
+        assert(panel.begin_render(next_site));
+        panel.end_render();
+        assert(!panel.begin_render(next_site));
+        panel.end_render();
+    }
+
+    // Title and gameplay API opens work without a Pause footer.
+    for (size_t site : {title, gameplay}) {
+        panel.panel_opened();
+        assert(!panel.begin_render(site));
+        panel.end_render();
+        assert(!panel.begin_render(site));
+        panel.end_render();
+    }
+    // A plugin may request Settings before the pause button row is drawn.
+    panel.panel_opened();
+    panel.footer_seen = true;
+    assert(!panel.begin_render(gameplay));
+    panel.end_render();
+    assert(panel.begin_render(gameplay));
+    panel.end_render();
+
+    ModsMenuCallbacks callbacks{};
+    callbacks.on_mods_open = [] { panel.panel_opened(); };
+    ModsMenuState menu{};
+    DiscoveredPlugin mod{};
+    mod.enabled = true;
+    init_mods_menu(menu, kVkF6, &mod, 1, nullptr, 0);
+    panel.footer_seen = true;
+    assert(!panel.begin_render(gameplay));
+    open_mods_menu(menu, callbacks, &mod, 1, nullptr, 0);
+    menu.draft[0] = 0u;
+    panel.end_render();
+    if (panel.begin_render(gameplay))
+        close_mods_menu_discard(menu, &mod, 1, nullptr, 0);
+    assert(!menu.open && menu.draft[0] == 1u && mod.enabled);
+    panel.end_render();
+    open_mods_menu(menu, callbacks, &mod, 1, nullptr, 0);
+    assert(!panel.begin_render(gameplay) && menu.open);
+    panel.end_render();
+    std::printf("[PASS] test_pause_panel_lifetime\n");
+}
+
 static void test_mod_settings_pagination() {
     // 0 sections -> 0 pages
     const ModSettingsPagination empty = pack_mod_settings_pages(nullptr, 0, 30.0f);
@@ -2497,6 +2553,7 @@ int main() {
     test_validate_mod_choices_ex_and_patch_overlap();
     test_paper_button_call_contract();
     test_mod_hover_keeps_pager_position();
+    test_pause_panel_lifetime();
     test_mod_settings_pagination();
     test_exe_hash_cache_and_pe_invalidation();
     test_own_host_signature_and_instance_event_name();

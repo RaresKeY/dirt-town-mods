@@ -102,6 +102,14 @@ startup, so saved checkbox changes take effect on the next launch.
 
 ### Mod Settings usability
 
+The host ties MOD SETTINGS and MODS opened during Pause to the stock
+pause footer. On gameplay render site 1, the first frame without that
+footer closes the panel before drawing, even when a short Escape tap falls
+between key polls. Loading and transition sites 0 and 2 and title site 3
+also end a pause-owned panel. Closing MODS discards unsaved choices.
+Opening from the title screen, a gameplay hotkey or the settings API
+outside Pause does not require a footer.
+
 Mod Settings groups each mod under a paper header and keeps section content
 above the pager and Close button. Pagination uses the available display
 height. Vehicle Framework presents controls and audio in distinct rows, and
