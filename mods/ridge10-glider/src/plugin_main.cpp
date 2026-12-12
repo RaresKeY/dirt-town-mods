@@ -16,6 +16,7 @@
  *     fsr, materials, and heavy-shaders.
  */
 
+#include "dt_avatar_tools.h"
 #include "dt_control_settings_file.h"
 #include "dt_ground_query.h"
 #include "dt_mod_api.h"
@@ -921,22 +922,6 @@ void pump_glider_audio(const r10::GliderAudioEvents& ev, const r10::Vec3d& cam_p
     }
 }
 
-void suppress_held_tool_vis(void* av) {
-    if (!r10::is_aligned_user_ptr(av)) return;
-    // Tool visual fields track Avatar's build delta (+0x220 in 27267753, 0 in 27184849, -0x20 in 27140130)
-    const intptr_t d = static_cast<intptr_t>(g_build->off_avatar_riding) - static_cast<intptr_t>(0xF40u);
-    auto* p = static_cast<uint8_t*>(av) + d;
-    *reinterpret_cast<float*>(p + 0x1198u) = 0.0f;
-    p[0x119Cu] = 0u;
-    *reinterpret_cast<float*>(p + 0x11A0u) = 0.0f;
-    *reinterpret_cast<float*>(p + 0x11A4u) = 0.0f;
-    *reinterpret_cast<float*>(p + 0x11A8u) = 0.0f;
-    *reinterpret_cast<float*>(p + 0x11E0u) = 0.0f;
-    p[0x11E4u] = 0u;
-    *reinterpret_cast<uint16_t*>(p + 0x12FCu) = 0u;
-    *reinterpret_cast<int32_t*>(p + 0x14ECu) = 0;
-}
-
 // Gather all active gliding players (local + up to 15 remote peers) into out_entries.
 uint32_t gather_active_gliding_avatars(
     void* world,
@@ -1152,7 +1137,8 @@ void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
     if (local_gliding && saved_mode == 2) *mode_ptr = 1;
     if (orig) orig(world);
     for (uint32_t i = 0u; i < count; ++i) {
-        suppress_held_tool_vis(g_draw_entries[i].avatar);
+        void* avatar = g_draw_entries[i].avatar;
+        if (r10::is_aligned_user_ptr(avatar)) dt_hide_avatar_tools(avatar, g_build->off_avatar_riding);
     }
     if (local_gliding) *mode_ptr = saved_mode;
     for (uint32_t i = count; i > 0u; --i) {

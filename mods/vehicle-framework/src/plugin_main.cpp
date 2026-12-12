@@ -7,6 +7,7 @@
  * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
  */
 
+#include "dt_avatar_tools.h"
 #include "dt_control_settings_file.h"
 #include "dt_controls_ui_api.h"
 #include "dt_engine_sounds_api.h"
@@ -2525,20 +2526,6 @@ bool should_hide_local_avatar_in_seat() {
     return false;
 }
 
-void suppress_local_walker_vis(void* av) {
-    if (!av) return;
-    auto* p = static_cast<uint8_t*>(av);
-    *reinterpret_cast<float*>(p + 0x1198u) = 0.0f;
-    p[0x119Cu] = 0u;
-    *reinterpret_cast<float*>(p + 0x11A0u) = 0.0f;
-    *reinterpret_cast<float*>(p + 0x11A4u) = 0.0f;
-    *reinterpret_cast<float*>(p + 0x11A8u) = 0.0f;
-    *reinterpret_cast<float*>(p + 0x11E0u) = 0.0f;
-    p[0x11E4u] = 0u;
-    *reinterpret_cast<uint16_t*>(p + 0x12FCu) = 0u;
-    *reinterpret_cast<int32_t*>(p + 0x14ECu) = 0;
-}
-
 void WIN_ABI hook_avatar_draw_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_draw_prep);
     const bool hide_av = should_hide_local_avatar_in_seat();
@@ -2646,7 +2633,7 @@ void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
     }
     if (orig) orig(world);
     if (hide_av && local_idx >= 0) {
-        suppress_local_walker_vis(g_draw_prep_crew[local_idx].walker);
+        dt_hide_avatar_tools(g_draw_prep_crew[local_idx].walker, g_build->off_avatar_riding);
     }
     if (mode_ptr) *mode_ptr = saved_mode;
     for (uint32_t i = cnt; i > 0u; --i) {

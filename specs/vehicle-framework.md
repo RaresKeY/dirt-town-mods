@@ -66,6 +66,21 @@ and the TX240 track hull and approach probes have changed. Use the
 [roadmap playtest](../ROADMAP.md#planned) to verify forward and reverse travel
 on solid terrain and loose soil, in both S70 undercarriage configurations.
 
+## Seated and gliding tool visibility
+
+The QH-400, Vehicle Framework and RIDGE 10 use
+[`dt_hide_avatar_tools`](../sdk/dt_avatar_tools.h) after stock tool draw
+preparation. Each build selects the riding field as the anchor. The tool
+visibility fields start at `0x1178` on 27140130, `0x1198` on 27184849
+and `0x13B8` on 27267753 and 27290801. On the two newer builds
+`0x1198` holds a callable pointer. Clearing five bytes there can crash the
+next stock interaction after boarding. Unknown layouts skip suppression.
+
+[The host test](../tests/test_avatar_tools.cpp) checks every byte after
+two frames on all three layouts. For live verification, board both seats
+of a QH-400 with a tool selected, switch cameras, dismount and use the tool
+again. Check the same transition in a framework vehicle and after gliding.
+
 ## Vehicle dismount verification
 
 Forward Station Stow and Recall require every seat to be empty. This also

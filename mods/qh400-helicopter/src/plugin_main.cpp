@@ -4,6 +4,7 @@
  * Targets Steam App 5275590, Builds 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  */
 
+#include "dt_avatar_tools.h"
 #include "dt_control_settings_file.h"
 #include "dt_controls_ui_api.h"
 #include "dt_ground_query.h"
@@ -1652,20 +1653,6 @@ void poll_gamepad_triggers() {
     }
 }
 
-void suppress_local_walker_vis(void* av) {
-    if (!av) return;
-    auto* p = static_cast<uint8_t*>(av);
-    *reinterpret_cast<float*>(p + 0x1198u) = 0.0f;
-    p[0x119Cu] = 0u;
-    *reinterpret_cast<float*>(p + 0x11A0u) = 0.0f;
-    *reinterpret_cast<float*>(p + 0x11A4u) = 0.0f;
-    *reinterpret_cast<float*>(p + 0x11A8u) = 0.0f;
-    *reinterpret_cast<float*>(p + 0x11E0u) = 0.0f;
-    p[0x11E4u] = 0u;
-    *reinterpret_cast<uint16_t*>(p + 0x12FCu) = 0u;
-    *reinterpret_cast<int32_t*>(p + 0x14ECu) = 0;
-}
-
 // Collect all seated QH-400 crew members (local + remote MP pilots & co-pilots across all 16 pool slots).
 // Resolves each player's own Walker* and its machine_idx in world->machines[] via hardened 16p deque lookup.
 uint32_t collect_seated_pose_crew(void* world, SeatedPoseBinding* out_list, uint32_t max_count, int32_t& out_local_idx) {
@@ -1787,7 +1774,7 @@ void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
     if (orig) orig(world);
     // Clear only held hand-tool visibility (never hides seated pilot body/arms in 1st-person cab view).
     for (uint32_t i = 0u; i < crew_n; ++i) {
-        suppress_local_walker_vis(g_draw_prep_crew[i].walker);
+        dt_hide_avatar_tools(g_draw_prep_crew[i].walker, g_build->off_avatar_riding);
     }
     if (mode_ptr) *mode_ptr = saved_mode;
     for (uint32_t i = 0u; i < crew_n; ++i) {
