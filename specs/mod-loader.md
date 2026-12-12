@@ -441,11 +441,16 @@ The most recent handler failure is available to diagnostics in that session.
 
 ### Desktop accessibility
 
-- [ ] **Scale the full Qt and Tk interface.** Respect system scaling and
-  offer a saved override up to 200%. Include the left pane, fonts, checkboxes,
-  click targets, icons, spacing, dialogs and footer. Check keyboard focus,
-  scrolling and resizing at 1080p and 4K from 100% through 200% on Windows
-  and Linux. Keep Apply and diagnostic export reachable without clipping.
+The **UI scale** control saves a preference in the loader data directory
+as `ui-scale.txt`. Reopen the loader to apply the setting. The default
+100% keeps the platform scale. The other choices add 25% steps through
+200%. Qt provides scrolling when space runs out. Tk caps extra zoom to
+fit smaller screens. Invalid settings fall back to the default.
+
+Offscreen Linux tests covered both frontends at 3840×2160 and on a
+constrained display. Verify native Windows DPI, keyboard focus, scrolling
+and resizing on real monitors with mixed scaling. Keep Apply and
+diagnostic export reachable at every setting.
 
 ### Chainload import and removal
 

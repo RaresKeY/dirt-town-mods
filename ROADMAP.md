@@ -97,13 +97,15 @@
 - [ ] **Review [open GitHub issues](https://github.com/RaresKeY/dirt-town-mods/issues)
   when triaging player feedback.** Check each report against the affected
   build and current release. Track unresolved work in the relevant spec.
-  Start with [missing saves and game-format mods](https://github.com/RaresKeY/dirt-town-mods/issues/1)
+  Recheck [missing saves and game-format mods](https://github.com/RaresKeY/dirt-town-mods/issues/1)
   and [TX240 digging](https://github.com/RaresKeY/dirt-town-mods/issues/2).
-- [ ] **Make the main portable download work on Windows and Linux.** Check
+  The graphics plugins defer settings reads until the renderer exists.
+  TX240 and S70 now use the terrain protection layout for the active build.
+- [ ] **Verify the shared portable download on Windows and Linux.** Check
   Steam launch, Apply and vehicle visibility from the same archive.
   [Portable loader and Steam](specs/mod-loader.md#portable-loader-and-steam)
-- [ ] **Make the desktop loader readable at 4K.** Scale the entire interface
-  up to 200%, including the mod list and checkboxes.
+- [ ] **Verify 4K scaling on native Windows.** Test the saved 100–200%
+  scale preference with the mod list, checkboxes and dialogs.
   [Desktop accessibility](specs/mod-loader.md#desktop-accessibility)
 - [ ] **Look into broader mod loader support.** Cover more package formats,
   existing installs, chainload removal, and provider-aware deployment of
@@ -132,7 +134,8 @@
   One group reported matching mods and versions. The same player could
   join as the fourth after someone left. Repeat that sequence, then have
   the departing player rejoin as fifth. Compare host and joining client
-  diagnostic ZIPs across attempts to isolate whether rejection follows
+  diagnostic ZIPs across attempts with `DT_MP_OPT_LOG=1` enabled.
+  The offline slot checks passed the swap sequence. Isolate whether rejection follows
   the player count. Verify five players can stay connected and play.
 - **16-player co-op live multi-peer testing.** Verify live 9–16 player Steam
   co-op joins, full-session rejection, reconnect slot reuse, `0xF1` 16-bit P2P

@@ -36,6 +36,11 @@ before loading a native plugin. File size only selects a possible match.
 An exact SHA-256 match skips the plugin and records an update message.
 Hard dependents still require a successfully initialized provider.
 
+On all builds the host checks the Resolution Picker file under Nexus
+review before native initialization, including renamed copies. Size
+alone never excludes a plugin. The loader's [compatibility checks](mod-loader.md)
+use the same digest.
+
 ## Plugin ABI v1 ([sdk/dt_mod_api.h](../sdk/dt_mod_api.h))
 
 Every plugin exports:
@@ -166,7 +171,7 @@ launching with a replacement. Vendor DLLs are supplied locally.
   - On Staging `27290801`, resume a copied Flower Hill save containing
     custom vehicles and verify that Vehicle Framework and QH-400 restore and
     run. Check RIDGE 10 deployment and terrain probes during flight.
-    The three plugins supply the 16-byte normal output required by both
+    The three plugins supply the 16-byte normal output required by all three
     Staging builds. Public and Legacy use the height-only call.
 
 ## Third-party startup verification
