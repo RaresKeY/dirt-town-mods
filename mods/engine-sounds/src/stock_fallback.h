@@ -262,16 +262,16 @@ struct StockReadinessTable {
 
     void clear_all() {
         __atomic_store_n(&output_ready, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&ready_slot_mask, 0u, __ATOMIC_RELEASE);
-        for (uint32_t i = 0u; i < kMaxStockVoices; ++i) {
-            __atomic_store_n(&ready_keys[i], uintptr_t{0u}, __ATOMIC_RELEASE);
-        }
     }
 
     void publish(bool is_output_ready, const uintptr_t slot_keys[kMaxStockVoices], uint32_t slot_mask) {
-        if (!is_output_ready || slot_mask == 0u) {
-            __atomic_store_n(&output_ready, 0u, __ATOMIC_RELEASE);
+        if (!is_output_ready || !slot_mask || !slot_keys) {
+            clear_all();
+            return;
         }
+        // Single writer. Even epochs are complete. Audio must never wait for a
+        // concurrent frame or combine a previous slot mask with new keys.
+        __atomic_fetch_add(&publish_seq, 1u, __ATOMIC_ACQ_REL);
         uint32_t clean_mask = 0u;
         for (uint32_t i = 0u; i < kMaxStockVoices; ++i) {
             const bool bit = ((slot_mask >> i) & 1u) != 0u;
@@ -280,11 +280,8 @@ struct StockReadinessTable {
             if (k != 0u) clean_mask |= (1u << i);
         }
         __atomic_store_n(&ready_slot_mask, clean_mask, __ATOMIC_RELEASE);
-        const bool effective_ready = is_output_ready && (clean_mask != 0u);
-        if (effective_ready) {
-            __atomic_fetch_add(&publish_seq, 1u, __ATOMIC_RELEASE);
-        }
-        __atomic_store_n(&output_ready, effective_ready ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&output_ready, clean_mask != 0u ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&publish_seq, 1u, __ATOMIC_RELEASE);
     }
 
     bool snapshot_ready_keys(uintptr_t out_keys[kMaxStockVoices], uint32_t& out_count, uint32_t& out_seq) const {
@@ -294,6 +291,7 @@ struct StockReadinessTable {
             return false;
         }
         out_seq = __atomic_load_n(&publish_seq, __ATOMIC_ACQUIRE);
+        if ((out_seq & 1u) != 0u) return false;
         uint32_t mask = __atomic_load_n(&ready_slot_mask, __ATOMIC_ACQUIRE);
         if (mask == 0u) {
             return false;
@@ -306,7 +304,8 @@ struct StockReadinessTable {
                 out_keys[out_count++] = k;
             }
         }
-        if (__atomic_load_n(&output_ready, __ATOMIC_ACQUIRE) == 0u) {
+        if (__atomic_load_n(&output_ready, __ATOMIC_ACQUIRE) == 0u
+            || __atomic_load_n(&publish_seq, __ATOMIC_ACQUIRE) != out_seq) {
             out_count = 0u;
             return false;
         }

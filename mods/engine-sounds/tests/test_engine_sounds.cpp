@@ -1340,6 +1340,36 @@ int main() {
             run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
             assert(ssc[0] == 0.0f && csc[0] == 0.0f);
 
+            // Successive ready frames can contain completely different machines.
+            {
+                dt_eng_fallback::StockReadinessTable table{};
+                std::atomic<bool> start{false}, finished{false};
+                std::thread reader([&]() {
+                    uintptr_t keys[32]{};
+                    uint32_t count{}, seq{};
+                    start.store(true, std::memory_order_release);
+                    do {
+                        if (!table.snapshot_ready_keys(keys, count, seq)) continue;
+                        assert(count == 32);
+                        for (uint32_t j = 1; j < count; ++j) assert(keys[j] == keys[0] + j);
+                    } while (!finished.load(std::memory_order_acquire));
+                });
+                while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+                for (uintptr_t frame = 1; frame <= 30000; ++frame) {
+                    uintptr_t keys[32]{};
+                    for (uint32_t j = 0; j < 32; ++j) keys[j] = frame * 32 + j;
+                    table.publish(true, keys, 0xffffffffu);
+                }
+                finished.store(true, std::memory_order_release);
+                reader.join();
+                uintptr_t keys[32]{};
+                uint32_t count{}, seq{};
+                assert(table.snapshot_ready_keys(keys, count, seq));
+                assert(count == 32 && keys[31] == 30000 * 32 + 31);
+                table.clear_all();
+                assert(!table.snapshot_ready_keys(keys, count, seq) && count == 0);
+            }
+
             // Case 9: Concurrent main-thread writer & audio-thread reader stress test (ASan+UBSan race check)
             {
                 std::atomic<bool> stop_reader{false};

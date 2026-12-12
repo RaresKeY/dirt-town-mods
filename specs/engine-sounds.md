@@ -58,6 +58,12 @@ Two compounding runtime defects in `mods/engine-sounds/src/plugin_main.cpp` expl
   - Published lock-free per-voice `Machine*` readiness and SDL output health (`StockReadinessTable` + `SdlOutputHealth` + `StockMixAttenuator`) to the audio callback with ~`6 ms` anti-click linear ramps, key-tracked vector-reorder stability, checked `SDL_ResumeAudioStreamDevice` / `SDL_GetAudioStreamQueued` / `SDL_PutAudioStreamData`, `500 ms` drain-stall & audio-thread stale-pump watchdogs, and bounded-rate failure/recovery logging (`BoundedLogGate`) for WAV bank and SDL output stages.
   - Fixed `hook_sdl_poll_event()` to use SDL3 `SDL_EVENT_WINDOW_MINIMIZED` (`0x209`) and `RESTORED`/`MAXIMIZED`/`SHOWN`/`FOCUS_GAINED` (`0x20B`/`0x20A`/`0x202`/`0x20E`).
   - Added host ASan+UBSan regression coverage in `mods/engine-sounds/tests/test_engine_sounds.cpp` for loading/failed banks, missing/culled mirrors, SDL open/resume/push/queue/stall/mute failures, stale-pump watchdog, live drop-out & recovery, Off/Blend/Replace mode switches, bounded-rate logging, SDL3 window events, and concurrent lock-free writer/reader stress.
+The main thread publishes the replacement machine keys and mask as one
+generation. If publication overlaps an audio read, the mixer uses its
+stock fallback for that block. It never waits on the render thread. The
+host test rotates all 32 keys through 30,000 generations and checks that
+each accepted snapshot belongs to a single frame.
+
 - [ ] **Live in-game verification on Public `27184849` and Staging `27290801`.**
   - Reproduce with the reported package and verify the fixed build on Public `27184849` and Staging `27290801`, starting with Engine Sounds alone. Compare the same supported stock vehicle across Off, Blend, and Replace from a cold start, across window resize/fullscreen transitions, and during live mode switches. Record the vehicle, game and loader builds, platform, enabled mods, bank state, stream results, and whether replacement audio reaches the output. Repeat with Vehicle Framework enabled if the standalone run differs from the report.
   - Verify audible replacement at idle and under throttle in cab and exterior views, stock fallback during a delayed or failed bank load and a stream failure, and clean recovery when replacement output becomes available. Cover Blend and Off in the same run.
