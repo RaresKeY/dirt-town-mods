@@ -105,6 +105,39 @@ void test_native_walker_input_layouts() {
     }
 }
 
+void test_early_second_jump() {
+    for (const unsigned stride : {0x68u, 0xe4u}) {
+        alignas(8) uint8_t records[2 * 0xe4u]{};
+        const auto begin = reinterpret_cast<uintptr_t>(records);
+        r10::GliderState state{};
+        bool held = false;
+        auto tick = [&](bool jump, float clearance, bool grounded = false, bool eligible = true) {
+            records[2 * stride - 2] = jump;
+            auto input = r10::read_walker_input(begin, begin + 2 * stride, 1, stride, 0, held);
+            return state.update_on_foot_can_deploy(eligible, grounded, clearance, 1, input, {}, 1.0f / 60.0f);
+        };
+        auto quick_taps = [&] {
+            EXPECT_TRUE(!tick(true, 0.1f));
+            EXPECT_TRUE(!tick(false, 0.2f));
+            EXPECT_TRUE(!tick(true, 0.3f));
+        };
+        quick_taps();
+        for (int i = 0; i < 3; ++i) EXPECT_TRUE(!tick(false, 0.5f));
+        EXPECT_TRUE(tick(false, 0.5f));
+        EXPECT_TRUE(!tick(false, 0.5f));
+
+        for (int cancel = 0; cancel < 4; ++cancel) {
+            state.reset_stowed();
+            quick_taps();
+            if (cancel == 0) EXPECT_TRUE(!tick(false, 0, true));
+            if (cancel == 1) EXPECT_TRUE(!tick(false, 1, false, false));
+            if (cancel == 2) for (int i = 0; i < 10; ++i) EXPECT_TRUE(!tick(false, 0.1f));
+            if (cancel == 3) state.stow_cooldown = .06f;
+            for (int i = 0; i < 12; ++i) EXPECT_TRUE(!tick(false, 1));
+        }
+    }
+}
+
 void test_deploy_gate_diagnostics() {
     using r10::DeployGate;
     r10::GliderSettings cfg{};
@@ -1343,6 +1376,7 @@ int main() {
     test_math_and_basis();
     test_deploy_and_stow_state_machine();
     test_native_walker_input_layouts();
+    test_early_second_jump();
     test_deploy_gate_diagnostics();
     test_on_foot_deploy_prompt_follows_gate();
     test_aerodynamics_polar_turn_and_soaring();

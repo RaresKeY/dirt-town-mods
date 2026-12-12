@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "ridge10-glider",
   "name": "RIDGE 10 Hang Glider",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "summary": "Standalone 16-player co-op non-vehicle player hang glider mod featuring the multi-LOD 10.1 m RIDGE 10 wing with PBR Dacron sail, aluminum frame, and swinging prone harness. Press Jump mid-air on any control scheme to deploy and glide with full hands-on-control-bar IK posing, weight-shift aerodynamics, ridge lift, flare landings, and 3D spatial flyby audio.",
   "multiplayer": {
     "scope": "all_players",

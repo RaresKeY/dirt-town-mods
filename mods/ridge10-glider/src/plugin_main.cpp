@@ -712,10 +712,6 @@ bool find_local_avatar_resolved(const void* world, r10_mp::ResolvedAvatar& out) 
     return r10_mp::safe_find_avatar_for_slot(world, make_avatar_offsets(), local_slot, out);
 }
 
-void* find_local_avatar(const void* world) {
-    r10_mp::ResolvedAvatar res{};
-    return find_local_avatar_resolved(world, res) ? res.walker : nullptr;
-}
 
 float query_terrain_cb(double x, double z, float hint_y, void* user) {
     return dt_sample_terrain_height(g_query_terrain, user, static_cast<float>(x), static_cast<float>(z), hint_y);
@@ -1233,7 +1229,8 @@ void WIN_ABI hook_avatar_world_step(void* world) {
         g_mp.maybe_request_late_join_sync();
     }
 
-    void* av = find_local_avatar(world);
+    r10_mp::ResolvedAvatar local{};
+    void* av = find_local_avatar_resolved(world, local) ? local.walker : nullptr;
     g_current_local_avatar = av;
     void* physics = world_physics(world);
     const bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0u) || g_last_paused;
@@ -1386,13 +1383,20 @@ void WIN_ABI hook_avatar_world_step(void* world) {
     step_remote_gliders_in_world(world, fixed_dt, ref_pos, true);
 
     if (menu_open) {
+        g_glider.clear_on_foot_deploy();
+        g_prev_native_jump = true;
         trace_deploy(r10::DeployDiagnostic::Paused);
         return;
     }
 
     using enum r10::DeployDiagnostic;
     const r10::GliderInput g_in = read_native_walker_input(world, ref_yaw);
-    if (!g_in.valid_record) trace_deploy(InputMissing);
+    if (!g_in.valid_record) {
+        trace_deploy(InputMissing);
+        g_glider.clear_on_foot_deploy();
+        g_prev_native_jump = true;
+        return;
+    }
     if (g_in.jump_pressed) trace_deploy(JumpEdge);
     const uint8_t* gptr = *reinterpret_cast<const uint8_t* const*>(avb + g_build->off_avatar_ground_ptr);
     const bool on_ground = r10::is_aligned_user_ptr(gptr, 1u) && (gptr[0] != 0u);
@@ -1405,8 +1409,7 @@ void WIN_ABI hook_avatar_world_step(void* world) {
 
     const auto* wb = static_cast<const uint8_t*>(world);
     const int32_t active_idx = *reinterpret_cast<const int32_t*>(wb + g_build->off_world_active_machine);
-    const size_t first_walker = *reinterpret_cast<const size_t*>(wb + g_build->off_world_first_walker);
-    const bool is_walker_active_machine = (active_idx >= 0) && (static_cast<size_t>(active_idx) >= first_walker);
+    const bool is_walker_active_machine = active_idx >= 0 && static_cast<size_t>(active_idx) == local.machine_idx;
     const bool stock_eligible = (ctrl_mode == 2) && is_walker_active_machine && (riding < 0)
         && (in_water == 0u) && (climb == 0) && (ragdoll == 0u);
     const bool eligible = stock_eligible && is_avatar_jolt_body_active(physics, av);
@@ -1439,10 +1442,11 @@ void WIN_ABI hook_avatar_world_step(void* world) {
             case r10::DeployGate::TakeoffGrace: trace_deploy(JumpTakeoffGrace); break;
             case r10::DeployGate::Cooldown: trace_deploy(JumpCooldown); break;
             case r10::DeployGate::Clearance: trace_deploy(terrain_valid ? JumpClearance : JumpTerrainMissing); break;
-            case r10::DeployGate::Ready: trace_deploy(JumpAccepted); break;
+            case r10::DeployGate::Ready: break;
         }
     }
     if (deploy) {
+        trace_deploy(JumpAccepted);
         const r10::Vec3d feet{av_pos[0], av_pos[1], av_pos[2]};
         const r10::Vec3 v{av_vel[0], av_vel[1], av_vel[2]};
         r10::GliderAudioEvents deploy_ev{};
@@ -1521,6 +1525,8 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, r10::DtCamera* c
     const float engine_alpha = read_engine_interp_alpha();
 
     if (menu_open) {
+        g_glider.clear_on_foot_deploy();
+        g_prev_native_jump = true;
         g_acc_mouse_dx = 0.0f;
         g_acc_mouse_dy = 0.0f;
         g_acc_mouse_wheel = 0.0f;

@@ -194,6 +194,7 @@ struct GliderState {
     // On-foot jump tracking (detects clean mid-air jump rising edge without hijacking normal jump)
     bool on_foot_deploy_ready = false;
     float airborne_time = 0.0f;
+    float queued_jump_time = 0.0f;
     float ground_clearance_m = 0.0f;
 
     // Hand-off velocity written back to Walker when landing or stowing
@@ -265,6 +266,7 @@ struct GliderState {
     void clear_on_foot_deploy() {
         on_foot_deploy_ready = false;
         airborne_time = 0.0f;
+        queued_jump_time = 0.0f;
         ground_clearance_m = 0.0f;
     }
 
@@ -331,7 +333,14 @@ struct GliderState {
                 : stow_cooldown > 0.0f ? DeployGate::Cooldown
                 : !past_takeoff ? DeployGate::TakeoffGrace : DeployGate::Clearance;
         }
-        return on_foot_deploy_ready && input.jump_pressed;
+        // Never queue takeoff itself. Retain an airborne tap briefly while the
+        // grace and clearance checks catch up, without bypassing either one.
+        queued_jump_time = maxf(0.0f, queued_jump_time - dt);
+        if (stow_cooldown > 0.0f) queued_jump_time = 0.0f;
+        else if (input.jump_pressed && airborne_time > dt) queued_jump_time = 0.10f;
+        if (!on_foot_deploy_ready || (!input.jump_pressed && queued_jump_time <= 0.0f)) return false;
+        queued_jump_time = 0.0f;
+        return true;
     }
 
     // Deploy RIDGE 10 smoothly around the airborne player's current position, velocity & facing yaw.
