@@ -39,7 +39,9 @@ When Engine Sounds is enabled, the host initializes it ahead of Vehicle Framewor
 
 Pause, menus that capture keyboard input and the Forward Station suppress
 the boarding prompt, operator cards and toasts. The station keeps its own
-controls. Refresh the boarding target when gameplay resumes.
+controls. Refresh the boarding target when gameplay resumes. In Mod Settings,
+keep equipment separate from the spawn and instance controls. Limit each
+equipment row to three buttons so tyre pressure and the winch remain visible.
 
 ## S70 controls and vehicle clearance verification
 

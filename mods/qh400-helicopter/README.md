@@ -1,6 +1,6 @@
 # Dirt Town Quartz QH-400 Utility Helicopter
 
-Standalone native runtime plugin (`qh400_heli.dll`) for **Dirt Town** (Steam App `5275590`, Builds `27184849` & `27140130`) loaded by **Dirt Town Native Mod Loader (`version.dll` / `DtHostApi` v1)**. Stock `dirttown.exe` is never modified on disk.
+Standalone native runtime plugin (`qh400_heli.dll`) for **Dirt Town** (Steam App `5275590`, Builds `27290801`, `27267753`, `27184849` and `27140130`) loaded by **Dirt Town Native Mod Loader (`version.dll` / `DtHostApi` v1)**. Stock `dirttown.exe` is never modified on disk.
 
 ![Quartz QH-400 Utility Helicopter live in Dirt Town](qh400-showcase.png)
 
@@ -28,7 +28,7 @@ Customize every Keyboard, Mouse button, Gamepad button, Trigger, or Stick direct
 
 ### Universal Dirt Town Flight Controls
 - **`F`** (`Y` on pad): Board / Exit Quartz QH-400 (Pilot or Co-Pilot seat)
-- **`F7`**: Summon QH-400 cleanly 6.8 m ahead of you on live terrain (within immediate `[F]` boarding range; leaves Dirt Town's built-in `F8` debug dump untouched)
+- **`F7`**: Summon the QH-400 ahead of you. Walk up to a cabin door until the boarding prompt appears, then press **F**. The game still uses **F8** for debug dumps.
 - **`I`** (`LB` tap on pad): Twin-turbine ignition / shutdown *(or simply hold Collective Up to auto-ignite)*
 - **`R`** (`LB + A` hold on pad): Refuel on ground when turbine is off or at idle *(also available in **MOD SETTINGS → QH-400 HELICOPTER**)*
 - **`Space` (hold) / `J` (toggle)** (`A` hold / `LS` click on pad): **Hold Grade / Hover Lock** (holds altitude and damps horizontal drift)

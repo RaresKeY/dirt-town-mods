@@ -6981,11 +6981,21 @@ void on_mod_settings_ui(float row_height, void*) {
             g_selected_inst_ordinal = (g_selected_inst_ordinal + 1u) % matching_cnt;
         }
     }
+    float equipment_y = row2_origin.y + line_h;
+    unsigned equipment_count = 0u;
+    auto next_equipment_button = [&]() {
+        if (equipment_count++ % 3u == 0u) {
+            if (g_ui_set_cursor) g_ui_set_cursor({row2_origin.x, equipment_y});
+            equipment_y += line_h;
+        } else {
+            g_ui_same_line(0.0f, unit * 0.35f);
+        }
+    };
     if (target_veh_slot >= 0) {
         auto& tv = g_vf.vehicles[target_veh_slot];
         if (tv.active && !bp.is_external_plugin) {
             if (has_tyre_ui) {
-                g_ui_same_line(0.0f, unit * 0.35f);
+                next_equipment_button();
                 const char* uc_lbl = (tv.undercarriage.source == DT_VF_UNDER_STOCK_REUSE)
                     ? "Gear: Stock###vf_uc" : "Gear: Custom###vf_uc";
                 if (g_ui_paper_button(uc_lbl, 0u, 0u, 0.85f, nullptr)) {
@@ -6996,10 +7006,10 @@ void on_mod_settings_ui(float row_height, void*) {
                 }
             }
             if (bp.meta.has_cap(dt_vf::kCapQuickAttach) || bp.arrangement.exclusive_mask_count > 0u) {
-                g_ui_same_line(0.0f, unit * 0.35f);
+                next_equipment_button();
                 const char* tool_lbl = ((tv.pose.module_mask & 0x04u) != 0u)
                     ? "Tool: Bucket###vf_tool" : "Tool: Forks###vf_tool";
-                if (g_ui_paper_button(tool_lbl, 0u, 0u, 0.85f, "Cycle owned tools")) {
+                if (g_ui_paper_button(tool_lbl, 0u, 0u, 0.85f, nullptr)) {
                     if (g_vf.cycle_owned_attachment(tv.instance_uid, pslot, true)) {
                         if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
                         set_toast(((tv.pose.module_mask & 0x04u) != 0u) ? "Equipped: Digging Bucket" : "Equipped: Pallet Forks");
@@ -7009,7 +7019,7 @@ void on_mod_settings_ui(float row_height, void*) {
                 }
             }
             if (has_tyre_ui && tv.undercarriage.locomotion_kind != DT_VF_LOCO_TRACKED) {
-                g_ui_same_line(0.0f, unit * 0.35f);
+                next_equipment_button();
                 const uint8_t tp_idx = tv.op.tyre_pressure_idx < 3u ? tv.op.tyre_pressure_idx : 0u;
                 const char* tp_lbl = is_skid_ui ? dt_vf::kSkidSteerTyrePresets[tp_idx].label : dt_vf::kBuggyTyrePresets[tp_idx].label;
                 g_ui_tmp[0] = '\0';
@@ -7021,14 +7031,14 @@ void on_mod_settings_ui(float row_height, void*) {
                 }
             }
             if (has_lbar_ui) {
-                g_ui_same_line(0.0f, unit * 0.35f);
+                next_equipment_button();
                 const char* bar_lbl = tv.op.roof_lightbar_on ? "Lightbar: ON###vf_lbar" : "Lightbar: OFF###vf_lbar";
                 if (g_ui_paper_button(bar_lbl, 0u, 0u, 0.82f, nullptr)) {
                     g_vf.toggle_roof_lightbar(tv.instance_uid, pslot, true);
                 }
             }
             if (bp.hooks.find_winch_hook() >= 0 && g_active_world) {
-                g_ui_same_line(0.0f, unit * 0.35f);
+                next_equipment_button();
                 const char* w_lbl = tv.chain.winch_attached ? "Detach Winch###vf_winch" : "Attach Winch###vf_winch";
                 if (g_ui_paper_button(w_lbl, 0u, 0u, 0.82f, nullptr)) {
                     toggle_vehicle_winch(tv, bp, g_active_world);
@@ -7036,7 +7046,7 @@ void on_mod_settings_ui(float row_height, void*) {
             }
         }
     }
-    if (g_ui_set_cursor) g_ui_set_cursor({row2_origin.x, row2_origin.y + line_h});
+    if (g_ui_set_cursor) g_ui_set_cursor({row2_origin.x, equipment_y});
 
     // Row 3 & Row 3b: Paint Zone Picker + Swatch Selector + Custom RGB + Reset Stock (all vehicles incl. QH-400)
     if (bp.paint.area_count > 0u) {
