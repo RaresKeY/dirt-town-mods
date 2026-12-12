@@ -439,6 +439,15 @@ behind our host. The reported DTML version and startup log are unknown.
 · [DTML 2.4.0 release](https://github.com/veilednet/DirtTownModLoader/releases/tag/v2.4.0)
 · [Upstream install and compatibility](https://github.com/veilednet/DirtTownModLoader/blob/main/docs/COMPATIBILITY.md)
 
+Community packages with a numeric `loader` minimum show it in the package
+summary. Apply and the installed game check flag disabled manifests, missing
+providers, unverified loaders and requirements above the pinned DTML 2.4.0
+version. They check `needs` against ordinary files under `override/` if
+present or the package root otherwise. An independent game-format payload
+selected for a verified build skips these community requirements. The
+checks read manifests and file metadata. They cannot confirm startup or
+establish which features a third-party loader implements.
+
 - [ ] **Verify DTML standalone and chainloaded on the exact executable.**
   With DTML `2.4.0` on `27290801`, the private startup comparison passed
   DTML initialization in both lanes. File-level checks exercised managed

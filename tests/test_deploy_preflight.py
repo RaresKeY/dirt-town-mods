@@ -212,6 +212,56 @@ class TestDeployPreflight(unittest.TestCase):
         self.assertNotEqual(left.id, right.id)
         self._expect_no_writes("Multiple selected mods target the same profile directory", left, right)
 
+    def test_loader_floor_and_required_files_follow_actual_provider(self) -> None:
+        package = self._package("community", {
+            "mod.toml": 'id = "machine"\nloader = "2.5"\nneeds = ["tuning.ini"]\n[[catalog]]\nid = "item"\n',
+            "override/tuning.ini": "enabled = true",
+        })
+        self.assertIn("community loader >= 2.5", core.format_mod_summary(package))
+        result = self._apply(package)
+        self.assertIn("No community loader configured", " ".join(result["warnings"]))
+        self.assertIn("community_loader_missing", {i.code for i in self._inspect_game().health_issues})
+        primary, companions = self._dtml_files()
+        proxy = self._dtml_archive(primary, companions)
+        result = self._apply(package, proxy)
+        self.assertIn("requires loader 2.5", " ".join(result["warnings"]))
+        codes = {i.code for i in self._inspect_game().health_issues}
+        self.assertIn("community_loader_old", codes)
+        self.assertNotIn("community_file_missing", codes)
+        (self.game / "mods" / package.id / "override/tuning.ini").unlink()
+        self.assertIn("community_file_missing", {i.code for i in self._inspect_game().health_issues})
+
+    def test_community_loader_disabled_and_external_launcher(self) -> None:
+        package = self._package("catalog", {
+            "mod.toml": 'loader = "2.4"\n[[catalog]]\nid = "item"\n',
+        })
+        (self.game / "DirtTownLauncher.exe").write_bytes(b"fixture")
+        self._apply(package)
+        self.assertIn("community_loader_unverified", {i.code for i in self._inspect_game().health_issues})
+        manifest = self.game / "mods" / package.id / "mod.toml"
+        manifest.write_text('enabled = false\n' + manifest.read_text())
+        codes = {i.code for i in self._inspect_game().health_issues}
+        self.assertIn("community_disabled", codes)
+        self.assertNotIn("community_loader_unverified", codes)
+
+    def test_community_loader_advice_keeps_official_lane_and_distinguishes_unknown_proxy(self) -> None:
+        mod = self._package("hybrid-loader", {
+            "mod.toml": 'loader = "2.0.5"\n[[catalog]]\nid = "legacy"\n',
+            "official/current/mod.toml": 'format = 2\nname = "Current"\n',
+        })
+        result = self._apply(mod)
+        self.assertEqual(result["managed_official_mods"], ["current"])
+        self.assertNotIn("community_loader_missing", {i.code for i in self._inspect_game().health_issues})
+        pure = self._package("catalog", {
+            "mod.toml": 'loader = "2.0.5"\nneeds = ["../escape"]\n[[catalog]]\nid = "other"\n',
+        })
+        proxy = self._package("foreign", {"version.dll": make_synthetic_win64_dll(b"OTHER")})
+        result = self._apply(pure, proxy)
+        self.assertIn("Verify that the configured loader supports 2.0.5", " ".join(result["warnings"]))
+        codes = {i.code for i in self._inspect_game().health_issues}
+        self.assertIn("community_loader_unverified", codes)
+        self.assertIn("community_needs_invalid", codes)
+
     def test_hybrid_only_copies_matching_official_format_and_warns_about_skips(self) -> None:
         package = self._package("hybrid", {
             "mod.toml": 'name = "Hybrid"\n[[catalog]]\n',

@@ -1213,6 +1213,8 @@ def _parse_toml_tolerant(text: str) -> dict[str, Any]:
                 continue
             target = root
             parts = [p.strip().strip('"').strip("'") for p in sec_name.split(".") if p.strip()]
+            if not parts:
+                continue
             for part in parts[:-1]:
                 nxt = target.setdefault(part, {})
                 if not isinstance(nxt, dict):
@@ -2793,6 +2795,8 @@ def format_mod_summary(
         meta_line = f"Overlay / TOML: dt_overlays/{mod.id}/ ({detail_ov}, key-merged){author_txt}{req_txt}{rec_txt}."
     elif mod.kind == "community":
         extras = []
+        if floor := _community_loader_floor(mod.deploy_meta.get("loader_minimum")):
+            extras.append(f"community loader >= {floor}")
         if mod.deploy_meta.get("has_code_dll"):
             extras.append("code DLL")
         if mod.deploy_meta.get("has_catalog"):
@@ -3504,6 +3508,7 @@ def _classify_and_normalize_staged(
                 "has_code_dll": has_code_dll,
                 "code_dlls": [p.as_posix() for p in dll_files],
                 "has_catalog": has_catalog,
+                "loader_minimum": _community_loader_floor(mt.get("loader")),
                 "has_events": has_events,
                 "has_byte_patch": has_byte_patch,
                 "site_names": sites_in_dir,
@@ -4553,6 +4558,72 @@ def _dtml_startup_build_issue(exe_sha256: str) -> GameHealthIssue | None:
     )
 
 
+def _has_external_mods_scanner(game_dir: Path) -> bool:
+    return any(
+        path.is_file() and not path.is_symlink()
+        for path in (game_dir / "modloader_dt.exe", game_dir / "DirtTownLauncher.exe")
+    )
+
+
+def _community_loader_floor(value: object) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}(?:\.[0-9]{1,5})?", value):
+        return value
+    return None
+
+
+def _community_loader_issues(
+    root: Path, mod_id: str, *, reviewed_provider: bool, other_provider: bool, official: bool,
+) -> list[GameHealthIssue]:
+    try:
+        info = _chainload_companion_source_info(root, PurePosixPath("mod.toml"))
+        if info.st_size > 1024 * 1024:
+            return []
+        manifest = _parse_toml_tolerant((root / "mod.toml").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return []
+    floor = _community_loader_floor(manifest.get("loader"))
+    if floor is None or official:
+        return []
+
+    issues: list[GameHealthIssue] = []
+
+    def warn(code: str, detail: str) -> None:
+        issues.append(GameHealthIssue("warn", code, f"{mod_id} needs a community loader", detail))
+
+    if manifest.get("enabled") is False:
+        warn("community_disabled", "The package has enabled = false in mod.toml.")
+        return issues
+
+    version = tuple(int(part) for part in floor.split("."))
+    if reviewed_provider:
+        if version > (2, 4, 0):
+            warn("community_loader_old", f"mod.toml requires loader {floor} or newer. Configured DTML is 2.4.0.")
+    elif other_provider:
+        warn("community_loader_unverified", f"Verify that the configured loader supports {floor} and scans mods/{mod_id}/.")
+    else:
+        warn("community_loader_missing", f"No community loader configured for mods/{mod_id}/. The package requests loader {floor} or newer.")
+
+    needs = manifest.get("needs", [])
+    if not isinstance(needs, list) or len(needs) > 256:
+        warn("community_needs_invalid", "Cannot verify the required file list in mod.toml.")
+        return issues
+    base = PurePosixPath("override") if os.path.lexists(root / "override") else PurePosixPath()
+    for item in needs:
+        try:
+            if not isinstance(item, str) or len(item) > 512:
+                raise ValueError
+            rel = _chainload_companion_path(item.replace("\\", "/"))
+        except ValueError:
+            warn("community_needs_invalid", "Unsafe or invalid required file path in mod.toml.")
+            break
+        try:
+            _chainload_companion_source_info(root, base / rel)
+        except ValueError:
+            warn("community_file_missing", f"Required file {base / rel} is missing or unsafe. Check the original package.")
+            break
+    return issues
+
+
 def _inspect_dtml_deployment(
     game_dir: Path, meta: dict[str, Any], configured: tuple[str, ...],
     disabled: frozenset[str], host_confirmed: bool, root_sha256: str | None, exe_sha256: str,
@@ -4607,6 +4678,22 @@ def _inspect_dtml_deployment(
             title="DTML 2.4.0 is configured more than once",
             detail=f"Keep one source enabled. Configured copies include {', '.join(active)}.",
         ))
+    managed = meta.get("managed_community_mods")
+    official = meta.get("community_official_providers") if meta.get("exe_sha256") == exe_sha256 else None
+    if isinstance(managed, list):
+        other_provider = bool(configured or (root_sha256 and not host_confirmed) or _has_external_mods_scanner(game_dir))
+        for mod_id in managed:
+            if not isinstance(mod_id, str) or not ID_PATTERN.fullmatch(mod_id):
+                continue
+            try:
+                _chainload_companion_source_info(game_dir, PurePosixPath("mods", mod_id, "mod.toml"))
+            except ValueError:
+                continue
+            issues.extend(_community_loader_issues(
+                game_dir / "mods" / mod_id, mod_id, reviewed_provider=bool(active),
+                other_provider=other_provider,
+                official=isinstance(official, list) and mod_id in official,
+            ))
     if active:
         issues.extend(
             issue for issue in (_dtml_updater_issue(game_dir), _dtml_startup_build_issue(exe_sha256))
@@ -7551,10 +7638,7 @@ def deploy_to_steam(
 
         # Namespace isolation: isolate native mod.json plugins in dt_mods/ whenever chainloading or
         # any external mods/-scanning launcher (modloader_dt.exe / DirtTownLauncher.exe) is present.
-        has_external_mods_scanner = (
-            ((game_dir / "modloader_dt.exe").is_file() and not (game_dir / "modloader_dt.exe").is_symlink())
-            or ((game_dir / "DirtTownLauncher.exe").is_file() and not (game_dir / "DirtTownLauncher.exe").is_symlink())
-        )
+        has_external_mods_scanner = _has_external_mods_scanner(game_dir)
         native_dir_name = NATIVE_ISOLATED_MODS_DIR if (effective_chainloads or has_external_mods_scanner) else "mods"
         new_deployed_fps: dict[str, list[Any]] = {}
         native_plugin_digests: dict[str, str] = {}
@@ -7642,6 +7726,16 @@ def deploy_to_steam(
             mod.id: _select_hybrid_official_payloads(mod, expected_off_fmt, warnings, verified=detected_build is not None)
             for mod in community_mods
         } if effective_profile_dir is not None else {}
+        provider_warnings = set()
+        for mod in community_mods:
+            problems = _community_loader_issues(
+                mod.root_dir, mod.id, reviewed_provider=bool(dtml_aliases),
+                other_provider=bool(effective_chainloads or has_external_mods_scanner),
+                official=bool(hybrid_official.get(mod.id) and detected_build),
+            )
+            if problems:
+                provider_warnings.add(mod.id)
+                warnings.extend(f"{mod.id}: {issue.detail}" for issue in problems)
         requested_maps = [str(name) for mod in map_mods for name in mod.deploy_meta.get("site_names", ())]
         requested_official = [str(mod.deploy_meta.get("official_id", mod.id)) for mod in official_mods]
         requested_official.extend(sub_id for payloads in hybrid_official.values() for sub_id, _ in payloads)
@@ -8145,7 +8239,7 @@ def deploy_to_steam(
             )
             chosen_subs = hybrid_official.get(cmod.id, ())
             hybrid_official_syncs.extend(chosen_subs)
-            if not effective_chainloads and not chosen_subs:
+            if not effective_chainloads and not chosen_subs and cmod.id not in provider_warnings:
                 warnings.append(
                     f"Community mod '{cmod.id}' was deployed to mods/{cmod.id}/; "
                     "import or chainload a compatible community version.dll runtime if required."
@@ -8376,6 +8470,9 @@ def deploy_to_steam(
             "managed_overlays": [m.id for m in overlay_mods],
             "overlay_order": [m.id for m in overlay_mods],
             "managed_community_mods": sorted(new_community_ids),
+            "community_official_providers": sorted(
+                key for key, values in hybrid_official.items() if values and detected_build
+            ),
             "managed_official_mods": sorted(new_official_ids),
             "managed_maps": sorted(new_map_names),
             "chainload_dlls": effective_chainloads,
