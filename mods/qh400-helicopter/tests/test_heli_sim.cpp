@@ -100,23 +100,24 @@ static void test_summon_clearance() {
 }
 
 static void test_cab_tow_preview() {
-    for (int32_t tool = -1; tool <= 10; ++tool) {
-        struct Selection { uint32_t before; int32_t current; uint32_t after; };
-        Selection selection{0x12345678u, tool, 0xabcdef01u};
-        unsigned calls = 0;
-        for (bool cab : {false, true, true, false, true, false}) {
-            qh_pose::prepare_crew_pose(cab, &selection.current, [&] {
-                ++calls;
-                check(selection.current == (cab && tool == 3 ? 0 : tool), "only cab chain preview hidden");
-            });
-            check(selection.current == tool, "tool restored before next simulation or exit");
-            check(selection.before == 0x12345678u && selection.after == 0xabcdef01u, "adjacent fields preserved");
-        }
-        check(calls == 6, "stock pose preparation runs once per frame");
+    qh_pose::HandCoilLoops loops{0x1000, 0x1090, 0x10C0};
+    unsigned calls = 0;
+    for (bool cab : {false, true, true, false, true, false}) {
+        qh_pose::prepare_crew_pose(cab ? &loops : nullptr, [&] {
+            ++calls;
+            check(loops.end == (cab ? 0x1000u : 0x1090u), "only cab hides prepared chain loops");
+            check(loops.begin == 0x1000 && loops.capacity == 0x10C0, "coil storage stays owned by game");
+        });
+        check(loops.end == 0x1090, "restore coil for next simulation tick or exit");
     }
-    bool prepared = false;
-    qh_pose::prepare_crew_pose(true, nullptr, [&] { prepared = true; });
-    check(prepared, "missing selection leaves stock pose preparation active");
+    for (uintptr_t end : {0u, 0x1000u, 0x1001u, 0x10F0u}) {
+        loops.end = end;
+        qh_pose::prepare_crew_pose(&loops, [&] {
+            ++calls;
+            check(loops.end == end, "empty or invalid coil list untouched");
+        });
+    }
+    check(calls == 10, "stock pose preparation runs once per frame");
 }
 
 int main() {

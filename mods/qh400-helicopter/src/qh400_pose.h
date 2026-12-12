@@ -17,19 +17,28 @@
 
 namespace qh_pose {
 
-// The local tow preview reads the world selection during pose preparation,
-// independently of the Walker tool flags. Never change the simulation's selection.
+// The fixed step has already built the local hand coil by the time poses are
+// drawn. Its two point lists per loop are separate from the physical chains.
+struct HandCoilLoops {
+    uintptr_t begin;
+    uintptr_t end;
+    uintptr_t capacity;
+
+    bool drawable() const {
+        return begin && end > begin && end <= capacity && (end - begin) % 0x30u == 0;
+    }
+};
+
 template <typename Prepare>
-inline void prepare_crew_pose(bool local_cab, int32_t* selected_tool, Prepare prepare) {
-    constexpr int32_t tow_chain = 3;
-    constexpr int32_t empty_hand = 0;
-    if (!local_cab || !selected_tool || *selected_tool != tow_chain) {
+inline void prepare_crew_pose(HandCoilLoops* cab_loops, Prepare prepare) {
+    if (!cab_loops || !cab_loops->drawable()) {
         prepare();
         return;
     }
-    *selected_tool = empty_hand;
+    const uintptr_t saved_end = cab_loops->end;
+    cab_loops->end = cab_loops->begin;
     prepare();
-    *selected_tool = tow_chain;
+    cab_loops->end = saved_end;
 }
 
 // Exact 0xE0-byte Dirt Town DtIkTarget struct consumed by PoseSeatedAvatar (seat-local floats).

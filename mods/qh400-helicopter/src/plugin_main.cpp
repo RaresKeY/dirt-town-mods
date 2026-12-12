@@ -181,7 +181,7 @@ struct Qh400BuildTable {
     uint32_t off_avatar_pos;
     uint32_t off_avatar_riding;
     uint32_t renderer_tail_delta;
-    uint32_t off_world_selected_tool;
+    uint32_t off_world_hand_coil;
     uint32_t off_world_chains;
     uint32_t chain_solver_entry_stride;
     uint32_t off_chain_solver_entries;
@@ -232,7 +232,7 @@ constexpr Qh400BuildTable kBuild27314317 = {
     0x11FF630u, 0x1EC80u,
     0x4A20u, 0x12670u, 0x156C0u, 0x15790u, 0x15B7Cu, 0x15B80u, 0x15B90u, 0x15D88u, 0x15C34u, 0x15C38u, 0x71E0u,
     0xFE0u, 0x10C0u, 0x1180u, 0x60u,
-    0xA58u, 0x11110u, 0x5C0u, 0xB8u, 0x1C0u, 0x420u,
+    0x11198u, 0x11110u, 0x5C0u, 0xB8u, 0x1C0u, 0x420u,
     0x3FE260u, 0x3FFB40u, 0x400630u, 0x405BE0u, 0x40B9C0u, 0x407730u,
     0x168F760u, 0x1981D10u, 0x1957C10u,
     0x1DB0370u, 0x1DB02A0u, 0x1DAF7E0u,
@@ -259,7 +259,7 @@ constexpr Qh400BuildTable kBuild27290801 = {
     0x11F10A0u, 0x1EC40u,
     0x4A00u, 0x12650u, 0x156A0u, 0x15770u, 0x15B5Cu, 0x15B60u, 0x15B70u, 0x15D68u, 0x15C14u, 0x15C18u, 0x71C0u,
     0xFC0u, 0x10A0u, 0x1160u, 0x60u,
-    0xA58u, 0x110F0u, 0x5C0u, 0xB8u, 0x1C0u, 0x420u,
+    0x11178u, 0x110F0u, 0x5C0u, 0xB8u, 0x1C0u, 0x420u,
     0x3EF760u, 0x3F1040u, 0x3F1B30u, 0x3F70E0u, 0x3FCEC0u, 0x3F8C30u,
     0x1680E60u, 0x1971910u, 0x1947810u,
     0x1D9F110u, 0x1D9F040u, 0x1D9E580u,
@@ -286,7 +286,7 @@ constexpr Qh400BuildTable kBuild27267753 = {
     0x11B4CD0u, 0x1EE80u,
     0x49E0u, 0x12630u, 0x15680u, 0x15750u, 0x15B3Cu, 0x15B40u, 0x15B50u, 0x15D48u, 0x15BF4u, 0x15BF8u, 0x71C0u,
     0xFC0u, 0x10A0u, 0x1160u, 0x60u,
-    0xA58u, 0x110D0u, 0x5C0u, 0xB8u, 0x1C0u, 0x420u,
+    0x11158u, 0x110D0u, 0x5C0u, 0xB8u, 0x1C0u, 0x420u,
     0x3B8460u, 0x3B9D40u, 0x3BA830u, 0x3BFDE0u, 0x3C5BC0u, 0x3C1930u,
     0x16418E0u, 0x19325D0u, 0x19084D0u,
     0x1D5AB50u, 0x1D5AA80u, 0x1D59FC0u,
@@ -313,7 +313,7 @@ constexpr Qh400BuildTable kBuild27184849 = {
     0x1251740u, 0x19550u,
     0x48C0u, 0x12010u, 0x14E10u, 0x14EE0u, 0x152ECu, 0x152F0u, 0x15300u, 0x15508u, 0x153B4u, 0x153B8u, 0x6F80u,
     0xDA0u, 0xE80u, 0xF40u, 0x48u,
-    0xA68u, 0x10E70u, 0xBE0u, 0xA0u, 0x178u, 0x3A0u,
+    0x10EF8u, 0x10E70u, 0xBE0u, 0xA0u, 0x178u, 0x3A0u,
     0x2FAB00u, 0x2FC3C0u, 0x2FCF70u, 0x302580u, 0x308BC0u, 0x3040D0u,
     0x1708560u, 0x195DC90u, 0x1933B90u,
     0x1D5DA60u, 0x1D5D990u, 0x1D5CF60u,
@@ -340,7 +340,7 @@ constexpr Qh400BuildTable kBuild27140130 = {
     0x11E7028u, 0x19520u,
     0x4890u, 0x11DD0u, 0x14B90u, 0x14C60u, 0x1506Cu, 0x15070u, 0x15080u, 0x15288u, 0x15134u, 0x15138u, 0x6F60u,
     0xD80u, 0xE60u, 0xF20u, 0x0u,
-    0xA68u, 0x10CD0u, 0xBC0u, 0xA0u, 0x178u, 0x3A0u,
+    0x10D58u, 0x10CD0u, 0xBC0u, 0xA0u, 0x178u, 0x3A0u,
     0x2DD580u, 0x2DEE40u, 0x2DF9F0u, 0x2E5000u, 0x2EB640u, 0x2E6B50u,
     0x1695220u, 0x18E9350u, 0x18BF250u,
     0x1CDC5C0u, 0x1CDC4F0u, 0x1CDBAC0u,
@@ -1832,6 +1832,8 @@ uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, qh_pose::DtSeatPoseOut
     return g_orig_machine_get_seat_pose ? g_orig_machine_get_seat_pose(machine, out) : 0u;
 }
 
+bool g_trace_cab = false;
+
 void WIN_ABI hook_avatar_pose_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_pose_prep);
     if (!world || !g_build) {
@@ -1841,12 +1843,27 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
 
     int32_t local_idx = -1;
     const uint32_t crew_n = collect_seated_pose_crew(world, g_active_pose_crew, kMaxSeatedCrew, local_idx);
+    const auto* occupied = world == g_last_world ? g_pool.occupied() : nullptr;
+    auto* wbytes = static_cast<uint8_t*>(world);
+    auto* cab_loops = occupied && occupied->heli.cab_camera
+        ? reinterpret_cast<qh_pose::HandCoilLoops*>(wbytes + g_build->off_world_hand_coil) : nullptr;
+    auto prepare = [&] {
+        if (g_trace_cab) {
+            static int previous = -1;
+            const int state = !cab_loops ? 0 : cab_loops->drawable() ? 2 : 1;
+            if (state != previous) {
+                previous = state;
+                host_log(DT_LOG_INFO, state == 2 ? "Cab pose: local hand coil hidden" :
+                         state == 1 ? "Cab pose: no local hand coil" : "Pose outside local cab");
+            }
+        }
+        if (orig) qh_pose::prepare_crew_pose(cab_loops, [&] { orig(world); });
+    };
     if (crew_n == 0u) {
-        if (orig) orig(world);
+        prepare();
         return;
     }
 
-    auto* wbytes = static_cast<uint8_t*>(world);
     auto* active_beg = *reinterpret_cast<uint8_t**>(wbytes + g_build->off_world_machine_active);
     auto* active_end = *reinterpret_cast<uint8_t**>(wbytes + g_build->off_world_machine_active + 8u);
     const size_t active_cnt = (qh_assets::is_canonical_user_ptr(active_beg)
@@ -1860,10 +1877,9 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
     const int32_t saved_mode = *mode_ptr;
     const int32_t saved_fp = *fp_ptr;
 
-    bool local_cab_camera = false;
     if (local_idx >= 0) {
         const auto& le = g_active_pose_crew[local_idx];
-        local_cab_camera = (le.heli_slot < qh_pool::kMaxHelis)
+        const bool local_cab_camera = (le.heli_slot < qh_pool::kMaxHelis)
             && g_pool.slots[le.heli_slot].heli.cab_camera;
         if (saved_mode == 2) *mode_ptr = 1;
         // Native head-only 1st-person hide: hides ONLY the local pilot/co-pilot head in cab view
@@ -1903,10 +1919,7 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
     }
 
     g_active_pose_crew_count = crew_n;
-    if (orig) {
-        auto* selected_tool = reinterpret_cast<int32_t*>(wbytes + g_build->off_world_selected_tool);
-        qh_pose::prepare_crew_pose(local_cab_camera, selected_tool, [&] { orig(world); });
-    }
+    prepare();
     g_active_pose_crew_count = 0u;
 
     for (uint32_t i = 0u; i < crew_n; ++i) {
@@ -3577,6 +3590,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     g_host_api = *api;
+    char trace[2]{};
+    g_trace_cab = GetEnvironmentVariableA("DT_QH400_CAB_TRACE", trace, sizeof(trace)) == 1 && trace[0] == '1';
     g_bindings.reset_all(qh::ControlLayout::DualHand);
     g_pool.reset_all(g_bindings.layout);
     g_renderer.renderer_tail_delta = g_build->renderer_tail_delta;
