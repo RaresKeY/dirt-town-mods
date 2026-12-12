@@ -1029,6 +1029,29 @@ struct VfBindings {
     }
 };
 
+// A nearby stock machine can see both SDL key events and the keyboard snapshot.
+// Keep the same key private through the transition back to the on-foot walker.
+struct BoardingKeys {
+    bool prompt_visible = false;
+    uint32_t held[2]{};
+
+    bool owns(const VfBindings& bindings, uint32_t sc, bool seated) const {
+        if (!sc || sc >= 512u || sc == kSdlScancodeEsc) return false;
+        return held[0] == sc || held[1] == sc ||
+               ((seated || prompt_visible) && bindings.action_matches_key(BoardExit, sc));
+    }
+
+    bool press(const VfBindings& bindings, uint32_t sc, bool seated) {
+        if (!owns(bindings, sc, seated)) return false;
+        if (held[0] != sc && held[1] != sc) held[held[0] ? 1u : 0u] = sc;
+        return true;
+    }
+
+    void release(uint32_t sc) {
+        for (auto& key : held) if (key == sc) key = 0u;
+    }
+};
+
 /* Freestanding TOML serializer for Vehicle Framework bindings.
  * Designed to embed cleanly inside `settings.vehicle_framework.toml`.
  * Returns bytes written (excluding NUL); always NUL-terminates when cap > 0. */

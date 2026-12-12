@@ -43,6 +43,15 @@ controls. Refresh the boarding target when gameplay resumes. In Mod Settings,
 keep equipment separate from the spawn and instance controls. Limit each
 equipment row to three buttons so tyre pressure and the winch remain visible.
 
+When the on-foot HUD shows an entry prompt for a framework vehicle,
+the bound boarding key belongs to that vehicle. The fixed step reads
+the original keyboard state. Stock machines receive neither the key
+down event nor its held state, including during dismount. Key release
+still propagates. Focus loss and world changes clear the capture.
+Verify with a loader bucket beside the TX240 cab. Dismount, wait for
+the TX240 prompt, press the displayed key and check the operator HUD
+before touching the cab lift. Walk clear and check stock entry again.
+
 ## S70 controls and vehicle clearance verification
 
 On the S70, deliberate boom input takes priority over Boom Float and Grade

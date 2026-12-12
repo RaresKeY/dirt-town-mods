@@ -898,6 +898,7 @@ dt_vf::VfControlsImGuiApi g_vf_ctrl_imgui{};
 uint64_t g_ui_frame_seq = 0u;
 uint64_t g_controls_panel_frame = 0u;
 uint64_t g_latched_action_mask = 0ull;
+dt_vf::BoardingKeys g_board_keys{};
 bool g_prev_kbd_state[512]{};
 uint32_t g_live_mouse_mask = 0u;
 uint32_t g_prev_mouse_mask = 0u;
@@ -3220,17 +3221,21 @@ bool ui_or_menu_captures_mouse() {
     return false;
 }
 
-// Mask driving keys from stock on-foot walker while seated in a built-in VF vehicle (chainable with qh400!).
+// VF reads the original snapshot directly in its fixed step.
 const bool* WIN_ABI hook_sdl_get_kbd_state(int* numkeys) {
     auto orig = reinterpret_cast<SdlGetKbdStateFn>(g_orig_get_kbd_state);
     int count = 0;
     const bool* raw = orig ? orig(&count) : nullptr;
     if (numkeys) *numkeys = count;
-    if (!raw || !g_local_driving_vf_builtin || g_last_paused || ui_or_menu_captures_keyboard() || count <= 0) return raw;
-    const int copy_n = (count > 512) ? 512 : count;
-    for (int i = 0; i < copy_n; ++i) {
+    if (!raw || count <= 0 || count > 512 || g_last_paused || g_vf_ctrl_ui.capture.active ||
+        ui_or_menu_captures_keyboard()) return raw;
+    if (!g_local_driving_vf_builtin && !g_board_keys.prompt_visible &&
+        !g_board_keys.held[0] && !g_board_keys.held[1]) return raw;
+    for (int i = 0; i < count; ++i) {
         const uint32_t sc = static_cast<uint32_t>(i);
-        const bool masked = (sc != 41u) && (is_vf_masked_scancode(sc) || g_vf_bindings.masks_scancode(sc));
+        const bool masked = g_local_driving_vf_builtin
+            ? sc != 41u && (is_vf_masked_scancode(sc) || g_vf_bindings.masks_scancode(sc))
+            : g_board_keys.owns(g_vf_bindings, sc, false);
         g_masked_kbd[i] = masked ? false : raw[i];
     }
     return g_masked_kbd;
@@ -4921,6 +4926,10 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
         const auto* raw = static_cast<const uint8_t*>(ev);
         const uint32_t type = *reinterpret_cast<const uint32_t*>(raw);
         switch (type) {
+        case 0x20Fu: // SDL_EVENT_WINDOW_FOCUS_LOST
+            g_board_keys = {};
+            g_latched_action_mask = 0u;
+            return true;
         case 0x209u: // SDL_EVENT_WINDOW_MINIMIZED
             g_window_minimized = true;
             return true;
@@ -4972,15 +4981,21 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
                 }
             }
         }
-        if (type == 0x300u /* SDL_EVENT_KEY_DOWN */ && raw[0x25u] == 0u /* non-repeat */ && !ui_or_menu_captures_keyboard()) {
+        if (type == 0x301u /* SDL_EVENT_KEY_UP */) {
+            g_board_keys.release(*reinterpret_cast<const uint32_t*>(raw + 0x18u));
+        }
+        if (type == 0x300u /* SDL_EVENT_KEY_DOWN */ && !g_last_paused && !ui_or_menu_captures_keyboard()) {
             const uint32_t sc = *reinterpret_cast<const uint32_t*>(raw + 0x18u);
-            const uint64_t m = g_vf_bindings.match_key_action_mask(sc);
-            if (g_local_driving_vf_builtin) {
-                g_latched_action_mask |= m;
-            } else if (g_on_foot_stable_ticks >= 3u) {
-                constexpr uint64_t kOnFootMask = (1ull << dt_vf::BoardExit) | (1ull << dt_vf::CabDoor);
-                g_latched_action_mask |= (m & kOnFootMask);
+            if (raw[0x25u] == 0u) {
+                const uint64_t m = g_vf_bindings.match_key_action_mask(sc);
+                if (g_local_driving_vf_builtin) {
+                    g_latched_action_mask |= m;
+                } else if (g_on_foot_stable_ticks >= 3u) {
+                    constexpr uint64_t kOnFootMask = (1ull << dt_vf::BoardExit) | (1ull << dt_vf::CabDoor);
+                    g_latched_action_mask |= (m & kOnFootMask);
+                }
             }
+            if (g_board_keys.press(g_vf_bindings, sc, g_local_driving_vf_builtin)) continue;
         }
         if (type == 0x401u /* SDL_EVENT_MOUSE_BUTTON_DOWN */ && !ui_or_menu_captures_mouse()) {
             const uint8_t btn = raw[0x18u];
@@ -5415,6 +5430,7 @@ inline constexpr uint32_t ui_abgr(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 2
 
 /* On-screen Dirt Town paper-card [F] Enter prompt, compact operator HUD, and status toast. */
 void draw_vf_hud() {
+    g_board_keys.prompt_visible = false;
     if (!g_active_world || !g_ui_get_main_viewport || !g_ui_get_fg_drawlist
         || !g_ui_add_rect_filled || !g_ui_add_rect || !g_ui_add_text) return;
     if (!dt_vf::show_vehicle_hud(g_last_paused, ui_or_menu_captures_keyboard(), g_forward_station_open_frame)) {
@@ -5469,7 +5485,12 @@ void draw_vf_hud() {
             const auto& v = g_vf.vehicles[hov];
             if (v.active && v.blueprint_idx < g_vf.blueprint_count) {
                 g_hud_line0[0] = '\0';
-                cstr_append(g_hud_line0, sizeof(g_hud_line0), g_last_input_was_gamepad ? "[Y] Enter " : "[F] Enter ");
+                char bind[48]{};
+                if (g_last_input_was_gamepad) g_vf_bindings.format_primary_pad(dt_vf::BoardExit, bind, sizeof(bind));
+                else g_vf_bindings.format_primary_kb(dt_vf::BoardExit, bind, sizeof(bind));
+                cstr_append(g_hud_line0, sizeof(g_hud_line0), "[");
+                cstr_append(g_hud_line0, sizeof(g_hud_line0), bind);
+                cstr_append(g_hud_line0, sizeof(g_hud_line0), "] Enter ");
                 cstr_append(g_hud_line0, sizeof(g_hud_line0), g_vf.blueprints[v.blueprint_idx].display_name);
                 const float tw = measure_w(g_hud_line0);
                 const float pw = tw + 30.0f;
@@ -5479,6 +5500,7 @@ void draw_vf_hud() {
                 g_ui_add_rect_filled(dl, {px, py}, {px + pw, py + ph}, kPaperBg, 5.0f, 0);
                 g_ui_add_rect(dl, {px, py}, {px + pw, py + ph}, kInkBorder, 5.0f, 1.8f, 0);
                 g_ui_add_text(dl, {px + 15.0f, py + 9.0f}, kInkText, g_hud_line0, nullptr);
+                g_board_keys.prompt_visible = true;
             }
         }
         return;
@@ -5550,6 +5572,7 @@ void reset_world_session_dead() {
     g_dismount_cooldown_s = 0.0f;
     g_last_paused = false;
     g_last_menu_open = false;
+    g_board_keys = {};
     g_latched_action_mask = 0ull;
     for (int i = 0; i < 512; ++i) g_prev_kbd_state[i] = false;
     g_active_pose_crew_count = 0u;

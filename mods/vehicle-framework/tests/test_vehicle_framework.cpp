@@ -18,6 +18,7 @@
 #include "../src/engine_voice_pool.h"
 #define VF_NO_EMBEDDED_SHADERS 1
 #include "../src/vf_avatar_safety.h"
+#include "../src/vf_bindings.h"
 #include "../src/vf_camera.h"
 #include "../src/vf_hud.h"
 #include "../src/vf_input_map.h"
@@ -2801,6 +2802,37 @@ int main() {
 
         for (unsigned int state = 0; state < 8; ++state) {
             assert(dt_vf::show_vehicle_hud(state & 1u, state & 2u, state & 4u) == (state == 0u));
+        }
+
+        {
+            dt_vf::VfBindings bindings{};
+            bindings.reset_all();
+            dt_vf::BoardingKeys keys{};
+            assert(!keys.press(bindings, 9, false));
+            keys.prompt_visible = true;
+            assert(keys.owns(bindings, 9, false));
+            assert(keys.press(bindings, 9, false));
+            assert(!keys.press(bindings, 26, false));
+            assert(!keys.press(bindings, 41, true));
+            keys.prompt_visible = false;
+            assert(keys.owns(bindings, 9, true));
+            keys.release(9);
+            assert(keys.press(bindings, 9, true));
+            assert(keys.owns(bindings, 9, false));
+            keys.release(9);
+            assert(!keys.owns(bindings, 9, false));
+            bindings.set_kb_bind(dt_vf::BoardExit, 0, dt_vf::key_bind(10));
+            bindings.set_kb_bind(dt_vf::BoardExit, 1, dt_vf::key_bind(11));
+            keys.prompt_visible = true;
+            assert(!keys.owns(bindings, 9, false));
+            assert(keys.press(bindings, 10, false));
+            assert(keys.press(bindings, 11, false));
+            keys.prompt_visible = false;
+            keys.release(10);
+            assert(!keys.owns(bindings, 10, false));
+            assert(keys.owns(bindings, 11, false));
+            keys = {};
+            assert(!keys.owns(bindings, 11, false));
         }
 
         // 28d. Vanilla Dozer Bottom-Left Status Card + Bottom-Right Controls Card (vf_hud.h)
