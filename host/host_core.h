@@ -36,12 +36,14 @@ constexpr size_t kConfigCapacity = 65536;
 constexpr size_t kMaxTxWrites = 256;
 constexpr size_t kMaxTxChainUpdates = 128;
 
-constexpr char kHostVersion[] = "0.6.10-rc4";
+#define DT_HOST_VERSION "0.6.10-rc4"
+constexpr char kHostVersion[] = DT_HOST_VERSION;
 constexpr char kIngameChoiceHeader[] = "# Base SHA-256: ";
 constexpr int32_t kVkF6 = 0x75;
 constexpr int32_t kVkF7 = 0x76;
 constexpr int32_t kVkF8 = 0x77;
 
+constexpr char kStockBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kStockBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kStockBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kStockBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
@@ -1360,6 +1362,8 @@ inline bool format_plugin_dll_path(
 inline const char* resolve_known_build_id(const char* exe_sha256) {
     if (!exe_sha256 || !exe_sha256[0])
         return "unknown";
+    if (cstr_eq(exe_sha256, kStockBuild27314317Sha))
+        return "27314317";
     if (cstr_eq(exe_sha256, kStockBuild27290801Sha))
         return "27290801";
     if (cstr_eq(exe_sha256, kStockBuild27267753Sha))
@@ -1402,7 +1406,7 @@ inline uint32_t translate_ui_render_call(
 
 inline bool is_known_build_id(const char* build_id) {
     return build_id != nullptr
-        && (cstr_eq(build_id, "27290801")
+        && (cstr_eq(build_id, "27314317") || cstr_eq(build_id, "27290801")
             || cstr_eq(build_id, "27267753")
             || cstr_eq(build_id, "27184849")
             || cstr_eq(build_id, "27140130"));
@@ -1410,7 +1414,7 @@ inline bool is_known_build_id(const char* build_id) {
 
 /* Staging's title screen also has a stock Mods button for official packages. */
 inline const char* title_mods_button_label(const char* build_id) {
-    return (build_id && (cstr_eq(build_id, "27290801") || cstr_eq(build_id, "27267753")))
+    return (build_id && (cstr_eq(build_id, "27314317") || cstr_eq(build_id, "27290801") || cstr_eq(build_id, "27267753")))
         ? "UNIVERSAL MODS" : "MODS";
 }
 
@@ -1451,7 +1455,7 @@ constexpr AvatarCrashDll kAvatarCrashDlls[] = {
 };
 
 inline bool uses_expanded_avatar(const char* exe_sha) {
-    return exe_sha && (cstr_eq(exe_sha, kStockBuild27290801Sha) || cstr_eq(exe_sha, kStockBuild27267753Sha));
+    return exe_sha && (cstr_eq(exe_sha, kStockBuild27314317Sha) || cstr_eq(exe_sha, kStockBuild27290801Sha) || cstr_eq(exe_sha, kStockBuild27267753Sha));
 }
 
 inline const char* avatar_crash_digest(uint32_t size) {

@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "loader"))
 
 import verify  # noqa: E402
+from core import LOADER_VERSION  # noqa: E402
 
 
 EXPECTED_VERSION_EXPORTS = {
@@ -136,7 +137,7 @@ class TestHostAndVerify(unittest.TestCase):
             verify.verify_win64_dll(out_dll)
             dll_bytes = out_dll.read_bytes()
             self.assertIn(b"Dirt Town Native Mod Loader runtime host", dll_bytes)
-            self.assertIn(b"Dirt Town Native Mod Loader runtime host v0.6.3 (ABI v1) starting", dll_bytes)
+            self.assertIn(f"Dirt Town Native Mod Loader runtime host v{LOADER_VERSION} (ABI v1) starting".encode(), dll_bytes)
             self.assertIn(b"Built-in MODS menu active", dll_bytes)
             imports, exports = parse_pe_imports_and_exports(out_dll)
             self.assertEqual(imports, {"kernel32.dll"}, f"Unexpected host imports: {imports}")

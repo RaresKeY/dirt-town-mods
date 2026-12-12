@@ -195,6 +195,9 @@ constexpr const char* kVersionNames[17] = {
     "VerQueryValueW",
 };
 
+constexpr uint32_t kGraphicsTailCall27314317Rva = 0x1273917u;
+constexpr uint32_t kGraphicsTailTarget27314317Rva = 0x129D750u;
+constexpr uint32_t kGraphicsRowHeightOff27314317 = 0xBCu;
 constexpr uint32_t kGraphicsTailCall27290801Rva = 0x1265017u;
 constexpr uint32_t kGraphicsTailTarget27290801Rva = 0x128EE50u;
 constexpr uint32_t kGraphicsRowHeightOff27290801 = 0xBCu;
@@ -254,6 +257,21 @@ struct ModSettingsBuildTable {
     uint32_t add_text;
     uint32_t calc_text_size;
     uint32_t dummy;
+};
+
+constexpr ModSettingsBuildTable kModSettings27314317 = {
+    0x179C4F0u,
+    {0x8A18E9u, 0x8BF416u, 0x9238A3u, 0x93A930u},
+    0x1233F69u, 0x1768F00u,
+    0x1208EE4u, 0x129AF60u,
+    0x21458A8u,
+    0x1768FD0u, 0x1768FF0u, 0x1769B30u, 0x1763BF0u,
+    0x1276800u, 0x129C030u,
+    0x1271E90u, 0x178A950u, 0x1797270u,
+    0x129A080u, 0x129AF40u, 0x12769B0u, 0x129CA90u,
+    0x1763A00u,
+    0x1809760u, 0x175FF20u, 0x1763B90u, 0x17C3020u,
+    0x17C2F10u, 0x17D8840u, 0x17604C0u, 0x17F92D0u,
 };
 
 constexpr ModSettingsBuildTable kModSettings27290801 = {
@@ -1585,7 +1603,12 @@ uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
         uint32_t row_off = 0;
         bool indirect = false;
         bool use_rbx = false;
-        if (cstr_eq(g_build_id, "27290801")) {
+        if (cstr_eq(g_build_id, "27314317")) {
+            call_rva = kGraphicsTailCall27314317Rva;
+            target_rva = kGraphicsTailTarget27314317Rva;
+            row_off = kGraphicsRowHeightOff27314317;
+            use_rbx = true;
+                } else if (cstr_eq(g_build_id, "27290801")) {
             call_rva = kGraphicsTailCall27290801Rva;
             target_rva = kGraphicsTailTarget27290801Rva;
             row_off = kGraphicsRowHeightOff27290801;
@@ -1959,6 +1982,7 @@ void mod_settings_render_hook() {
 }
 
 const ModSettingsBuildTable* ui_profile(const char* id) {
+    if (cstr_eq(id, "27314317")) return &kModSettings27314317;
     if (cstr_eq(id, "27290801")) return &kModSettings27290801;
     if (cstr_eq(id, "27267753")) return &kModSettings27267753;
     if (cstr_eq(id, "27184849")) return &kModSettings27184849;
@@ -2000,7 +2024,7 @@ uint32_t ensure_host_ui_hooks_installed() {
     ui.font_size = reinterpret_cast<decltype(ui.font_size)>(resolve_rva(tbl->font_size));
     ui.draw_label = reinterpret_cast<decltype(ui.draw_label)>(resolve_rva(tbl->draw_label));
     ui.paper_button = DtPaperButton::resolve(resolve_rva(tbl->paper_button),
-        tbl == &kModSettings27290801 || tbl == &kModSettings27267753);
+        tbl == &kModSettings27314317 || tbl == &kModSettings27290801 || tbl == &kModSettings27267753);
     ui.modal_setup = reinterpret_cast<decltype(ui.modal_setup)>(resolve_rva(tbl->modal_setup));
     ui.begin_window = reinterpret_cast<decltype(ui.begin_window)>(resolve_rva(tbl->begin_window));
     ui.end_window = reinterpret_cast<decltype(ui.end_window)>(resolve_rva(tbl->end_window));
@@ -2962,7 +2986,7 @@ uint32_t dt_host_bootstrap_phase1() {
     g_bootstrap_tid = current_win64_tid();
     __atomic_store_n(&g_log_buffering, 1u, __ATOMIC_RELEASE);
 
-    host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v0.6.3 (ABI v1) starting");
+    host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v" DT_HOST_VERSION " (ABI v1) starting");
 
     // 4. Verify running dirttown.exe hash so mismatched Steam updates safely skip pinned plugins
     //    while allowing allow_unknown_build plugins, post_init callbacks, and [chainload] DLLs.

@@ -1,7 +1,7 @@
 /* Dirt Town Vehicle Framework Mod — Standalone Native Runtime Plugin (vehicle_framework.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590 Builds 27290801, 27267753, 27184849, and 27140130.
+ * Targets Steam App 5275590 Builds 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Zero non-chainable hook_jump sites — 100% composable with multiplayer-optimizations (16p),
  * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
@@ -130,6 +130,7 @@ struct BssStorage {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
@@ -312,6 +313,50 @@ struct VehicleFrameworkBuildTable {
     /* Seated Walker/Machine virtual method slot offsets */
     uint32_t off_vtable_get_seat_pose;
     uint32_t off_world_material_rows;
+};
+
+constexpr VehicleFrameworkBuildTable kBuild27314317 = {
+    0xBE3FE4u,
+    0xC60440u, 0xC61390u, true, 0x7468F0u, 0xACF400u, 0x14u,
+    0x8BA428u, 0x8A2720u,
+    0xC05CC4u, 0xBEB570u, 0x60u,
+    {0x8A18E9u, 0x8BF416u, 0x9238A3u, 0x93A930u}, 0x179C4F0u,
+    0x460D7Eu, 0x45D890u,
+    {0xB5FF1Fu, 0xB61664u, 0xB699D0u, 0xB6A79Au}, 0x11C35D0u,
+    0x8C50ADu, 0x128AF00u, 0x128F120u,
+    {0xB74F83u, 0xB74FF1u, 0u}, 0xB683E0u,
+    0xD87DDCu, 0xD87470u,
+    0xD5B710u, 4u, {0xD6F60Eu, 0xD6F78Fu, 0xD6F87Du, 0xD70EB4u},
+    0xD8B220u, {0xD8BD1Cu, 0xD8C1BCu, 0xD8DFE9u, 0xD8DFFFu, 0xD8F047u, 0xD8F05Eu, 0xD94B1Au, 0xD954C7u, 0xD995B0u, 0u},
+    0x3FE260u, 0x3FFB40u, 0x400630u, 0x405BE0u, 0x40B9C0u,
+    0x168F760u, 0x1981D10u, 0x1957C10u,
+    0x1DB0370u, 0x1DB02A0u, 0x1DAF7E0u,
+    0x1BA5BD0u, 0x1BA5AF0u,
+    -0x5C60, 0xDADE0u,
+    0x1276800u, 0x129C030u, 0x1768F00u, 0x1768FD0u, 0x1768FF0u, 0x1769B30u, 0x1763BF0u,
+    0x178A950u, 0x1797270u, 0x1797700u, 0x17F92D0u, 0x129A080u, 0x129AF40u, 0x12769B0u, 0x1763A00u,
+    0x175FF20u, 0x1763990u, 0x1BCF430u, 0x102EF00u, 0x5CF0u,
+    0x4A20u, 0x11110u, 0x15C34u, 0x11668u,
+    0x12670u, 0x156C0u, 0x15790u, 0x15B7Cu, 0x15B80u, 0x15C38u, 0x71E0u, 0xFE0u, 0x10C0u, 0x1180u,
+    0x1440u, 0x1448u, 0x5C0u, 0xB8u, 0x1C0u, 0x420u,
+    0x403600u, 0x53D970u,
+    0x110D13Fu, 0xD15080u, 0x110D147u, 0xD17620u, 0x110E300u, 0xDDFA90u,
+    0x110D328u, 0xC897E0u, 0xC8996Du, 0x5471E0u, 0x54A3F9u, 0x545C30u, 0xC899B7u,
+    -0x5AC0, 0x129D770u, 0x16335F0u, 0x406CB0u,
+    0x3990u, 0x1632Au, 0x16408u, 0x84FCF0u, 0x866DB0u, 0x11AB830u, 0x1991190u, 0xCC2230u,
+    0x1BBD900u, 0x1BCF490u, 0x1758u,
+    0x1110587u, 0x12F1A60u, 0x12EB8A0u, 0x12EB040u, 0x4A90u, 0x166B8u, 0x267A8u, 0x15B90u,
+    0x403C20u, 0x1619D20u,
+    0x161A360u, 0x161B960u, 0x161DAD0u, 0x161E510u,
+    0x161EFE0u, 0x161F3A0u, 0x16220B0u, 0x1622600u, 0x1673C50u,
+    0xC0372Du, 0xBE0E90u, 0x9068u, 0x90D0u,
+    0x10B08u, 0x109D0u, 0x1180560u, 0x1181280u, 0x1174E80u, 0x11741A0u,
+    0x15D88u,
+    0x11FEF9Du, 0x11EEAC0u, 0x11EF072u, 0x11EF1FFu, 0x11EF5E4u,
+    0x11F558Du, 0x1277340u, 0x120BAD6u, 0x12A8150u, 0x11FF630u, 0x1EC80u,
+    0xC749D0u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x11A14u,
+    0xBDB860u, 0xC07D6Cu, 0xC0840Du,
+    0x128u, 0x31D8u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27290801 = {
@@ -7676,7 +7721,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
     g_api = api;
 
-    if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27290801Sha)) {
+    if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27314317Sha)) {
+        g_build = &kBuild27314317;
+        } else if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27290801Sha)) {
         g_build = &kBuild27290801;
     } else if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27267753Sha)) {
         g_build = &kBuild27267753;
@@ -7897,7 +7944,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
     g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27290801 || g_build == &kBuild27267753);
+        g_build == &kBuild27314317 || g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(g_build->ui_same_line));
     g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(g_build->ui_cursor));
     g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(g_build->ui_set_cursor));
