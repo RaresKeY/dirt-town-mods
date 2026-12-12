@@ -412,8 +412,13 @@ refusing a loadout with no surviving mod or chainload.
 - [ ] **Reproduce and fix Linux Apply and Launch via Steam failures.** Test
   native and Flatpak Steam with default and secondary libraries. Verify the
   selected game folder, Proton prefix, profile, deployed files and DLL
-  override. Compare launching from the loader with starting directly from
-  Steam. Confirm the host and selected mods load in game after restarting.
+  override. Confirm the GitHub release tag and archive used. Even with the
+  correct Linux package, the launch failure could originate outside the
+  loader. Compare Launch via Steam, `xdg-open steam://rungameid/5275590`
+  from the same desktop session and Steam's Play button. If both URI
+  launches fail while Play works, check the desktop's Steam URI handler
+  and Flatpak integration. Track Apply separately from launch.
+  Confirm the host and selected mods load in game after restarting.
   Surface which step failed and a recovery action in the UI and diagnostics.
 
 ### Desktop accessibility
