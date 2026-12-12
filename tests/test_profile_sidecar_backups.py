@@ -170,6 +170,48 @@ class ProfileSidecarBackupTests(unittest.TestCase):
         self.assertEqual(save.read_bytes(), b"current valley")
         self.assertEqual(saves.list_loader_backups(self.profile), [backup])
 
+    def test_damaged_save_does_not_replace_progress_or_get_reused(self) -> None:
+        live = _write(self.profile, "saves/quarry.save", b"first")
+        first = saves.create_save_backup(self.profile, kind="auto-pre-apply")
+        self.assertEqual(first, saves.create_save_backup(self.profile, kind="auto-pre-apply"))
+        archived = first.path / "saves/quarry.save"
+        archived.write_bytes(b"wrong")
+        second = saves.create_save_backup(self.profile, kind="auto-pre-apply")
+        self.assertNotEqual(first.backup_id, second.backup_id)
+        self.assertEqual((second.path / "saves/quarry.save").read_bytes(), b"first")
+        live.write_bytes(b"after")
+        with self.assertRaisesRegex(ValueError, "hash"):
+            saves.restore_loader_backup(self.profile, first.backup_id, check_running=False)
+        self.assertEqual(live.read_bytes(), b"after")
+        self.assertEqual(archived.read_bytes(), b"wrong")
+
+    def test_damaged_binding_is_checked_only_when_selected(self) -> None:
+        live = _write(self.profile, "saves/test.save", b"original")
+        binding = _write(self.profile, "player/bindings.toml", b"saved")
+        backup = saves.create_save_backup(self.profile)
+        (backup.path / "player/bindings.toml").write_bytes(b"damaged")
+        live.write_bytes(b"newer")
+        binding.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "hash"):
+            saves.restore_loader_backup(self.profile, backup.backup_id, check_running=False)
+        self.assertEqual(live.read_bytes(), b"newer")
+        saves.restore_loader_backup(self.profile, backup.backup_id, check_running=False, restore_bindings=False)
+        self.assertEqual(live.read_bytes(), b"original")
+        self.assertEqual(binding.read_bytes(), b"changed")
+
+    def test_changed_ordinary_file_cannot_publish_a_mixed_snapshot(self) -> None:
+        live = _write(self.profile, "saves/quarry.save", b"first")
+        original_copy = saves._atomic_copy_file
+
+        def change_source(src, dst, **options):
+            live.write_bytes(b"later")
+            return original_copy(src, dst, **options)
+
+        with patch.object(saves, "_atomic_copy_file", side_effect=change_source), self.assertRaisesRegex(ValueError, "changed"):
+            saves.create_save_backup(self.profile)
+        self.assertEqual(saves.list_loader_backups(self.profile), [])
+        self.assertEqual(live.read_bytes(), b"later")
+
     def test_backup_rotation_counts_only_published_directories(self) -> None:
         root = self.profile / saves.SAVE_BACKUP_DIR_NAME
 

@@ -775,6 +775,13 @@ Older archives can restore the files they recorded and preserve unknown
 counterparts. The CLI's `--with-vf-sidecars` option still restores only
 Vehicle Framework primaries.
 
+New snapshots also record SHA-256 hashes of individual saves and player
+files. The loader checks those copies before publishing a snapshot and
+checks the selected files before restore. A binding excluded from restore
+does not block recovery. Reusing a rolling backup requires matching file
+names, counts, sizes and hashes on disk. Older snapshots remain readable
+without the additional hashes.
+
 Manual loader snapshot restores use a recovery journal for the selected
 saves, player files, and any requested vehicle sidecars. If interrupted,
 retry the same backup with the same options while the game is closed.

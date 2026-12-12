@@ -802,7 +802,7 @@ def _collect_profile_snapshot_files(
 
     items.sort(key=lambda pair: pair[0].lower())
     fp_hasher = hashlib.sha256()
-    vehicle_sidecars: dict[str, tuple[int, str]] = {}
+    members: dict[str, tuple[int, str]] = {}
     for rel, path in items:
         if rel.startswith("sidecars/"):
             with _open_vehicle_sidecar(path) as handle:
@@ -814,19 +814,16 @@ def _collect_profile_snapshot_files(
                 ):
                     raise ValueError(f"Vehicle sidecar changed while reading: {path}")
                 size = before.st_size
-            vehicle_sidecars[rel] = (size, file_sha)
         else:
-            try:
-                file_sha = _sha256_file(path)
-                size = path.stat().st_size
-            except OSError:
-                continue
+            file_sha = _sha256_file(path)
+            size = path.stat().st_size
+        members[rel] = (size, file_sha)
         fp_hasher.update(f"{rel}|{size}|{file_sha}\n".encode("utf-8"))
 
     norm_stamps = {k: sorted(v) for k, v in sorted(stamps.items())}
     if not sidecar_coverage_complete:
         fp_hasher.update(b"incomplete vehicle sidecar coverage\n")
-    return items, norm_stamps, fp_hasher.hexdigest(), vehicle_sidecars, sidecar_coverage_complete
+    return items, norm_stamps, fp_hasher.hexdigest(), members, sidecar_coverage_complete
 
 
 def _is_backup_id(name: str) -> bool:
@@ -925,6 +922,31 @@ def prune_auto_backups(profile_dir: Path, max_auto: int = MAX_AUTO_BACKUPS, *, k
     return removed
 
 
+def _matching_snapshot(backup: LoaderBackupRecord, members: dict[str, tuple[int, str]]) -> bool:
+    # A matching index entry alone does not prove the archived files survived.
+    try:
+        meta = json.loads((backup.path / BACKUP_META_NAME).read_text(encoding="utf-8"))
+        expected = {rel: digest for rel, (_, digest) in members.items() if not rel.startswith("sidecars/")}
+        vehicle = {PurePosixPath(rel).name: digest for rel, (_, digest) in members.items() if rel.startswith("sidecars/")}
+        if not isinstance(meta, dict) or meta.get("member_sha256") != expected or meta.get("vehicle_sidecar_sha256") != vehicle:
+            return False
+        for folder, matches, count in (
+            ("saves", _SAFE_SAVE_NAME_RE.fullmatch, backup.save_count),
+            ("player", PLAYER_PROFILE_FILES.__contains__, backup.player_file_count),
+            ("sidecars", VEHICLE_SIDECAR_RE.fullmatch, backup.vehicle_sidecar_count),
+        ):
+            paths = _backup_members(backup.path / folder, matches, count, sidecars=folder == "sidecars")
+            if len(paths) != sum(key.startswith(folder + "/") for key in members):
+                return False
+            for path in paths:
+                item = members.get(f"{folder}/{path.name}")
+                if item is None or path.stat().st_size != item[0] or _sha256_file(path) != item[1]:
+                    return False
+        return True
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 def create_save_backup(
     profile_dir: Path,
     *,
@@ -949,7 +971,8 @@ def create_save_backup(
     root = _checked_backup_root(profile_dir)
     require_no_pending_loader_restore(profile_dir)
 
-    items, stamps, fingerprint, sidecars, sidecar_coverage_complete = _collect_profile_snapshot_files(profile_dir)
+    items, stamps, fingerprint, members, sidecar_coverage_complete = _collect_profile_snapshot_files(profile_dir)
+    sidecars = {name: info for name, info in members.items() if name.startswith("sidecars/")}
     save_items = [p for p in items if p[0].startswith("saves/")]
     player_items = [p for p in items if p[0].startswith("player/")]
     baseline = record_as_vanilla_baseline or kind == "auto-vanilla-baseline"
@@ -962,7 +985,7 @@ def create_save_backup(
 
     if dedupe and kind not in ("manual", "modded-before-vanilla-swap") and not record_as_vanilla_baseline:
         existing = list_loader_backups(profile_dir)
-        if existing and existing[0].content_fingerprint == fingerprint:
+        if existing and existing[0].content_fingerprint == fingerprint and _matching_snapshot(existing[0], members):
             return existing[0]
 
     root.mkdir(parents=True, exist_ok=True)
@@ -988,7 +1011,10 @@ def create_save_backup(
                     raise ValueError(f"Vehicle sidecar changed while copying: {src}")
                 total_bytes += size
             else:
-                total_bytes += _atomic_copy_file(src, dst, set_mtime_now=False)
+                size = _atomic_copy_file(src, dst, set_mtime_now=False)
+                if (size, _sha256_file(dst)) != members[rel]:
+                    raise ValueError(f"Save or player file changed while copying: {src}")
+                total_bytes += size
 
         meta = {
             "schema": BACKUP_SCHEMA_VERSION,
@@ -1001,6 +1027,7 @@ def create_save_backup(
             "player_file_count": len(player_items),
             "vf_sidecar_count": vf_sidecar_count,
             "vehicle_sidecar_count": len(sidecars),
+            "member_sha256": {rel: digest for rel, (_, digest) in members.items() if rel not in sidecars},
             "vehicle_sidecar_sha256": {PurePosixPath(rel).name: digest for rel, (_, digest) in sidecars.items()},
             "vehicle_sidecar_coverage_complete": sidecar_coverage_complete,
             "total_bytes": total_bytes,
@@ -1341,6 +1368,16 @@ def restore_loader_backup(
             **{f"player/{path.name}": (path, None) for path in player_files},
             **vehicle_changes,
         }
+        if "member_sha256" in meta:
+            digests = meta["member_sha256"]
+            if not isinstance(digests, dict):
+                raise ValueError("Invalid save backup hashes.")
+            for path in (*save_files, *player_files):
+                relative = f"{path.parent.name}/{path.name}"
+                digest = digests.get(relative)
+                if not isinstance(digest, str) or _sha256_file(path) != digest:
+                    raise ValueError(f"Backup file hash mismatch: {relative}")
+                changes[relative] = (path, digest)
         for relative in changes:
             _check_restore_target(profile_dir / relative)
 
@@ -1365,9 +1402,14 @@ def restore_loader_backup(
         }
         if recoverable:
             return backup_restore.restore(profile_dir, request, changes, result)
-        for relative, (source, _) in changes.items():
+        for relative, (source, expected) in changes.items():
             assert source is not None
-            _atomic_copy_file(source, profile_dir / relative, set_mtime_now=True)
+
+            def check_copy(path: Path) -> None:
+                if expected is not None and _sha256_file(path) != expected:
+                    raise ValueError(f"Backup file changed while restoring: {relative}")
+
+            _atomic_copy_file(source, profile_dir / relative, set_mtime_now=True, validate=check_copy)
         return result
 
 
