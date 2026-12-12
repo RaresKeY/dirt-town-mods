@@ -1,7 +1,7 @@
 /* Dirt Town RIDGE 10 Hang Glider — Standalone 16-Player Co-op Non-Vehicle Ability Plugin (ridge10_glider.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590, Builds 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
+ * Targets Steam App 5275590, Builds 27314317, 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  *
  * Design:
  *   - Reads Dirt Town's resolved native WalkerInput (player.jump, player.walk_fwd, player.walk_side,
@@ -110,6 +110,7 @@ namespace {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
@@ -201,6 +202,25 @@ struct GliderBuildTable {
     uint32_t renderer_tail_delta;
     uint32_t off_vtable_get_seat_pose;
     uint32_t off_vtable_get_seat_count;
+};
+
+constexpr GliderBuildTable kBuild27314317 = {
+    0xBE3FE4u, 0xC60440u, 0xC61390u, true, 0x403600u, 0x403C20u, 0x1619D20u, 0x53D970u, 0x407730u,
+    0x1BBD900u, 0x1BCF490u,
+    0x7468F0u, 0xACF400u, 0x14u, 0x1BCF430u,
+    -0x5C60, 0xDADE0u, -0x5AC0, 0x1276800u, 0x129C030u, 0x129D770u,
+    0x8BA428u, 0x8A2720u, 0xC05CC4u, 0xBEB570u,
+    {0x8A18E9u, 0x8BF416u, 0x9238A3u, 0x93A930u}, 0x179C4F0u,
+    0x110D13Fu, 0xD15080u, 0x110D147u, 0xD17620u,
+    0x110E300u, 0xDDFA90u, 0x110D328u, 0xC897E0u,
+    0xC8996Du, 0x5471E0u, 0x54A3F9u, 0x545C30u, 0xC899B7u,
+    {0xB74F83u, 0xB74FF1u, 0u}, 0xB683E0u,
+    {0xB5FF1Fu, 0xB61664u, 0xB699D0u, 0xB6A79Au}, 0x11C35D0u,
+    0x1440u, 0x1448u,
+    0x4A20u, 0x12670u, 0x156C0u, 0x15790u, 0x15998u, 0x15B7Cu, 0x15B80u, 0x15B90u, 0x15C34u, 0x15C38u, 0x15D88u,
+    0xE4u, 0x71E0u, 0x418u, 0xFE0u, 0x10C0u, 0x10E0u, 0x1110u, 0x1180u, 0x1758u, 0x1820u, 0x1840u, 0x6EADu,
+    0x60u,
+    0x128u, 0x150u,
 };
 
 constexpr GliderBuildTable kBuild27290801 = {
@@ -1903,7 +1923,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
     }
 
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27314317Sha)) {
+        g_build = &kBuild27314317;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
         g_build = &kBuild27290801;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
         g_build = &kBuild27267753;
@@ -1912,7 +1934,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         g_build = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27290801, 27267753, 27184849, or 27140130); skipping RIDGE 10");
+        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27314317, 27290801, 27267753, 27184849, or 27140130); skipping RIDGE 10");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
@@ -2011,7 +2033,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_ui.same_line         = reinterpret_cast<decltype(g_ui.same_line)>(api->resolve_rva(0x176E9C0u + id));
     g_ui.font_size         = reinterpret_cast<decltype(g_ui.font_size)>(api->resolve_rva(0x17696B0u + id));
     g_ui.paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27290801 || g_build == &kBuild27267753);
+        g_build == &kBuild27314317 || g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui.calc_text_size    = reinterpret_cast<decltype(g_ui.calc_text_size)>(api->resolve_rva(0x1765F80u + id));
     g_ui.get_win_drawlist  = reinterpret_cast<decltype(g_ui.get_win_drawlist)>(api->resolve_rva(0x1769650u + id));
     g_ui.dummy             = reinterpret_cast<decltype(g_ui.dummy)>(api->resolve_rva(0x17FED90u + id));
