@@ -94,6 +94,11 @@
   matching progress and keeps the active save when the loadout can share it.
   Verify repeated in-game transitions and live Steam Cloud sync.
   [Save switching](specs/mod-loader.md#vanilla-and-modded-save-switching)
+- [ ] **Review [open GitHub issues](https://github.com/RaresKeY/dirt-town-mods/issues)
+  when triaging player feedback.** Check each report against the affected
+  build and current release. Track unresolved work in the relevant spec.
+  Start with [missing saves and game-format mods](https://github.com/RaresKeY/dirt-town-mods/issues/1)
+  and [TX240 digging](https://github.com/RaresKeY/dirt-town-mods/issues/2).
 - [ ] **Make the main portable download work on Windows and Linux.** Check
   Steam launch, Apply and vehicle visibility from the same archive.
   [Portable loader and Steam](specs/mod-loader.md#portable-loader-and-steam)
