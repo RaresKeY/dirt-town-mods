@@ -324,6 +324,16 @@ The check uses DLL bytes so changing the manifest version cannot bypass
 it. Update the affected package or deselect it and its hard dependents.
 The [runtime](runtime-host.md#avatar-crash-checks) checks manual installs too.
 
+On every build, the loader and native host skip the exact Resolution Picker
+DLL from Nexus file 630 while the file is under review. Both distribution
+bundles omit the plugin. The build still produces a standalone archive for
+local catalog verification. Keep it out of release uploads pending review.
+
+Health and compatibility preview also flag earlier Visual Overhaul,
+Heavy Shaders and Materials DLLs that could read graphics settings before
+Steam selected the player profile. Update the graphics pack, then restart
+through Steam. Check which profile is active before changing saves.
+
 On all three expanded-avatar builds, Health checks the standard first-party
 DLL locations under `mods/` and `dt_mods/` even for manual installs.
 It reports matching crash-prone files and recommends updates for older

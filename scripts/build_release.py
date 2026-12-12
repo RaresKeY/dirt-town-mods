@@ -935,7 +935,8 @@ def stage_mod_zips_for_bundle(
         effective_excludes = frozenset(exclude_mod_ids)
 
     for zip_path, mod_id, mod_name in candidates:
-        if mod_id in effective_excludes:
+        # Nexus file 630 is on hold. Never include it in either distribution bundle.
+        if mod_id == "resolution-picker" or mod_id in effective_excludes:
             continue
         with zipfile.ZipFile(zip_path, "r") as zf:
             mod_stage = stage_root / mod_id

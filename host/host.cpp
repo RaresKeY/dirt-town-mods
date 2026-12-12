@@ -2178,13 +2178,14 @@ bool read_exact_bytes(HANDLE h, uint8_t* dst, size_t want) {
     return true;
 }
 
-bool known_avatar_crash_dll(const char16_t* path) {
-    if (!uses_expanded_avatar(g_exe_sha256)) return false;
+const char* plugin_hold_reason(const char16_t* path) {
     HANDLE h = CreateFileW(path, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kFileAttrNormal, nullptr);
-    if (!h || h == invalid_handle()) return false;
+    if (!h || h == invalid_handle()) return nullptr;
     ByHandleFileInfo info{};
-    const char* expected = GetFileInformationByHandle(h, &info) && !info.file_size_high
-        ? avatar_crash_digest(info.file_size_low) : nullptr;
+    const uint32_t size = GetFileInformationByHandle(h, &info) && !info.file_size_high ? info.file_size_low : 0;
+    const bool picker = size == kHeldPickerSize;
+    const char* expected = picker ? kHeldPickerSha
+        : (uses_expanded_avatar(g_exe_sha256) ? avatar_crash_digest(size) : nullptr);
     bool match = false;
     if (expected) {
         static uint8_t buf[65536];
@@ -2202,7 +2203,9 @@ bool known_avatar_crash_dll(const char16_t* path) {
         match = !remaining && cstr_eq(digest, expected);
     }
     CloseHandle(h);
-    return match;
+    if (!match) return nullptr;
+    return picker ? "Resolution Picker file under Nexus quarantine. Disable pending review."
+                  : "Update this plugin to prevent an avatar crash on this build";
 }
 
 bool read_exe_hash_cache_file(const char16_t* cache_path, ExeHashCacheRecord& out) {
@@ -3485,9 +3488,9 @@ void dt_host_bootstrap_phase2() {
         static char16_t dll_w[kMaxPath];
         utf8_to_wide(dll_u8, dll_w, kMaxPath);
 
-        if (known_avatar_crash_dll(dll_w)) {
+        if (const char* reason = plugin_hold_reason(dll_w)) {
             p.skip_reason = SkipReason::UnsupportedBuild;
-            cstr_copy(p.skip_detail, sizeof(p.skip_detail), "Update this plugin to prevent an avatar crash on this build");
+            cstr_copy(p.skip_detail, sizeof(p.skip_detail), reason);
             host_log(DT_LOG_ERROR, p.id, p.skip_detail);
             continue;
         }

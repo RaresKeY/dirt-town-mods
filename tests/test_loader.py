@@ -3410,10 +3410,14 @@ class TestLoader(unittest.TestCase):
                 [{"id": "fsr", "filename": "amd_fidelityfx_upscaler_dx12.dll", "label": "FSR", "sha256": "b" * 64, "required": True}],
             )
             z_ingame = make_zip("ingame-control", "In-game Mod Control", [], [])
+            z_picker = make_zip("resolution-picker", "Resolution Picker", [], [])
+            self.assertEqual(br.stage_mod_zips_for_bundle(
+                [z_picker], root / "stage-held", exclude_mod_ids=(),
+            ), ({}, {}, []))
 
             # 1) When visual-overhaul IS present, materials and heavy-shaders are excluded while flowing-water stays.
             mem_full, files_full, bundled_full = br.stage_mod_zips_for_bundle(
-                [z_materials, z_heavy, z_vo, z_water, z_dlss, z_fsr, z_ingame],
+                [z_materials, z_heavy, z_vo, z_water, z_dlss, z_fsr, z_ingame, z_picker],
                 root / "stage-full",
             )
             bundled_ids = {mid for mid, _ in bundled_full}
@@ -3445,7 +3449,7 @@ class TestLoader(unittest.TestCase):
             bundle_zip, _, _, bundled_mods = br.build_all_mods_bundle_zip(
                 root / "out",
                 host_dll,
-                [z_materials, z_heavy, z_vo, z_water, z_dlss, z_fsr, z_ingame],
+                [z_materials, z_heavy, z_vo, z_water, z_dlss, z_fsr, z_ingame, z_picker],
                 root / "work",
                 version="0.6.0",
             )

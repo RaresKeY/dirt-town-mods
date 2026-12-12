@@ -131,7 +131,22 @@ _AVATAR_CRASH_DLLS = {
 }
 _AVATAR_UPDATE = "Update this plugin before playing. This DLL can crash during avatar or terrain updates on this build."
 
+# Hold the exact Resolution Picker artifact under Nexus review, including renamed copies.
+_HELD_DLLS = {23552: "128e5c0169e4b060379019e261c6a6d71fcde27eb198793d0422e4011c4aab06"}
+_HELD_MESSAGE = "This Resolution Picker file is under Nexus quarantine. Disable it pending review."
+_PROFILE_UPDATE = ("Update this graphics pack before playing. Early settings reads can select the local "
+                   "profile. If saves appear missing, restart through Steam before changing any saves.")
+_PROFILE_DLLS = {
+    139776: "346e2f404b2eb49ae00c22433243acdcbf399bba31b671f036ab9e457e09efa9",
+    73728: "70b955908bf317aa78d0760ab207b42631e109589acbfa0f5d861e688b247247",
+    206848: "90a1f9d42de763ebbbaee2f854233b27fba5f72af63c36bbe794fcf6a7296781",
+}
+
 _INSTALLED_PLUGIN_FILES = {
+    "resolution-picker": "resolution_picker.dll",
+    "visual-overhaul": "visual_overhaul.dll",
+    "materials": "materials.dll",
+    "heavy-shaders": "heavy_shaders.dll",
     "qh400-helicopter": "qh400_heli.dll",
     "vehicle-framework": "vehicle_framework.dll",
     "ridge10-glider": "ridge10_glider.dll",
@@ -508,8 +523,14 @@ class ModPackage:
         expected = _AVATAR_CRASH_DLLS.get(self.plugin_dll.stat().st_size)
         return expected is not None and _file_digest(self.plugin_dll) == expected
 
+    def held_for_review(self) -> bool:
+        if self.plugin_dll is None:
+            return False
+        expected = _HELD_DLLS.get(self.plugin_dll.stat().st_size)
+        return expected is not None and _file_digest(self.plugin_dll) == expected
+
     def supports_exe(self, exe_sha: str) -> bool:
-        if self.has_avatar_crash(exe_sha):
+        if self.held_for_review() or self.has_avatar_crash(exe_sha):
             return False
         return self.manifest_supports_exe(exe_sha)
 
@@ -2993,7 +3014,7 @@ def default_enabled_for_mod(
     `available_mods` is omitted, declared conflicts provide the fallback.
     The merged solver takes precedence over leftover standalone Tow for defaults.
     """
-    if mod.id == INGAME_CONTROL_ID:
+    if mod.id == INGAME_CONTROL_ID or mod.held_for_review():
         return False
     if enabled_so_far and any(_mods_conflict(mod, other) for other in enabled_so_far):
         return False
@@ -4541,23 +4562,29 @@ def _latest_added_mods(old: dict[str, Any], enabled_ids: list[str], profile_dir:
 
 
 def _installed_plugin_advice(game: Path, exe_sha: str) -> list[GameHealthIssue]:
-    if exe_sha not in _EXPANDED_AVATAR_EXES:
-        return []
+    expanded = exe_sha in _EXPANDED_AVATAR_EXES
     issues = []
     for folder in ("mods", NATIVE_ISOLATED_MODS_DIR):
         for mod_id, filename in _INSTALLED_PLUGIN_FILES.items():
             rel = PurePosixPath(folder, mod_id, filename)
             try:
                 size = _chainload_companion_source_info(game, rel).st_size
-                if size not in _AVATAR_CRASH_DLLS and size not in _RELEASE_ADVICE:
+                if (size not in _HELD_DLLS and size not in _PROFILE_DLLS
+                        and not (expanded and (size in _AVATAR_CRASH_DLLS or size in _RELEASE_ADVICE))):
                     continue
                 digest = _file_digest(game / rel)
             except (OSError, ValueError):
                 continue
-            if digest == _AVATAR_CRASH_DLLS.get(size):
+            if digest == _HELD_DLLS.get(size):
+                issues.append(GameHealthIssue("warn", "installed_plugin_held",
+                                              f"Disable {mod_id}", f"{rel} · {_HELD_MESSAGE}"))
+            elif digest == _PROFILE_DLLS.get(size):
+                issues.append(GameHealthIssue("warn", "installed_profile_update",
+                                              f"Update {mod_id} before playing", f"{rel} · {_PROFILE_UPDATE}"))
+            elif expanded and digest == _AVATAR_CRASH_DLLS.get(size):
                 issues.append(GameHealthIssue("warn", "installed_avatar_crash",
                                               f"Crash-prone {mod_id} installed", f"{rel} · {_AVATAR_UPDATE}"))
-            elif size in _RELEASE_ADVICE and digest == _RELEASE_ADVICE[size][0]:
+            elif expanded and size in _RELEASE_ADVICE and digest == _RELEASE_ADVICE[size][0]:
                 issues.append(GameHealthIssue("warn", "installed_plugin_update",
                                               f"Update available for {mod_id}", f"{rel} · {_RELEASE_ADVICE[size][1]}"))
     return issues
@@ -5910,7 +5937,9 @@ def mod_build_compatibility(
     results: dict[str, ModBuildCompatibility] = {}
     for mod in mods:
         if mod.is_native:
-            if mod.has_avatar_crash(exe_sha):
+            if mod.held_for_review():
+                status, detail = "Plugin update required", _HELD_MESSAGE
+            elif mod.has_avatar_crash(exe_sha):
                 status, detail = "Plugin update required", _AVATAR_UPDATE
             elif not mod.manifest_supports_exe(exe_sha):
                 status = "Author port required" if detected_build else "Unsupported executable"
@@ -5935,9 +5964,12 @@ def mod_build_compatibility(
                 status, detail = "Supported", f"The package matches official format {expected_format}."
         else:
             status, detail = "Unverified", "The package has no executable compatibility check."
-        if status == "Supported" and exe_sha in _EXPANDED_AVATAR_EXES and mod.plugin_dll:
-            advice = _RELEASE_ADVICE.get(mod.plugin_dll.stat().st_size)
-            if advice and _file_digest(mod.plugin_dll) == advice[0]:
+        if status == "Supported" and mod.plugin_dll:
+            size = mod.plugin_dll.stat().st_size
+            advice = _RELEASE_ADVICE.get(size) if exe_sha in _EXPANDED_AVATAR_EXES else None
+            if size in _PROFILE_DLLS and _file_digest(mod.plugin_dll) == _PROFILE_DLLS[size]:
+                detail = _PROFILE_UPDATE
+            elif advice and _file_digest(mod.plugin_dll) == advice[0]:
                 detail = "Update recommended. " + advice[1]
         results[mod.id] = ModBuildCompatibility(mod.id, mod.name, status, detail)
 
@@ -7316,6 +7348,8 @@ def deploy_to_steam(
 
         # Determine whether update-safe survival mode applies on an unrecognized build.
         for mod in enabled_mods:
+            if mod.held_for_review():
+                raise ValueError(f"{mod.name} ({mod.id}): {_HELD_MESSAGE}")
             if mod.has_avatar_crash(exe_hash):
                 raise ValueError(f"{mod.name} ({mod.id}): {_AVATAR_UPDATE}")
         candidate_surviving = [mod for mod in enabled_mods if mod.manifest_supports_exe(exe_hash)]
@@ -8253,6 +8287,8 @@ def deploy_to_steam(
                     )
                 dll_key = f"{mod_rel_prefix}/{mod.plugin_dll_name}"
                 digest = _file_digest(mod.plugin_dll)
+                if digest in _HELD_DLLS.values():
+                    raise ValueError(f"{mod.name} ({mod.id}): {_HELD_MESSAGE}")
                 if exe_hash in _EXPANDED_AVATAR_EXES and digest in _AVATAR_CRASH_DLLS.values():
                     raise ValueError(f"{mod.name} ({mod.id}): {_AVATAR_UPDATE}")
                 _copy_file_incremental(

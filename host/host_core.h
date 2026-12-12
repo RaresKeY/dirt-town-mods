@@ -1442,6 +1442,9 @@ struct AvatarCrashDll {
     const char* sha256;
 };
 
+constexpr uint32_t kHeldPickerSize = 23552u;
+constexpr char kHeldPickerSha[] = "128e5c0169e4b060379019e261c6a6d71fcde27eb198793d0422e4011c4aab06";
+
 constexpr AvatarCrashDll kAvatarCrashDlls[] = {
     {193024u, "688c468b77ece96456433a44855b62feda194f1ef841e44f23464c12ed6cc1e3"},
     {193536u, "be322ae8b4e32b85fc98554d36e0db92c202d2f42bc7f9e442fd2c2b743f0561"},

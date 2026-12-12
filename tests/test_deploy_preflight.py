@@ -251,6 +251,44 @@ class TestDeployPreflight(unittest.TestCase):
             self.assertIn("outside the mod.toml game list", " ".join(result["warnings"]))
             self.assertIn("community_game", {i.code for i in self._inspect_game().health_issues})
 
+    def test_held_plugin_is_blocked_by_content_across_builds(self):
+        mod = self._native("renamed")
+        data = mod.plugin_dll.read_bytes()
+        installed = _write(self.game, "dt_mods/resolution-picker/resolution_picker.dll", data)
+        header = (LOADER_DIR.parent / "host/host_core.h").read_text()
+        for size, digest in core._HELD_DLLS.items():
+            self.assertIn(f'kHeldPickerSize = {size}u', header)
+            self.assertIn(f'kHeldPickerSha[] = "{digest}"', header)
+        with patch.dict(core._HELD_DLLS, {len(data): sha256_bytes(data)}):
+            self.assertFalse(core.default_enabled_for_mod(mod, self.kit))
+            for exe in (self.stock_sha, "0" * 64):
+                self.assertFalse(mod.supports_exe(exe))
+                row, = core.mod_build_compatibility([mod], exe, None, None)
+                self.assertTrue(row.excluded)
+                self.assertIn("quarantine", row.detail)
+                issue, = core._installed_plugin_advice(self.game, exe)
+                self.assertEqual(issue.code, "installed_plugin_held")
+            before = _image(self.game)
+            with self.assertRaisesRegex(ValueError, "quarantine"):
+                self._apply(mod)
+            self.assertEqual(_image(self.game), before)
+            other = data[:-1] + bytes([data[-1] ^ 1])
+            installed.write_bytes(other)
+            mod.plugin_dll.write_bytes(other)
+            self.assertEqual(core._installed_plugin_advice(self.game, self.stock_sha), [])
+            self.assertTrue(mod.supports_exe(self.stock_sha))
+
+    def test_graphics_profile_advice_reaches_older_builds(self):
+        mod = self._native("visual-overhaul")
+        data = mod.plugin_dll.read_bytes()
+        _write(self.game, "mods/visual-overhaul/visual_overhaul.dll", data)
+        with patch.dict(core._PROFILE_DLLS, {len(data): sha256_bytes(data)}):
+            issue, = core._installed_plugin_advice(self.game, core.STOCK_EXE_SHA256)
+            self.assertEqual(issue.code, "installed_profile_update")
+            row, = core.mod_build_compatibility([mod], self.stock_sha, "27290801", None)
+            self.assertFalse(row.excluded)
+            self.assertIn("restart through Steam", row.detail)
+
     def test_installed_advice_covers_unmanaged_and_isolated_dlls_by_hash(self) -> None:
         old = self._native("multiplayer-optimizations")
         data = old.plugin_dll.read_bytes()

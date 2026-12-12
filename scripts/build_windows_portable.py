@@ -223,7 +223,7 @@ def portable_readme(version: str = VERSION, bundled_mods: list[tuple[str, str]] 
         "",
         *launch,
         "3. Click 'Import Mod / Pack...' and select one or more compatible plugin archives",
-        "   (DLSS, FSR, Outlines, Resolution Picker, Tow-Chain Optimization, etc.).",
+        "   (DLSS, FSR, Outlines, Core Optimizations, etc.).",
         "4. Check every mod you want active simultaneously, confirm your Steam Dirt Town",
         "   folder, provide any required local vendor DLL",
         "   (e.g. nvngx_dlss.dll for DLSS or amd_fidelityfx_upscaler_dx12.dll for FSR),",
