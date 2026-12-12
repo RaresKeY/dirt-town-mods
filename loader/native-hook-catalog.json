@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "release": "v0.6.10-rc8",
+  "release": "v0.6.10-rc9",
   "builds": {
     "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee": {
       "build_id": "27140130",
       "mods": {
         "<host>": {
-          "dll_sha256": "8ffcf7cb79f12c8dcf7bbf2c12ca3ea68d787e3e617f4a51eab77d132173c025",
+          "dll_sha256": "90c89d756240c937036831cef9804824df92e6c5b284e966c5e1a061c34b0247",
           "sites": [
             [
               7923954,
@@ -2963,7 +2963,7 @@
       "build_id": "27290801",
       "mods": {
         "<host>": {
-          "dll_sha256": "8ffcf7cb79f12c8dcf7bbf2c12ca3ea68d787e3e617f4a51eab77d132173c025",
+          "dll_sha256": "90c89d756240c937036831cef9804824df92e6c5b284e966c5e1a061c34b0247",
           "sites": [
             [
               8952553,
@@ -5842,7 +5842,7 @@
       "build_id": "27184849",
       "mods": {
         "<host>": {
-          "dll_sha256": "8ffcf7cb79f12c8dcf7bbf2c12ca3ea68d787e3e617f4a51eab77d132173c025",
+          "dll_sha256": "90c89d756240c937036831cef9804824df92e6c5b284e966c5e1a061c34b0247",
           "sites": [
             [
               8123922,
@@ -8853,7 +8853,7 @@
       "build_id": "27314317",
       "mods": {
         "<host>": {
-          "dll_sha256": "8ffcf7cb79f12c8dcf7bbf2c12ca3ea68d787e3e617f4a51eab77d132173c025",
+          "dll_sha256": "90c89d756240c937036831cef9804824df92e6c5b284e966c5e1a061c34b0247",
           "sites": [
             [
               9050345,
@@ -11732,7 +11732,7 @@
       "build_id": "27267753",
       "mods": {
         "<host>": {
-          "dll_sha256": "8ffcf7cb79f12c8dcf7bbf2c12ca3ea68d787e3e617f4a51eab77d132173c025",
+          "dll_sha256": "90c89d756240c937036831cef9804824df92e6c5b284e966c5e1a061c34b0247",
           "sites": [
             [
               8718761,
