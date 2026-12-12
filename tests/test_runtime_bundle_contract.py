@@ -1,12 +1,16 @@
-"""Contract tests for the DLL-only Runtime Only archive and public built-in MODS UI docs."""
+"""Contract tests for desktop and Runtime Only archives and public built-in MODS UI docs."""
 
 from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
+import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -60,6 +64,58 @@ class TestRuntimeBundleContract(unittest.TestCase):
         out_dir = tmp_root / "out"
         zip_path = self.br.build_runtime_only_zip(out_dir, host_dll, source_revision="main", version="0.6.1")
         return zip_path, host_bytes
+
+    def test_portable_archives_share_lightweight_linux_launcher(self) -> None:
+        import build_windows_portable as portable
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            host = root / "version.dll"
+            host.write_bytes(_make_synthetic_win64_dll())
+            lock = portable.load_lock()
+            tarball = root / "runtime.tar.gz"
+            with tarfile.open(tarball, "w:gz") as runtime:
+                for name in (*lock["native_members"], "python/LICENSE.txt", "python/Lib/tkinter/__init__.py"):
+                    member = tarfile.TarInfo(name)
+                    member.size = 4
+                    runtime.addfile(member, io.BytesIO(b"stub"))
+
+            with zipfile.ZipFile(self.br.build_loader_zip(root, host)) as lightweight:
+                launcher = lightweight.read("Start Loader.sh")
+                self.assertNotIn("python/python.exe", lightweight.namelist())
+
+            for bundle in (False, True):
+                with self.subTest(bundle=bundle):
+                    options = {}
+                    if bundle:
+                        options = dict(
+                            dest_name="bundle.zip",
+                            extra_entries={"mods/sample/mod.json": (b"{}", 0o644)},
+                            readme_bytes=portable.portable_readme(bundled_mods=[("sample", "Sample")]),
+                        )
+                    path = portable.build_portable_zip(tarball, host, lock, root, **options)
+                    folder = root / ("All Mods" if bundle else "Portable Loader")
+                    with zipfile.ZipFile(path) as archive:
+                        self.assertEqual(archive.read("Start Loader.sh"), launcher)
+                        self.assertEqual(archive.getinfo("Start Loader.sh").external_attr >> 16 & 0o777, 0o755)
+                        self.assertIn(hashlib.sha256(launcher).hexdigest() + "  Start Loader.sh",
+                                      archive.read("SHA256SUMS").decode().splitlines())
+                        self.assertEqual(archive.read("Start Loader.cmd"), portable.portable_cmd_launcher())
+                        self.assertIn("python/python.exe", archive.namelist())
+                        self.assertIn("python/pythonw.exe", archive.namelist())
+                        readme = archive.read("README.txt").decode()
+                        self.assertIn("bash 'Start Loader.sh'", readme)
+                        self.assertIn("system Python", readme)
+                        archive.extractall(folder)
+                    if sys.platform.startswith("linux"):
+                        script = folder / "Start Loader.sh"
+                        script.chmod(0o644)
+                        result = subprocess.run(
+                            ["bash", str(script), "--help"], cwd=root, capture_output=True, text=True,
+                            env={"HOME": td, "PATH": os.environ["PATH"]}, timeout=30,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("--help", result.stdout)
 
     def test_runtime_only_zip_is_clean_three_file_dll_only_archive(self) -> None:
         with tempfile.TemporaryDirectory() as td:

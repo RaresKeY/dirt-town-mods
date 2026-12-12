@@ -117,6 +117,10 @@ def should_include_runtime_member(name: str, lock: dict) -> bool:
     return True
 
 
+def linux_launcher() -> bytes:
+    return b'#!/usr/bin/env bash\nset -euo pipefail\ncd -- "$(dirname -- "$0")"\nexec python3 loader/main.py "$@"\n'
+
+
 def portable_cmd_launcher() -> bytes:
     """ComfyUI-style Windows launcher: pythonw.exe for GUI/file-drop, python.exe for CLI."""
     lines = [
@@ -157,21 +161,33 @@ def portable_cmd_launcher() -> bytes:
 
 
 def portable_readme(version: str = VERSION, bundled_mods: list[tuple[str, str]] | None = None) -> bytes:
+    launch = [
+        "1. Extract the entire ZIP to a new writable folder outside your Steam library.",
+        "   When upgrading, close the loader first and keep the old folder separate.",
+        "2. Windows x64: Double-click Start Loader.cmd. Python and Tk are included.",
+        "   Linux / Steam Deck: Use system Python 3.10+ (python3) with tkinter or",
+        "   PySide6 for the desktop app. Open a terminal in the extracted folder and run",
+        "   bash 'Start Loader.sh'",
+        "   This works even if extraction removed executable permissions.",
+        "   Launch via Steam uses xdg-open with a registered Steam URI handler.",
+    ]
+    cli = [
+        '  Windows: "Start Loader.cmd" --help',
+        "  Linux: bash 'Start Loader.sh' --help",
+    ]
     if bundled_mods:
-        header = f"Dirt Town All-in-One Mod Bundle v{version} (Windows x64 Portable)"
+        header = f"Dirt Town All-in-One Mod Bundle v{version} (Windows x64 and Linux)"
         mod_lines = [f"  - {name} ({mid})" for mid, name in bundled_mods]
         lines = [
             header,
             "=" * len(header),
             "",
-            "Includes the portable Dirt Town Native Mod Loader (no Python required)",
+            "Includes the portable Dirt Town Native Mod Loader",
             "and current standalone mods pre-staged under mods\\<id>\\.",
             "Never modifies dirttown.exe on disk. Excludes third-party vendor DLLs",
             "and stock game files.",
             "",
-            "1. Extract this ENTIRE ZIP to a folder outside your Steam library",
-            "   (for example: C:\\Tools\\DirtTownMods).",
-            "2. Double-click Start Loader.cmd.",
+            *launch,
             "3. Check every mod you want active simultaneously. Dirt Town Visual",
             "   Overhaul is bundled and enabled by default (starts on the Full Heavy",
             "   preset; lighter in-game presets are available under MOD SETTINGS ->",
@@ -181,7 +197,7 @@ def portable_readme(version: str = VERSION, bundled_mods: list[tuple[str, str]] 
             "   so you can choose one cleanly:",
             "   - NVIDIA DLSS / DLAA: supply local nvngx_dlss.dll (see THIRD_PARTY_NOTICES.md)",
             "   - AMD Temporal FSR: supply local amd_fidelityfx_upscaler_dx12.dll",
-            "4. Confirm your Steam Dirt Town folder (Build 27184849 or 27140130)",
+            "4. Confirm your Steam Dirt Town folder",
             "   and click 'Apply to Steam'.",
             "   - Installs runtime\\version.dll + enabled mods\\<id>\\ + dt_mods.toml.",
             "   - Stock dirttown.exe stays 100% untouched on disk.",
@@ -191,7 +207,7 @@ def portable_readme(version: str = VERSION, bundled_mods: list[tuple[str, str]] 
             *mod_lines,
             "",
             "Diagnostics / CLI:",
-            '  Open a terminal in this folder and run: "Start Loader.cmd" --help',
+            *cli,
             "",
             "Bundled Python and Tcl/Tk notices: LICENSES\\PYTHON-LICENSE.txt",
             "and vendored\\THIRD_PARTY_NOTICES.md.",
@@ -200,18 +216,16 @@ def portable_readme(version: str = VERSION, bundled_mods: list[tuple[str, str]] 
         return "\r\n".join(lines).encode("utf-8")
 
     lines = [
-        f"Dirt Town Native Mod Loader v{version} (Windows x64 Portable)",
+        f"Dirt Town Native Mod Loader v{version} (Windows x64 and Linux)",
         "=========================================================",
         "",
-        "No Python installation required. Never modifies dirttown.exe on disk.",
+        "Never modifies dirttown.exe on disk.",
         "",
-        "1. Extract this ENTIRE ZIP to a folder outside your Steam library",
-        "   (for example: C:\\Tools\\DirtTownModLoader).",
-        "2. Double-click Start Loader.cmd.",
+        *launch,
         "3. Click 'Import Mod / Pack...' and select one or more compatible plugin archives",
         "   (DLSS, FSR, Outlines, Resolution Picker, Tow-Chain Optimization, etc.).",
         "4. Check every mod you want active simultaneously, confirm your Steam Dirt Town",
-        "   folder (Build 27184849 or 27140130), provide any required local vendor DLL",
+        "   folder, provide any required local vendor DLL",
         "   (e.g. nvngx_dlss.dll for DLSS or amd_fidelityfx_upscaler_dx12.dll for FSR),",
         "   and click 'Apply to Steam'.",
         "   - Installs runtime\\version.dll + enabled mods\\<id>\\ + dt_mods.toml.",
@@ -219,10 +233,12 @@ def portable_readme(version: str = VERSION, bundled_mods: list[tuple[str, str]] 
         "   - Click 'Uninstall Host' at any time for clean vanilla.",
         "",
         "Diagnostics / CLI:",
-        '  Open a terminal in this folder and run: "Start Loader.cmd" --help',
+        *cli,
         "",
         "Imported mods and settings are stored under:",
-        "  %LOCALAPPDATA%\\DirtTownNativeModLoader",
+        "  Windows: %LOCALAPPDATA%\\DirtTownNativeModLoader",
+        "  Linux: $XDG_DATA_HOME/dirt-town-native-mod-loader (defaults to",
+        "  ~/.local/share/dirt-town-native-mod-loader)",
         "",
         "Bundled Python and Tcl/Tk notices: LICENSES\\PYTHON-LICENSE.txt",
         "and vendored\\THIRD_PARTY_NOTICES.md.",
@@ -328,6 +344,7 @@ def build_portable_zip(
     for hdr in sorted((ROOT / "sdk").glob("*.h")):
         if hdr.is_file() and not hdr.is_symlink():
             entries[f"sdk/{hdr.name}"] = (hdr.read_bytes(), 0o644)
+    entries["Start Loader.sh"] = (linux_launcher(), 0o755)
     entries["Start Loader.cmd"] = (portable_cmd_launcher(), 0o644)
     entries["README.txt"] = (readme_bytes if readme_bytes is not None else portable_readme(version), 0o644)
     entries["PROVENANCE.md"] = ((ROOT / "PROVENANCE.md").read_bytes(), 0o644)

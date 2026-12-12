@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "loader"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from build_windows_portable import linux_launcher  # noqa: E402
 from core import (  # noqa: E402
     KNOWN_STOCK_BUILDS, OPTIONAL_BUILD_MISSING_SHADERS, PATCH_STEM_PATTERN, load_mod_manifest,
     parse_native_manifest_json, parse_requirement_versions, parse_service_declarations, read_checksums,
@@ -349,7 +350,6 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION, d
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
     entries.update(collect_sdk_headers(ROOT))
 
-    sh_data = b'#!/usr/bin/env bash\nset -euo pipefail\ncd -- "$(dirname -- "$0")"\nexec python3 loader/main.py "$@"\n'
     cmd_data = (
         "@echo off\r\n"
         "setlocal\r\n"
@@ -390,7 +390,7 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION, d
         "pause\r\n"
         "exit /b 1\r\n"
     ).encode("utf-8")
-    entries["Start Loader.sh"] = (sh_data, 0o755)
+    entries["Start Loader.sh"] = (linux_launcher(), 0o755)
     entries["Start Loader.cmd"] = (cmd_data, 0o644)
     for doc in ("README.md", "PROVENANCE.md", "vendored/THIRD_PARTY_NOTICES.md"):
         entries[doc] = read_entry(ROOT / doc)
@@ -1045,7 +1045,6 @@ def build_all_mods_bundle_zip(
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
     entries.update(collect_sdk_headers(ROOT))
 
-    sh_data = b'#!/usr/bin/env bash\nset -euo pipefail\ncd -- "$(dirname -- "$0")"\nexec python3 loader/main.py "$@"\n'
     cmd_data = (
         "@echo off\r\n"
         "setlocal\r\n"
@@ -1086,7 +1085,7 @@ def build_all_mods_bundle_zip(
         "pause\r\n"
         "exit /b 1\r\n"
     ).encode("utf-8")
-    entries["Start Loader.sh"] = (sh_data, 0o755)
+    entries["Start Loader.sh"] = (linux_launcher(), 0o755)
     entries["Start Loader.cmd"] = (cmd_data, 0o644)
     for doc in ("README.md", "PROVENANCE.md", "vendored/THIRD_PARTY_NOTICES.md"):
         entries[doc] = read_entry(ROOT / doc)
