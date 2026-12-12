@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.6.10-rc6` (`DT_HOST_API_VERSION = 1`)
+- **Version**: `0.6.10-rc7` (`DT_HOST_API_VERSION = 1`)
 - **Owning sources**: [sdk/dt_mod_api.h](../sdk/dt_mod_api.h), [host/host_core.h](../host/host_core.h), [host/host_mods_menu.h](../host/host_mods_menu.h), [host/host.cpp](../host/host.cpp), [host/version_proxy.S](../host/version_proxy.S), [host/sha256.h](../host/sha256.h), [host/version.def](../host/version.def), [host/kernel32.def](../host/kernel32.def), [host/build.py](../host/build.py), [host/tests/test_host_core.cpp](../host/tests/test_host_core.cpp).
 - **Purpose**: Provide a single lightweight DLL-proxy runtime host owned by Dirt Town Native Mod Loader so stock `dirttown.exe` is never modified on disk, any number of independent native plugins (`dt_mods/<id>/*.dll` or `mods/<id>/*.dll`) can load and compose cleanly at startup, and chainloaded third-party `version.dll` loaders retain full compatibility.
 

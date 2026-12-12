@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.6.10-rc6`
+- **Version**: `0.6.10-rc7`
 - **Target game**: Dirt Town Steam App `5275590`, Build `27184849` (`dirttown.exe` SHA-256 `7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140`), with full Staging `0.2.0` Build `27267753` (`dirttown.exe` SHA-256 `bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f`, official `format = 2` mods & maps), backwards compatibility for Legacy Build `27140130` (`dirttown.exe` SHA-256 `2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`), and update-safe survival support for newer unrecognized Steam builds (`verify.format_build_label()` renders clean labels such as `Public 27184849`, `Legacy 27140130`, and `Staging 27267753`).
 - Staging [27314317](../loader/stock-files-27314317.sha256) corresponds to game commit `4b79ec0bbdee`. The loader checks all 139 stock file hashes during full verification. Native plugins need an explicit executable pin. Shader packs select a matching input digest for each shader and lane.
 - **Staging depot recognition**. The loader verifies Build `27290801` against the Windows depot (`dirttown.exe` SHA-256 `669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1`). Native package compatibility is checked separately against the executable digest. [Stock checksums](../loader/stock-files-27290801.sha256)
@@ -598,7 +598,7 @@ includes coverage per component and each intersecting half-open RVA range.
 
 The catalog is part of the loader and matches the exact SHA-256 of the
 selected executable and each audited DLL, including the bundled host used
-for Apply. The v0.6.10-rc6 catalog covers the five supported executable hashes
+for Apply. The v0.6.10-rc7 catalog covers the five supported executable hashes
 and 21 DLLs from the release, including the host. Changed, missing, and unaudited
 DLLs have unverified coverage. The report never reads a catalog from a mod
 package or loads its DLL.
