@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "release": "v0.6.10-rc3",
+  "release": "v0.6.10-rc4",
   "builds": {
     "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee": {
       "build_id": "27140130",
       "mods": {
         "<host>": {
-          "dll_sha256": "b9461546c720ee73f09997ca136426ea845d193c4779f55ccc1cc7e488117e9f",
+          "dll_sha256": "7e2ab23d4104cad9aecde3365711be162f46ef58aa139c94b02b4d500745d4c6",
           "sites": [
             [
               7923954,
@@ -756,7 +756,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "f55c3cbc9e2d511a716b0898fd263fce583037a18f108a799fcda2b449020e21",
+          "dll_sha256": "3b1fdbb402d34a393fbe17891f506f2777e41548b90b9ca78015c4735eb5d9f3",
           "sites": [
             [
               7962340,
@@ -1960,7 +1960,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "51273a86acb62120ba5b31a799147f4f34988e960d3cfe48cdebb6d4a447bff1",
+          "dll_sha256": "7b82813a41eb3489c9db6f39515cd3044723deaef5fbc6f52f364d24057a7d2a",
           "sites": [
             [
               3393374,
@@ -2228,7 +2228,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "747c6f96ba0bae15055e949f448f40c02eda2826b17f55bbec34a51e6bfc6c97",
+          "dll_sha256": "6765f1175432b1c8c580b0f9bbefa865789b567ea7c44fd375506bd2450ea888",
           "sites": [
             [
               4406960,
@@ -2385,7 +2385,7 @@
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "28e86a68ad0979e6f8a74c61f85daade2e97111fed264bea8ee371e5808f76e7",
+          "dll_sha256": "679b3847edcba448393dd1534e1c9167f6591f72eceb9228bf5e8f2a3c4837c0",
           "sites": [
             [
               3393374,
@@ -2963,7 +2963,7 @@
       "build_id": "27290801",
       "mods": {
         "<host>": {
-          "dll_sha256": "b9461546c720ee73f09997ca136426ea845d193c4779f55ccc1cc7e488117e9f",
+          "dll_sha256": "7e2ab23d4104cad9aecde3365711be162f46ef58aa139c94b02b4d500745d4c6",
           "sites": [
             [
               8952553,
@@ -3563,7 +3563,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "f55c3cbc9e2d511a716b0898fd263fce583037a18f108a799fcda2b449020e21",
+          "dll_sha256": "3b1fdbb402d34a393fbe17891f506f2777e41548b90b9ca78015c4735eb5d9f3",
           "sites": [
             [
               9053736,
@@ -4851,7 +4851,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "51273a86acb62120ba5b31a799147f4f34988e960d3cfe48cdebb6d4a447bff1",
+          "dll_sha256": "7b82813a41eb3489c9db6f39515cd3044723deaef5fbc6f52f364d24057a7d2a",
           "sites": [
             [
               4530814,
@@ -5119,7 +5119,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "747c6f96ba0bae15055e949f448f40c02eda2826b17f55bbec34a51e6bfc6c97",
+          "dll_sha256": "6765f1175432b1c8c580b0f9bbefa865789b567ea7c44fd375506bd2450ea888",
           "sites": [
             [
               5427040,
@@ -5270,7 +5270,7 @@
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "28e86a68ad0979e6f8a74c61f85daade2e97111fed264bea8ee371e5808f76e7",
+          "dll_sha256": "679b3847edcba448393dd1534e1c9167f6591f72eceb9228bf5e8f2a3c4837c0",
           "sites": [
             [
               4530814,
@@ -5842,7 +5842,7 @@
       "build_id": "27184849",
       "mods": {
         "<host>": {
-          "dll_sha256": "b9461546c720ee73f09997ca136426ea845d193c4779f55ccc1cc7e488117e9f",
+          "dll_sha256": "7e2ab23d4104cad9aecde3365711be162f46ef58aa139c94b02b4d500745d4c6",
           "sites": [
             [
               8123922,
@@ -6598,7 +6598,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "f55c3cbc9e2d511a716b0898fd263fce583037a18f108a799fcda2b449020e21",
+          "dll_sha256": "3b1fdbb402d34a393fbe17891f506f2777e41548b90b9ca78015c4735eb5d9f3",
           "sites": [
             [
               8164150,
@@ -7838,7 +7838,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "51273a86acb62120ba5b31a799147f4f34988e960d3cfe48cdebb6d4a447bff1",
+          "dll_sha256": "7b82813a41eb3489c9db6f39515cd3044723deaef5fbc6f52f364d24057a7d2a",
           "sites": [
             [
               3514590,
@@ -8112,7 +8112,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "747c6f96ba0bae15055e949f448f40c02eda2826b17f55bbec34a51e6bfc6c97",
+          "dll_sha256": "6765f1175432b1c8c580b0f9bbefa865789b567ea7c44fd375506bd2450ea888",
           "sites": [
             [
               4547440,
@@ -8269,7 +8269,7 @@
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "28e86a68ad0979e6f8a74c61f85daade2e97111fed264bea8ee371e5808f76e7",
+          "dll_sha256": "679b3847edcba448393dd1534e1c9167f6591f72eceb9228bf5e8f2a3c4837c0",
           "sites": [
             [
               3514590,
@@ -8853,7 +8853,7 @@
       "build_id": "27267753",
       "mods": {
         "<host>": {
-          "dll_sha256": "b9461546c720ee73f09997ca136426ea845d193c4779f55ccc1cc7e488117e9f",
+          "dll_sha256": "7e2ab23d4104cad9aecde3365711be162f46ef58aa139c94b02b4d500745d4c6",
           "sites": [
             [
               8718761,
@@ -9453,7 +9453,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "f55c3cbc9e2d511a716b0898fd263fce583037a18f108a799fcda2b449020e21",
+          "dll_sha256": "3b1fdbb402d34a393fbe17891f506f2777e41548b90b9ca78015c4735eb5d9f3",
           "sites": [
             [
               8820342,
@@ -10747,7 +10747,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "51273a86acb62120ba5b31a799147f4f34988e960d3cfe48cdebb6d4a447bff1",
+          "dll_sha256": "7b82813a41eb3489c9db6f39515cd3044723deaef5fbc6f52f364d24057a7d2a",
           "sites": [
             [
               4304766,
@@ -11015,7 +11015,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "747c6f96ba0bae15055e949f448f40c02eda2826b17f55bbec34a51e6bfc6c97",
+          "dll_sha256": "6765f1175432b1c8c580b0f9bbefa865789b567ea7c44fd375506bd2450ea888",
           "sites": [
             [
               5196192,
@@ -11166,7 +11166,7 @@
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "28e86a68ad0979e6f8a74c61f85daade2e97111fed264bea8ee371e5808f76e7",
+          "dll_sha256": "679b3847edcba448393dd1534e1c9167f6591f72eceb9228bf5e8f2a3c4837c0",
           "sites": [
             [
               4304766,
