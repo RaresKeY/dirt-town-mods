@@ -35,7 +35,72 @@ static qh::GroundSample flat_terrain(double, double, float, void*) {
     return {10.0f, -1e30f};
 }
 
+static void test_summon_clearance() {
+    qh_pool::HeliPool pool{};
+    const qh::Vec3d player{0.0, 10.0, 0.0};
+    qh::Vec3d pad{};
+    auto clear = [](const qh::Vec3d&, const qh::Vec3&, float, void*) -> qh::ObstacleHit { return {}; };
+    check(pool.find_summon_pad(player, 0, -1, flat_terrain, nullptr, clear, nullptr, pad),
+          "Clear F7 pad found");
+    check(std::fabs(pad.x + 1.6) < 0.001 && std::fabs(pad.z + 6.8) < 0.001 && std::fabs(pad.y - 10.02) < 1e-6,
+          "Flat ground preserves the original F7 pose");
+    const auto preferred = pad;
+    const auto basis = qh::Mat3::rot_y(qh_pool::kSummonYawOffset);
+    auto solid = [](const qh::Vec3d& start, const qh::Vec3& dir, float length, void* ctx) -> qh::ObstacleHit {
+        const auto rel = *static_cast<const qh::Vec3d*>(ctx) - start;
+        const qh::Vec3 to{float(rel.x), float(rel.y), float(rel.z)};
+        const float along = qh::clampf(qh::dot(to, dir), 0.0f, length);
+        return {qh::length(to - dir * along) < 0.25f, along / length, -dir};
+    };
+    for (const auto local : {qh::Vec3{3.5f, 3.44f, 0.0f}, qh::Vec3{0.26f, 2.86f, 5.42f},
+                             qh::Vec3{0.0f, 1.25f, -1.5f}}) {
+        const auto v = basis.mul(local);
+        qh::Vec3d tree{preferred.x + v.x, preferred.y + v.y, preferred.z + v.z};
+        check(pool.find_summon_pad(player, 0, -1, flat_terrain, nullptr, solid, &tree, pad)
+              && pad.x != preferred.x, "Rotor, tail and nose obstacles force an alternate pad");
+        qh::HeliState h{};
+        h.place_on_pad(pad.x, pad.z, qh_pool::kSummonYawOffset, flat_terrain, nullptr);
+        h.occupied = h.turbine_running = h.prev_turbine_running = true;
+        h.turbine_n2 = h.rotor_nr = 1.0f;
+        for (int i = 0; i < 60; ++i) {
+            h.step(1.0f / 60.0f, {}, flat_terrain, nullptr, solid, &tree);
+            check(h.rotor_strike_timer == 0.0f && !h.crashed, "Alternate pad clears both rotor probe phases");
+        }
+    }
+
+    auto& slot = pool.slots[0];
+    slot.active = true;
+    slot.heli.place_on_pad(preferred.x, preferred.z, 0, flat_terrain, nullptr);
+    pool.nearest_slot = 0;
+    slot.seat_occupants[1] = 4;
+    check(pool.find_local_summon_slot() == -1, "Never relocate another player's co-pilot seat");
+    check(pool.find_summon_pad(player, 0, -1, flat_terrain, nullptr, clear, nullptr, pad)
+          && std::hypot(pad.x - preferred.x, pad.z - preferred.z) >= 10, "Avoid occupied rotor discs");
+    slot.seat_occupants[1] = -1;
+    slot.remote_occupied = true;
+    check(pool.find_local_summon_slot() == -1, "Honor remote occupancy before seat callbacks");
+    slot.remote_occupied = false;
+    check(pool.find_local_summon_slot() == 0, "Empty local helicopter remains reusable");
+    auto steep = [](double x, double, float, void*) -> qh::GroundSample { return {10.0f + float(x) * 0.35f, -1e30f}; };
+    auto wet = [](double, double, float, void*) -> qh::GroundSample { return {10.0f, 10.1f}; };
+    auto invalid = [](double, double, float, void*) -> qh::GroundSample { return {NAN, -1e30f}; };
+    for (qh::GroundQueryFn fn : {+steep, +wet, +invalid})
+        check(!pool.find_summon_pad(player, 0, 0, fn, nullptr, clear, nullptr, pad), "Reject slopes, water and nonfinite ground");
+
+    int attempts = 0;
+    auto blocked = [](const qh::Vec3d&, const qh::Vec3&, float, void* ctx) -> qh::ObstacleHit {
+        ++*static_cast<int*>(ctx);
+        return {true, 0.5f, {}};
+    };
+    const auto before = pad;
+    check(!pool.find_summon_pad(player, 0, 0, flat_terrain, nullptr, blocked, &attempts, pad) && attempts == 8,
+          "F7 search is bounded and gives up on a fully obstructed site");
+    check(pad.x == before.x && pad.z == before.z && slot.heli.pos.x == preferred.x && slot.heli.pos.z == preferred.z,
+          "Failed search leaves the existing helicopter and output untouched");
+}
+
 int main() {
+    test_summon_clearance();
     // 1) Freestanding math accuracy checks
     for (int i = -180; i <= 180; i += 15) {
         float r = i * qh::kDegToRad;

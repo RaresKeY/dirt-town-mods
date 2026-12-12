@@ -18,6 +18,7 @@
 namespace qh_pool {
 
 static constexpr uint32_t kMaxHelis = 16u;
+static constexpr float kSummonYawOffset = 1.15f;
 static constexpr uint32_t kStandaloneSaveMagic = 0x56534851u; // "QHSV"
 static constexpr uint32_t kStandaloneSaveVersion = 1u;
 static constexpr uint32_t kDefaultSiteHash = 0x51483430u; // "QH40" fallback when site_dir RVA unavailable
@@ -99,6 +100,11 @@ struct HeliSlot {
     bool remote_occupied = false;
     bool awaiting_first_vf_sync = false;
     int32_t seat_occupants[2] = {-1, -1}; // [0] = pilot, [1] = co-pilot (-1 = empty)
+
+    bool can_relocate() const {
+        return active && heli.spawned && !is_remote_proxy && !heli.occupied && !remote_occupied
+            && seat_occupants[0] < 0 && seat_occupants[1] < 0;
+    }
 
     qh::HeliState heli{};
     qh::Vec3 vf_ext_force_pending{0.0f, 0.0f, 0.0f};
@@ -245,16 +251,79 @@ struct HeliPool {
     int32_t find_local_summon_slot() const {
         if (nearest_slot >= 0 && static_cast<uint32_t>(nearest_slot) < kMaxHelis) {
             const auto& ns = slots[nearest_slot];
-            if (ns.active && ns.heli.spawned && !ns.is_remote_proxy && !ns.heli.occupied) {
+            if (ns.can_relocate()) {
                 return nearest_slot;
             }
         }
         for (uint32_t i = 0; i < kMaxHelis; ++i) {
-            if (slots[i].active && slots[i].heli.spawned && !slots[i].is_remote_proxy && !slots[i].heli.occupied) {
+            if (slots[i].can_relocate()) {
                 return static_cast<int32_t>(i);
             }
         }
         return -1;
+    }
+
+    // Never move a slot to test a pad. F7 is the only caller, so flight ticks pay no search cost.
+    bool find_summon_pad(qh::Vec3d player, float camera_yaw, int32_t existing,
+                         qh::GroundQueryFn ground, void* world, qh::ObstacleRayFn ray, void* context,
+                         qh::Vec3d& out) const {
+        if (!ground || !ray || !is_finite_f(camera_yaw) || qh::absf(camera_yaw) > 1e4f
+            || !is_finite_d(player.x)
+            || !is_finite_d(player.y) || !is_finite_d(player.z)) return false;
+        using H = qh::HeliState;
+        const float sy = qh::sinf_fast(camera_yaw), cy = qh::cosf_fast(camera_yaw);
+        const qh::Mat3 pose = qh::Mat3::rot_y(-camera_yaw + kSummonYawOffset);
+        struct Offset { float forward, left; };
+        static constexpr Offset pads[] = {
+            {6.8f, 1.6f}, {9.0f, -5.0f}, {9.0f, 7.0f}, {13.0f, 0.0f},
+            {5.0f, -10.0f}, {5.0f, 11.0f}, {15.0f, -8.0f}, {15.0f, 8.0f},
+        };
+        for (const auto pad : pads) {
+            const double x = player.x + (sy * pad.forward - cy * pad.left);
+            const double z = player.z + (-cy * pad.forward - sy * pad.left);
+            const auto center = ground(x, z, 1e9f, world);
+            auto dry = [](qh::GroundSample g) {
+                return is_finite_f(g.ground_y) && is_finite_f(g.water_y) && g.water_y <= g.ground_y;
+            };
+            if (!dry(center) || qh::absf(center.ground_y - static_cast<float>(player.y)) > 3.0f) continue;
+            const qh::Vec3d pos{x, center.ground_y + 0.02, z};
+            auto level = [&](qh::Vec3 arm, float tolerance) {
+                const auto g = ground(x + arm.x, z + arm.z, 1e9f, world);
+                return dry(g) && qh::absf(g.ground_y - center.ground_y) <= tolerance;
+            };
+            auto clear = [&](qh::Vec3 from, qh::Vec3 span) {
+                const auto start = pose.mul(from);
+                const auto delta = pose.mul(span);
+                return !ray({x + start.x, pos.y + start.y, z + start.z},
+                            qh::normalize(delta), qh::length(delta), context).hit;
+            };
+
+            bool blocked = false;
+            for (uint32_t i = 0; i < kMaxHelis; ++i) {
+                if (static_cast<int32_t>(i) == existing || !slots[i].active || !slots[i].heli.spawned) continue;
+                const auto d = slots[i].heli.pos - pos;
+                if (d.x * d.x + d.z * d.z < 100.0 && d.y * d.y < 36.0) { blocked = true; break; }
+            }
+            if (blocked) continue;
+            for (const auto contact : H::kContacts) {
+                if (!level(pose.mul(contact), contact.y == 0.0f ? 0.20f : 0.8f)) { blocked = true; break; }
+            }
+            if (blocked || !level(pose.mul(qh::Vec3{0.26f, 0.0f, 6.28f}), 0.9f)) continue;
+
+            constexpr qh::Vec3 cab{0.0f, 1.25f, -0.10f};
+            if (!clear(cab, {0, 0, -2.4f}) || !clear(cab, {-1.4f, 0, 0}) || !clear(cab, {1.4f, 0, 0})
+                || !clear(cab, {0, 3.0f, 0}) || !clear({0, 1.85f, 1.95f}, {0.26f, 1.01f, 4.30f})
+                || !clear({0.26f, 1.90f, 5.42f}, {0, 2.0f, 0})) continue;
+            for (int i = 0; i < 8; ++i) {
+                const qh::Vec3 spoke{H::kCos8[i] * H::kMainRotorR, 0, H::kSin8[i] * H::kMainRotorR};
+                if (!level(pose.mul(spoke), 0.9f) || !clear({0, 3.44f, 0}, spoke * 1.06f)) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (!blocked) { out = pos; return true; }
+        }
+        return false;
     }
 
     // Opt-in standalone world-load auto-spawn (default disabled: vehicle-framework owns Trailer Dispatch/save,

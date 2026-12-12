@@ -28,7 +28,7 @@ Customize every Keyboard, Mouse button, Gamepad button, Trigger, or Stick direct
 
 ### Universal Dirt Town Flight Controls
 - **`F`** (`Y` on pad): Board / Exit Quartz QH-400 (Pilot or Co-Pilot seat)
-- **`F7`**: Summon the QH-400 ahead of you. Walk up to a cabin door until the boarding prompt appears, then press **F**. The game still uses **F8** for debug dumps.
+- **`F7`**: Summon the QH-400 ahead of you. If the first spot is blocked, F7 checks up to seven nearby alternatives. If none is clear, move to level, dry ground and try again. Occupied helicopters stay in place. Walk up to a cabin door until the boarding prompt appears, then press **F**. The game still uses **F8** for debug dumps.
 - **`I`** (`LB` tap on pad): Twin-turbine ignition / shutdown *(or simply hold Collective Up to auto-ignite)*
 - **`R`** (`LB + A` hold on pad): Refuel on ground when turbine is off or at idle *(also available in **MOD SETTINGS → QH-400 HELICOPTER**)*
 - **`Space` (hold) / `J` (toggle)** (`A` hold / `LS` click on pad): **Hold Grade / Hover Lock** (holds altitude and damps horizontal drift)

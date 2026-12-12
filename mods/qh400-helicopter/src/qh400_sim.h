@@ -507,6 +507,18 @@ struct HeliState {
             && fuel_pct < 99.95f;
     }
 
+    // F7 checks the same rotor spans and landing points used by the flight model.
+    static constexpr float kMainRotorR = 4.65f;
+    static constexpr float kSin8[8] = {0.0f, 0.70710678f, 1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f};
+    static constexpr float kCos8[8] = {1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f, 0.0f, 0.70710678f};
+    static constexpr Vec3 kContacts[5] = {
+        {-1.12f, 0.0f, -1.56f},
+        { 1.12f, 0.0f, -1.56f},
+        {-1.12f, 0.0f,  1.45f},
+        { 1.12f, 0.0f,  1.45f},
+        { 0.00f, 1.46f, 5.18f},
+    };
+
     void place_on_pad(double x, double z, float yaw_rad, GroundQueryFn ground_fn, void* user) {
         GroundSample g = ground_fn ? ground_fn(x, z, 1e9f, user) : GroundSample{0.0f, -1e30f};
         float gy = g.ground_y;
@@ -1399,10 +1411,6 @@ private:
         const Vec3 cg_world = basis.mul(Vec3{0.0f, 1.45f, 0.0f});
         const Vec3 hub_local{0.0f, 3.44f, 0.0f};
         const Vec3d hub_world = local_to_world(hub_local);
-        constexpr float kMainRotorR = 4.65f;
-        static constexpr float kSin8[8] = {0.0f, 0.70710678f, 1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f};
-        static constexpr float kCos8[8] = {1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f, 0.0f, 0.70710678f};
-
         auto apply_rotor_strike = [&](const Vec3& arm_world, const Vec3& push_n_in, float pen_m, bool is_tail, bool inner_disc) {
             Vec3 push_n = normalize(push_n_in);
             float closing = maxf(0.0f, -dot(vel, push_n));
@@ -1719,13 +1727,6 @@ private:
         }
 
         // 4-point skid + tail-bumper spring-damper contact against Dirt Town's live dynamic terrain!
-        static constexpr Vec3 kContacts[5] = {
-            {-1.12f, 0.0f, -1.56f},
-            { 1.12f, 0.0f, -1.56f},
-            {-1.12f, 0.0f,  1.45f},
-            { 1.12f, 0.0f,  1.45f},
-            { 0.00f, 1.46f, 5.18f},
-        };
         int hit_count = 0;
         float worst_pen = 0.0f;
         float worst_impact = 0.0f;

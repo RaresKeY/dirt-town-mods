@@ -143,10 +143,10 @@ inline void draw_paper_card(const ImGuiApi& ui, void* dl, float x, float y, floa
     ui.add_rect(dl, {x, y}, {x + w, y + h}, border_col, 2.0f, 1.5f, 0);
 }
 
-inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::HeliBindings& bindings,
-                     float dist_to_player, int32_t board_seat_hint = 0) {
+inline void draw_hud(const ImGuiApi& ui, const qh::HeliState* state, const qh::HeliBindings& bindings,
+                     float dist_to_player, int32_t board_seat_hint = 0, const char* notice = nullptr) {
     if (!ui.get_io || !ui.get_main_viewport || !ui.get_fg_drawlist || !ui.add_rect_filled || !ui.add_text) return;
-    if (!heli.spawned) return;
+    if (!notice && (!state || !state->spawned)) return;
 
     const auto* io = static_cast<const uint8_t*>(ui.get_io());
     if (!io) return;
@@ -175,6 +175,16 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
     const float max_card_w = qh::maxf(240.0f * ui_s, (sw - qh::minf(sw * 0.46f, 520.0f * ui_s)) * 0.5f - margin - 12.0f * ui_s);
     (void)max_card_w;
 
+    if (notice) {
+        const Vec2 size = measure_text(ui, notice, fs);
+        const float width = size.x + 2.0f * pad_x;
+        const float x = (sw - width) * 0.5f;
+        const float y = qh::maxf(margin, sh - qh::maxf(138.0f, 92.0f * ui_s + card_h));
+        draw_paper_card(ui, dl, x, y, width, card_h, kRedPen);
+        ui.add_text(dl, {x + pad_x, y + pad_y}, kInk, notice, nullptr);
+        return;
+    }
+    const auto& heli = *state;
     // 1) On-foot interaction prompt — single compact Dirt Town paper tag above the tool hotbar
     if (!heli.occupied) {
         if (dist_to_player < 4.2f) {

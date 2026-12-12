@@ -692,6 +692,8 @@ bool g_window_minimized = false;
 bool g_player_on_foot = false;
 bool g_prev_player_on_foot = false;
 float g_on_foot_cooldown = 0.0f;
+float g_summon_notice_time = 0.0f;
+const char* g_summon_notice = nullptr;
 uint32_t g_on_foot_stable_ticks = 0u;
 bool g_poses_updated_this_frame = false;
 float g_last_pose_alpha = 1.0f;
@@ -1297,6 +1299,7 @@ void reset_world_session() {
     g_player_on_foot = false;
     g_prev_player_on_foot = false;
     g_on_foot_cooldown = 0.0f;
+    g_summon_notice_time = 0.0f;
     g_on_foot_stable_ticks = 0u;
     g_poses_updated_this_frame = false;
     g_last_night_factor = 0.0f;
@@ -2080,36 +2083,40 @@ void step_qh400_world_fixed_tick(void* world, float fixed_dt) {
         in.trig_doors = false;
     }
 
-    // Summon [F7]: relocate existing owned/unoccupied helicopter, or spawn cleanly if none exist (only while genuinely on foot)
+    if (g_summon_notice_time > 0.0f) g_summon_notice_time -= fixed_dt;
     if (do_summon && !local_in_heli() && g_player_on_foot && g_on_foot_stable_ticks >= 3u) {
-        g_pool.standalone_user_despawned = false;
-        float sy = qh::sinf_fast(g_last_cam_yaw);
-        float cy = qh::cosf_fast(g_last_cam_yaw);
-        double sx = player_x + static_cast<double>(sy * 6.8f - cy * 1.6f);
-        double sz = player_z + static_cast<double>(-cy * 6.8f - sy * 1.6f);
-        const float spawn_yaw = -g_last_cam_yaw + 1.15f;
-
         const int32_t existing = g_pool.find_local_summon_slot();
-        if (existing >= 0) {
+        ObstacleProbeCtx probe{physics, static_cast<uint32_t>(existing),
+                               existing >= 0 ? g_pool.slots[existing].jolt_solid_body : 0xFFFFFFFFu};
+        qh::Vec3d pad{};
+        const float yaw = -g_last_cam_yaw + qh_pool::kSummonYawOffset;
+        const bool clear = physics && g_phys_raycast_world && g_query_terrain.address && g_query_water
+            && g_pool.find_summon_pad({player_x, player_y, player_z}, g_last_cam_yaw, existing,
+                                      &query_ground_cb, world, &query_world_obstacle_cb, &probe, pad);
+        bool placed = false;
+        if (clear && existing >= 0) {
             auto& s = g_pool.slots[existing];
-            s.is_remote_proxy = false;
             s.awaiting_first_vf_sync = false;
-            s.heli.place_on_pad(sx, sz, spawn_yaw, &query_ground_cb, world);
-        } else if (g_vf_api && g_vf_api->spawn_vehicle) {
-            const qh::GroundSample gs = query_ground_cb(sx, sz, 1e9f, world);
-            float gy = gs.ground_y;
-            if (gs.water_y > gy && gs.water_y > -1e20f) gy = gs.water_y + 0.25f;
-            const double sp[3] = {sx, static_cast<double>(gy) + 0.02, sz};
-            g_vf_api->spawn_vehicle(lslot, "qh400_helicopter", sp, spawn_yaw);
-        } else {
-            auto& s0 = g_pool.slots[0];
-            s0.reset(g_bindings.layout);
-            s0.active = true;
-            s0.heli.place_on_pad(sx, sz, spawn_yaw, &query_ground_cb, world);
+            s.heli.place_on_pad(pad.x, pad.z, yaw, &query_ground_cb, world);
+            placed = true;
+        } else if (clear && g_vf_api && g_vf_api->spawn_vehicle) {
+            const double sp[3] = {pad.x, pad.y, pad.z};
+            placed = g_vf_api->spawn_vehicle(lslot, "qh400_helicopter", sp, yaw) != 0u;
+        } else if (clear && !g_vf_api && !g_pool.slots[0].active) {
+            auto& s = g_pool.slots[0];
+            s.reset(g_bindings.layout);
+            s.active = true;
+            s.heli.place_on_pad(pad.x, pad.z, yaw, &query_ground_cb, world);
+            placed = true;
         }
-        g_pool.update_nearest(player_x, player_y, player_z);
-        if (g_pool.active_count() > 0u) {
+        if (placed) {
+            g_summon_notice_time = 0.0f;
+            g_pool.standalone_user_despawned = false;
+            g_pool.update_nearest(player_x, player_y, player_z);
             request_assets_async();
+        } else {
+            g_summon_notice = clear ? "QH-400 unavailable" : "QH-400 needs clear, level, dry ground";
+            g_summon_notice_time = 3.5f;
         }
     }
 
@@ -3371,10 +3378,12 @@ void WIN_ABI hook_imgui_render_site() {
         bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0) || g_last_paused;
         if (g_in_gameplay && !menu_open) {
             if (const auto* occ = g_pool.occupied()) {
-                qh_hud::draw_hud(g_ui, occ->heli, g_bindings, 0.0f, occ->heli.local_seat);
+                qh_hud::draw_hud(g_ui, &occ->heli, g_bindings, 0.0f, occ->heli.local_seat);
+            } else if (g_player_on_foot && g_summon_notice_time > 0.0f) {
+                qh_hud::draw_hud(g_ui, nullptr, g_bindings, 0.0f, 0, g_summon_notice);
             } else if (g_pool.nearest_slot >= 0 && can_board_heli_now()) {
                 const auto& ns = g_pool.slots[g_pool.nearest_slot];
-                qh_hud::draw_hud(g_ui, ns.heli, g_bindings, g_pool.nearest_dist, g_board_seat_hint);
+                qh_hud::draw_hud(g_ui, &ns.heli, g_bindings, g_pool.nearest_dist, g_board_seat_hint);
             }
         }
     }
