@@ -2157,10 +2157,16 @@ void step_qh400_world_fixed_tick(void* world, float fixed_dt) {
                 exit_p.y = static_cast<double>(gs.ground_y) + 0.15;
             }
             if (avatar && physics) {
-                sync_avatar_to_world_pos(avatar, physics, fixed_dt, exit_p.x, exit_p.y, exit_p.z, exit_yaw);
-                if (jolt_body_id != 0xFFFFFFFFu && g_jolt_set_active) {
-                    g_jolt_set_active(physics, jolt_body_id, 1u);
-                }
+                qh::dismount_crew(exit_p, exit_yaw, jolt_body_id,
+                    [&](uint32_t id, const double* p, const float* q) {
+                        if (g_phys_set_body_xform) g_phys_set_body_xform(physics, id, p, q);
+                    },
+                    [&](const qh::Vec3d& p, float yaw) {
+                        sync_avatar_to_world_pos(avatar, physics, fixed_dt, p.x, p.y, p.z, yaw);
+                    },
+                    [&](uint32_t id) {
+                        if (g_jolt_set_active) g_jolt_set_active(physics, id, 1u);
+                    });
             }
         }
     }

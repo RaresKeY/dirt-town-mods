@@ -54,6 +54,36 @@ int main() {
     check(h.grounded && !h.crashed, "Cold heli settles cleanly on pad");
     check(std::fabs(h.pos.y - 10.0) < 0.25, "Skids stay on terrain height y=10m");
 
+    for (int seat : {0, 1}) {
+        for (uint32_t body : {17u, 0xFFFFFFFFu}) {
+            qh::Vec3d walker = h.local_to_world(qh::HeliState::seat_local_pos(seat));
+            qh::Vec3d capsule = walker;
+            const auto door = h.local_to_world(qh::HeliState::exit_local_pos(seat));
+            unsigned syncs = 0u, wakes = 0u;
+            double speed = -1.0;
+            qh::dismount_crew(door, 0.7f, body,
+                [&](uint32_t id, const double* pos, const float* rot) {
+                    check(id == 17u && syncs == 0u, "Only position a valid body before sync");
+                    check(std::fabs(rot[1] + std::sin(0.35f)) < 1e-4f, "Walker orientation");
+                    capsule = {pos[0], pos[1], pos[2]};
+                },
+                [&](const qh::Vec3d& p, float yaw) {
+                    check(yaw == 0.7f && p.x == door.x && p.y == door.y && p.z == door.z, "Match the selected door");
+                    if (body == 17u) {
+                        check(capsule.x == p.x && capsule.y == p.y && capsule.z == p.z, "No kinematic launch");
+                    }
+                    speed = (std::abs(p.x - walker.x) + std::abs(p.y - walker.y) + std::abs(p.z - walker.z)) * 60.0;
+                    if (!syncs++) check(speed > 60.0, "Exercise large seat-to-door delta");
+                    walker = p;
+                },
+                [&](uint32_t id) {
+                    check(id == 17u && syncs == 2u && speed == 0.0, "Only wake a stationary Walker");
+                    ++wakes;
+                });
+            check(speed == 0.0 && wakes == (body == 17u ? 1u : 0u), "Crew exit without launch");
+        }
+    }
+
     // 3) Slow high-inertia turbine spin-up (I key)
     qh::ControlSnapshot trig{};
     trig.trig_ignition = true;

@@ -23,6 +23,23 @@
 
 namespace qh {
 
+// A door exit is a teleport. Position the body before the kinematic sync,
+// then repeat the same Walker sample so the seat-to-door delta is never
+// interpreted as one tick of player motion when the body wakes up.
+template <typename Position, typename Sync, typename Wake>
+inline void dismount_crew(const Vec3d& dest, float yaw, uint32_t body_id,
+                          Position position, Sync sync, Wake wake) {
+    const bool has_body = body_id != 0xFFFFFFFFu;
+    if (has_body) {
+        alignas(32) const double pos[4] = {dest.x, dest.y, dest.z, 0.0};
+        alignas(16) const float rot[4] = {0.0f, sinf_fast(-0.5f * yaw), 0.0f, cosf_fast(-0.5f * yaw)};
+        position(body_id, pos, rot);
+    }
+    sync(dest, yaw);
+    sync(dest, yaw);
+    if (has_body) wake(body_id);
+}
+
 struct ControlSnapshot {
     // Raw keyboard state flags (used by standalone unit tests; runtime populates logical axes via HeliBindings)
     bool k_w{}, k_s{}, k_a{}, k_d{};

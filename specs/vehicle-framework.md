@@ -110,6 +110,12 @@ position twice to clear seat-to-foot finite-difference velocity, then
 positions the Jolt body and writes bounded horizontal carryover before
 reactivating it.
 
+The QH-400 handles both crew doors in its own simulation. It positions the
+inactive body at the selected exit before syncing the Walker twice with that
+same position. A missing body ID skips both physics calls. Only the completed
+sync can wake the body. This prevents the distance between the seat and door
+from becoming the player's velocity on exit.
+
 - [ ] Verify the player's TX240 launch report against this fix. Start parked
   on level ground, then check slopes and slow movement. Repeat in the S70 with
   its bucket raised and lowered, and in the Baja Buggy. Verify capsule
