@@ -1,4 +1,4 @@
-"""Core operations for the Dirt Town Native Mod Loader (v0.6.10-rc3 desktop and CLI loader).
+"""Core operations for the Dirt Town Native Mod Loader (v0.6.10-rc4 desktop and CLI loader).
 
 Manages the version.dll runtime plugin host and multiple simultaneous standalone
 plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on disk.
@@ -82,7 +82,7 @@ from verify import (
 )
 
 
-LOADER_VERSION = "0.6.10-rc3"
+LOADER_VERSION = "0.6.10-rc4"
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
 FOREIGN_RESTORE_FILENAME = ".dt-foreign-proxy-restore.json"

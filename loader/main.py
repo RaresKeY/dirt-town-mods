@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dirt Town Native Mod Loader — CLI and Desktop GUI entry point (v0.6.10-rc3).
+"""Dirt Town Native Mod Loader — CLI and Desktop GUI entry point (v0.6.10-rc4).
 
 Manages the version.dll runtime plugin host and multiple independent native mods
 under <game_dir>/mods/<id>/ without modifying dirttown.exe on disk.
