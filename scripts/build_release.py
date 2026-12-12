@@ -32,7 +32,7 @@ from dxilpatch import inspect_dxil_patch
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 
-VERSION = "0.6.10-rc2"
+VERSION = "0.6.10-rc3"
 REPO_URL = "https://github.com/RaresKeY/dirt-town-mods"
 
 KNOWN_ZIP_STEMS: dict[str, str] = {
