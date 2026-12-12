@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "release": "v0.6.10-rc4",
+  "release": "v0.6.10-rc5",
   "builds": {
     "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee": {
       "build_id": "27140130",
       "mods": {
         "<host>": {
-          "dll_sha256": "7e2ab23d4104cad9aecde3365711be162f46ef58aa139c94b02b4d500745d4c6",
+          "dll_sha256": "4338bdbbf162788db1092bb39aa3224225fbdc46f5a8f33c28f3fdb92d89632c",
           "sites": [
             [
               7923954,
@@ -53,7 +53,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "e1759c460eb9280b852ed55bca993a19254d5cd767308482b070883b2f8a9121",
+          "dll_sha256": "e0e1fa4004d104d5f8631fbd5d0f9d01dcfc5435557ee33d035a2ecd12667923",
           "sites": [
             [
               19715702,
@@ -98,7 +98,7 @@
           "sites": []
         },
         "core-optimizations": {
-          "dll_sha256": "cd03d7f36b1f36996a22ac8ad0ce7f60bacecbbcc3216b5a29640aa12757ccfd",
+          "dll_sha256": "b50ef4186726015a9e89db29842cdf80ded81c8d76ab0b53f856cd85bc7a129f",
           "sites": [
             [
               3393374,
@@ -487,7 +487,7 @@
           ]
         },
         "dlss": {
-          "dll_sha256": "e7d2edfff10e9b4b4ad3e98157b3e4e76f3fce5e374f5a11ce687912ffbb3683",
+          "dll_sha256": "f32204ca12f1be333e7fbfafa0a52b1c664c35234436171ab171620bd919e18f",
           "sites": [
             [
               7745741,
@@ -756,7 +756,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "3b1fdbb402d34a393fbe17891f506f2777e41548b90b9ca78015c4735eb5d9f3",
+          "dll_sha256": "6ffbcfc9e48885d7368e3e83a2c7c667f4faf0cf9d2ab39f51c05bf7f9a268f5",
           "sites": [
             [
               7962340,
@@ -815,7 +815,7 @@
           ]
         },
         "flowing-water": {
-          "dll_sha256": "686e74a0662ff58e09fdf16fb18d569925306b595702bd8b3b08330a54fcef6f",
+          "dll_sha256": "4ce25f7168515019e92ad87f90faa85e8fb242b9ddb2a77406cd8c97fd36f81f",
           "sites": [
             [
               19812663,
@@ -874,7 +874,7 @@
           ]
         },
         "fsr": {
-          "dll_sha256": "01745eb88a0cd386506592dfc9bde78c8fde68507778b978e53325752a4ee4d7",
+          "dll_sha256": "844194116e6d66c44b3b47d54ff67c0fe63c5c660b292718b67456e9aef678d1",
           "sites": [
             [
               7745741,
@@ -1143,7 +1143,7 @@
           ]
         },
         "heavy-shaders": {
-          "dll_sha256": "0bf761232705cb6fbf11e9cce062ca91d357ea41e4bf49834892cae0b2a3a918",
+          "dll_sha256": "346e2f404b2eb49ae00c22433243acdcbf399bba31b671f036ab9e457e09efa9",
           "sites": [
             [
               7923954,
@@ -1256,7 +1256,7 @@
           ]
         },
         "ingame-control": {
-          "dll_sha256": "e7e70254d4f94dd6632380c6c4fd882e758caaf28f0b6a6b147197b6f7dd88db",
+          "dll_sha256": "8a0f05a76d4abd09bff5f39622d900f5427e61e08bc034ca0159659bdbb9836c",
           "sites": [
             [
               7923954,
@@ -1297,7 +1297,7 @@
           ]
         },
         "materials": {
-          "dll_sha256": "ae3a3a646d9922def72ba4b339f9284f18daf1086974e891b6e86019cdaf4d34",
+          "dll_sha256": "70b955908bf317aa78d0760ab207b42631e109589acbfa0f5d861e688b247247",
           "sites": [
             [
               7923954,
@@ -1386,7 +1386,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "dd266e068d12b2369ad26d9271551ba8fa8ca621a929850855067266104e8f6e",
+          "dll_sha256": "d92a22b3cc4fb73afc938874e39a886ec23700ded8618b25a4b196ef06547730",
           "sites": [
             [
               7380071,
@@ -1931,7 +1931,7 @@
           ]
         },
         "outlines": {
-          "dll_sha256": "c87576455a8e14f499fd81838c24bd6e65296950396ce07b9de067d42f319f97",
+          "dll_sha256": "4ca25b48b61d5a3ea99cd80ffd5e8bf68e2f0699ac1b3345b9df3dc875f04bfe",
           "sites": [
             [
               12369174,
@@ -1960,7 +1960,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "7b82813a41eb3489c9db6f39515cd3044723deaef5fbc6f52f364d24057a7d2a",
+          "dll_sha256": "a4587f4b224a788564e7d4d84b75710c5d8ad813770678d09d91bcf0d3d40149",
           "sites": [
             [
               3393374,
@@ -2217,7 +2217,7 @@
           ]
         },
         "resolution-picker": {
-          "dll_sha256": "e56ffca5592048f5ccb5275d56392098315506e9095df9744f6a4aad4b01f8aa",
+          "dll_sha256": "128e5c0169e4b060379019e261c6a6d71fcde27eb198793d0422e4011c4aab06",
           "sites": [
             [
               10386191,
@@ -2228,7 +2228,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "6765f1175432b1c8c580b0f9bbefa865789b567ea7c44fd375506bd2450ea888",
+          "dll_sha256": "595c90bfc21822035acca62dde2525cc1662affb0b136f20863c25c91f9dcd52",
           "sites": [
             [
               4406960,
@@ -2385,7 +2385,7 @@
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "679b3847edcba448393dd1534e1c9167f6591f72eceb9228bf5e8f2a3c4837c0",
+          "dll_sha256": "9296b9e7cc8f526b212096ecc4525f473e514c832c3d6f87bc0ecdfec952e9d1",
           "sites": [
             [
               3393374,
@@ -2708,7 +2708,7 @@
           ]
         },
         "vehicle-optimization": {
-          "dll_sha256": "5d7037fb8c054144f26515597f3c4790c1a65e1854d251f473403b45f96720b1",
+          "dll_sha256": "92ccdd1ebbfb0041f20796bc031d1a33b9509ee08167e13a1cbae6ac8db835a3",
           "sites": [
             [
               7687082,
@@ -2827,7 +2827,7 @@
           ]
         },
         "visual-overhaul": {
-          "dll_sha256": "8e110887c2d5ec96679ccc61b28982522fa46f1496a3501e5fa0b24ce0c3092b",
+          "dll_sha256": "90a1f9d42de763ebbbaee2f854233b27fba5f72af63c36bbe794fcf6a7296781",
           "sites": [
             [
               7923954,
@@ -2963,7 +2963,7 @@
       "build_id": "27290801",
       "mods": {
         "<host>": {
-          "dll_sha256": "7e2ab23d4104cad9aecde3365711be162f46ef58aa139c94b02b4d500745d4c6",
+          "dll_sha256": "4338bdbbf162788db1092bb39aa3224225fbdc46f5a8f33c28f3fdb92d89632c",
           "sites": [
             [
               8952553,
@@ -3010,7 +3010,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "e1759c460eb9280b852ed55bca993a19254d5cd767308482b070883b2f8a9121",
+          "dll_sha256": "e0e1fa4004d104d5f8631fbd5d0f9d01dcfc5435557ee33d035a2ecd12667923",
           "sites": [
             [
               19652246,
@@ -3055,7 +3055,7 @@
           "sites": []
         },
         "core-optimizations": {
-          "dll_sha256": "cd03d7f36b1f36996a22ac8ad0ce7f60bacecbbcc3216b5a29640aa12757ccfd",
+          "dll_sha256": "b50ef4186726015a9e89db29842cdf80ded81c8d76ab0b53f856cd85bc7a129f",
           "sites": [
             [
               4530814,
@@ -3306,7 +3306,7 @@
           ]
         },
         "dlss": {
-          "dll_sha256": "e7d2edfff10e9b4b4ad3e98157b3e4e76f3fce5e374f5a11ce687912ffbb3683",
+          "dll_sha256": "f32204ca12f1be333e7fbfafa0a52b1c664c35234436171ab171620bd919e18f",
           "sites": [
             [
               8902701,
@@ -3563,7 +3563,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "3b1fdbb402d34a393fbe17891f506f2777e41548b90b9ca78015c4735eb5d9f3",
+          "dll_sha256": "6ffbcfc9e48885d7368e3e83a2c7c667f4faf0cf9d2ab39f51c05bf7f9a268f5",
           "sites": [
             [
               9053736,
@@ -3622,7 +3622,7 @@
           ]
         },
         "flowing-water": {
-          "dll_sha256": "686e74a0662ff58e09fdf16fb18d569925306b595702bd8b3b08330a54fcef6f",
+          "dll_sha256": "4ce25f7168515019e92ad87f90faa85e8fb242b9ddb2a77406cd8c97fd36f81f",
           "sites": [
             [
               19753831,
@@ -3681,7 +3681,7 @@
           ]
         },
         "fsr": {
-          "dll_sha256": "01745eb88a0cd386506592dfc9bde78c8fde68507778b978e53325752a4ee4d7",
+          "dll_sha256": "844194116e6d66c44b3b47d54ff67c0fe63c5c660b292718b67456e9aef678d1",
           "sites": [
             [
               8902701,
@@ -3938,7 +3938,7 @@
           ]
         },
         "heavy-shaders": {
-          "dll_sha256": "0bf761232705cb6fbf11e9cce062ca91d357ea41e4bf49834892cae0b2a3a918",
+          "dll_sha256": "346e2f404b2eb49ae00c22433243acdcbf399bba31b671f036ab9e457e09efa9",
           "sites": [
             [
               8952553,
@@ -4051,7 +4051,7 @@
           ]
         },
         "ingame-control": {
-          "dll_sha256": "e7e70254d4f94dd6632380c6c4fd882e758caaf28f0b6a6b147197b6f7dd88db",
+          "dll_sha256": "8a0f05a76d4abd09bff5f39622d900f5427e61e08bc034ca0159659bdbb9836c",
           "sites": [
             [
               8952553,
@@ -4092,7 +4092,7 @@
           ]
         },
         "materials": {
-          "dll_sha256": "ae3a3a646d9922def72ba4b339f9284f18daf1086974e891b6e86019cdaf4d34",
+          "dll_sha256": "70b955908bf317aa78d0760ab207b42631e109589acbfa0f5d861e688b247247",
           "sites": [
             [
               8952553,
@@ -4181,7 +4181,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "dd266e068d12b2369ad26d9271551ba8fa8ca621a929850855067266104e8f6e",
+          "dll_sha256": "d92a22b3cc4fb73afc938874e39a886ec23700ded8618b25a4b196ef06547730",
           "sites": [
             [
               8526103,
@@ -4822,7 +4822,7 @@
           ]
         },
         "outlines": {
-          "dll_sha256": "c87576455a8e14f499fd81838c24bd6e65296950396ce07b9de067d42f319f97",
+          "dll_sha256": "4ca25b48b61d5a3ea99cd80ffd5e8bf68e2f0699ac1b3345b9df3dc875f04bfe",
           "sites": [
             [
               12400578,
@@ -4851,7 +4851,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "7b82813a41eb3489c9db6f39515cd3044723deaef5fbc6f52f364d24057a7d2a",
+          "dll_sha256": "a4587f4b224a788564e7d4d84b75710c5d8ad813770678d09d91bcf0d3d40149",
           "sites": [
             [
               4530814,
@@ -5108,7 +5108,7 @@
           ]
         },
         "resolution-picker": {
-          "dll_sha256": "e56ffca5592048f5ccb5275d56392098315506e9095df9744f6a4aad4b01f8aa",
+          "dll_sha256": "128e5c0169e4b060379019e261c6a6d71fcde27eb198793d0422e4011c4aab06",
           "sites": [
             [
               11240511,
@@ -5119,7 +5119,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "6765f1175432b1c8c580b0f9bbefa865789b567ea7c44fd375506bd2450ea888",
+          "dll_sha256": "595c90bfc21822035acca62dde2525cc1662affb0b136f20863c25c91f9dcd52",
           "sites": [
             [
               5427040,
@@ -5270,7 +5270,7 @@
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "679b3847edcba448393dd1534e1c9167f6591f72eceb9228bf5e8f2a3c4837c0",
+          "dll_sha256": "9296b9e7cc8f526b212096ecc4525f473e514c832c3d6f87bc0ecdfec952e9d1",
           "sites": [
             [
               4530814,
@@ -5587,7 +5587,7 @@
           ]
         },
         "vehicle-optimization": {
-          "dll_sha256": "5d7037fb8c054144f26515597f3c4790c1a65e1854d251f473403b45f96720b1",
+          "dll_sha256": "92ccdd1ebbfb0041f20796bc031d1a33b9509ee08167e13a1cbae6ac8db835a3",
           "sites": [
             [
               8846890,
@@ -5706,7 +5706,7 @@
           ]
         },
         "visual-overhaul": {
-          "dll_sha256": "8e110887c2d5ec96679ccc61b28982522fa46f1496a3501e5fa0b24ce0c3092b",
+          "dll_sha256": "90a1f9d42de763ebbbaee2f854233b27fba5f72af63c36bbe794fcf6a7296781",
           "sites": [
             [
               8952553,
@@ -5842,7 +5842,7 @@
       "build_id": "27184849",
       "mods": {
         "<host>": {
-          "dll_sha256": "7e2ab23d4104cad9aecde3365711be162f46ef58aa139c94b02b4d500745d4c6",
+          "dll_sha256": "4338bdbbf162788db1092bb39aa3224225fbdc46f5a8f33c28f3fdb92d89632c",
           "sites": [
             [
               8123922,
@@ -5889,7 +5889,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "e1759c460eb9280b852ed55bca993a19254d5cd767308482b070883b2f8a9121",
+          "dll_sha256": "e0e1fa4004d104d5f8631fbd5d0f9d01dcfc5435557ee33d035a2ecd12667923",
           "sites": [
             [
               20186006,
@@ -5934,7 +5934,7 @@
           "sites": []
         },
         "core-optimizations": {
-          "dll_sha256": "cd03d7f36b1f36996a22ac8ad0ce7f60bacecbbcc3216b5a29640aa12757ccfd",
+          "dll_sha256": "b50ef4186726015a9e89db29842cdf80ded81c8d76ab0b53f856cd85bc7a129f",
           "sites": [
             [
               3514590,
@@ -6323,7 +6323,7 @@
           ]
         },
         "dlss": {
-          "dll_sha256": "e7d2edfff10e9b4b4ad3e98157b3e4e76f3fce5e374f5a11ce687912ffbb3683",
+          "dll_sha256": "f32204ca12f1be333e7fbfafa0a52b1c664c35234436171ab171620bd919e18f",
           "sites": [
             [
               7946733,
@@ -6598,7 +6598,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "3b1fdbb402d34a393fbe17891f506f2777e41548b90b9ca78015c4735eb5d9f3",
+          "dll_sha256": "6ffbcfc9e48885d7368e3e83a2c7c667f4faf0cf9d2ab39f51c05bf7f9a268f5",
           "sites": [
             [
               8164150,
@@ -6657,7 +6657,7 @@
           ]
         },
         "flowing-water": {
-          "dll_sha256": "686e74a0662ff58e09fdf16fb18d569925306b595702bd8b3b08330a54fcef6f",
+          "dll_sha256": "4ce25f7168515019e92ad87f90faa85e8fb242b9ddb2a77406cd8c97fd36f81f",
           "sites": [
             [
               20283671,
@@ -6716,7 +6716,7 @@
           ]
         },
         "fsr": {
-          "dll_sha256": "01745eb88a0cd386506592dfc9bde78c8fde68507778b978e53325752a4ee4d7",
+          "dll_sha256": "844194116e6d66c44b3b47d54ff67c0fe63c5c660b292718b67456e9aef678d1",
           "sites": [
             [
               7946733,
@@ -6991,7 +6991,7 @@
           ]
         },
         "heavy-shaders": {
-          "dll_sha256": "0bf761232705cb6fbf11e9cce062ca91d357ea41e4bf49834892cae0b2a3a918",
+          "dll_sha256": "346e2f404b2eb49ae00c22433243acdcbf399bba31b671f036ab9e457e09efa9",
           "sites": [
             [
               8123922,
@@ -7104,7 +7104,7 @@
           ]
         },
         "ingame-control": {
-          "dll_sha256": "e7e70254d4f94dd6632380c6c4fd882e758caaf28f0b6a6b147197b6f7dd88db",
+          "dll_sha256": "8a0f05a76d4abd09bff5f39622d900f5427e61e08bc034ca0159659bdbb9836c",
           "sites": [
             [
               8123922,
@@ -7145,7 +7145,7 @@
           ]
         },
         "materials": {
-          "dll_sha256": "ae3a3a646d9922def72ba4b339f9284f18daf1086974e891b6e86019cdaf4d34",
+          "dll_sha256": "70b955908bf317aa78d0760ab207b42631e109589acbfa0f5d861e688b247247",
           "sites": [
             [
               8123922,
@@ -7234,7 +7234,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "dd266e068d12b2369ad26d9271551ba8fa8ca621a929850855067266104e8f6e",
+          "dll_sha256": "d92a22b3cc4fb73afc938874e39a886ec23700ded8618b25a4b196ef06547730",
           "sites": [
             [
               7579671,
@@ -7809,7 +7809,7 @@
           ]
         },
         "outlines": {
-          "dll_sha256": "c87576455a8e14f499fd81838c24bd6e65296950396ce07b9de067d42f319f97",
+          "dll_sha256": "4ca25b48b61d5a3ea99cd80ffd5e8bf68e2f0699ac1b3345b9df3dc875f04bfe",
           "sites": [
             [
               12654082,
@@ -7838,7 +7838,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "7b82813a41eb3489c9db6f39515cd3044723deaef5fbc6f52f364d24057a7d2a",
+          "dll_sha256": "a4587f4b224a788564e7d4d84b75710c5d8ad813770678d09d91bcf0d3d40149",
           "sites": [
             [
               3514590,
@@ -8101,7 +8101,7 @@
           ]
         },
         "resolution-picker": {
-          "dll_sha256": "e56ffca5592048f5ccb5275d56392098315506e9095df9744f6a4aad4b01f8aa",
+          "dll_sha256": "128e5c0169e4b060379019e261c6a6d71fcde27eb198793d0422e4011c4aab06",
           "sites": [
             [
               10631983,
@@ -8112,7 +8112,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "6765f1175432b1c8c580b0f9bbefa865789b567ea7c44fd375506bd2450ea888",
+          "dll_sha256": "595c90bfc21822035acca62dde2525cc1662affb0b136f20863c25c91f9dcd52",
           "sites": [
             [
               4547440,
@@ -8269,7 +8269,7 @@
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "679b3847edcba448393dd1534e1c9167f6591f72eceb9228bf5e8f2a3c4837c0",
+          "dll_sha256": "9296b9e7cc8f526b212096ecc4525f473e514c832c3d6f87bc0ecdfec952e9d1",
           "sites": [
             [
               3514590,
@@ -8598,7 +8598,7 @@
           ]
         },
         "vehicle-optimization": {
-          "dll_sha256": "5d7037fb8c054144f26515597f3c4790c1a65e1854d251f473403b45f96720b1",
+          "dll_sha256": "92ccdd1ebbfb0041f20796bc031d1a33b9509ee08167e13a1cbae6ac8db835a3",
           "sites": [
             [
               7890538,
@@ -8717,7 +8717,7 @@
           ]
         },
         "visual-overhaul": {
-          "dll_sha256": "8e110887c2d5ec96679ccc61b28982522fa46f1496a3501e5fa0b24ce0c3092b",
+          "dll_sha256": "90a1f9d42de763ebbbaee2f854233b27fba5f72af63c36bbe794fcf6a7296781",
           "sites": [
             [
               8123922,
@@ -8849,11 +8849,2890 @@
         }
       }
     },
+    "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd": {
+      "build_id": "27314317",
+      "mods": {
+        "<host>": {
+          "dll_sha256": "4338bdbbf162788db1092bb39aa3224225fbdc46f5a8f33c28f3fdb92d89632c",
+          "sites": [
+            [
+              9050345,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9171990,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9582755,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9677104,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              18910948,
+              5,
+              "hook_call",
+              "0e72766d26c5a56c2a9a26a3d6a9e64dbf9edf4721227d401bf4bd6ff7cb0642"
+            ],
+            [
+              19087209,
+              5,
+              "hook_call",
+              "1aed05d0b2d0efd593b8ec96649ba435f7169150a27cf0e82bdb7a3936ead793"
+            ],
+            [
+              19347735,
+              5,
+              "hook_call",
+              "9bcfdbdabb10c6079d6ed8963a8ecda63e433194ac11bc4e12a28de061626d5a"
+            ]
+          ]
+        },
+        "asset-overlay": {
+          "dll_sha256": "e0e1fa4004d104d5f8631fbd5d0f9d01dcfc5435557ee33d035a2ecd12667923",
+          "sites": [
+            [
+              19711894,
+              5,
+              "hook_call",
+              "baca144d06d7a1b8cbf5f4a1791653d36b776f9b08f77893fc780202a1eca631"
+            ],
+            [
+              19712310,
+              5,
+              "hook_call",
+              "88ba87d9328e03afb1a1a80cdcabc119f70b3463ed6dcd00d53ab92da65fb207"
+            ],
+            [
+              19712750,
+              5,
+              "hook_call",
+              "88ba87d9328e03afb1a1a80cdcabc119f70b3463ed6dcd00d53ab92da65fb207"
+            ],
+            [
+              19713003,
+              5,
+              "hook_call",
+              "baca144d06d7a1b8cbf5f4a1791653d36b776f9b08f77893fc780202a1eca631"
+            ],
+            [
+              19719841,
+              5,
+              "hook_call",
+              "b529375ad90ff8d7bb654f2fa1747b3002d5e46b98721a621f71c1ef564cbcc7"
+            ],
+            [
+              19723817,
+              5,
+              "hook_call",
+              "a4197d72acda6d3a032bd1e2e58fdcfe86c2b484c721b23b727690e440e8e8a1"
+            ]
+          ]
+        },
+        "baja-buggy": {
+          "dll_sha256": "02919b26e921a2fc55a711e7c583e069b9f2ca0164de9fa3e48c8424d34f87f6",
+          "sites": []
+        },
+        "core-optimizations": {
+          "dll_sha256": "b50ef4186726015a9e89db29842cdf80ded81c8d76ab0b53f856cd85bc7a129f",
+          "sites": [
+            [
+              4590974,
+              5,
+              "hook_call",
+              "1c00e73f7d01460ba5e7f53cf67c622e465b87b43d409d118823655bda81795f"
+            ],
+            [
+              4691616,
+              10,
+              "hook_jump",
+              null
+            ],
+            [
+              8715504,
+              10,
+              "hook_jump",
+              null
+            ],
+            [
+              8775648,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              8786640,
+              7,
+              "hook_jump",
+              null
+            ],
+            [
+              8786976,
+              7,
+              "hook_jump",
+              null
+            ],
+            [
+              8788880,
+              8,
+              "hook_jump",
+              null
+            ],
+            [
+              8797664,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              8805952,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              8809904,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              8823648,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              8838688,
+              10,
+              "hook_jump",
+              null
+            ],
+            [
+              12194194,
+              5,
+              "hook_call",
+              "abfad29cf9aadc505f5c20157445c1564ccb4536f7281a394840fd671ee17f55"
+            ],
+            [
+              12764673,
+              32,
+              "hook_jump",
+              null
+            ],
+            [
+              12767983,
+              5,
+              "hook_call",
+              "2427f292ae193366f922eebda1eec0c840779bfd97240fb5bda602681013b269"
+            ],
+            [
+              15048848,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              15115414,
+              5,
+              "hook_call",
+              "abfad29cf9aadc505f5c20157445c1564ccb4536f7281a394840fd671ee17f55"
+            ],
+            [
+              17105616,
+              7,
+              "hook_jump",
+              null
+            ],
+            [
+              17105808,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              17106896,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              17880425,
+              5,
+              "hook_call",
+              "559740c0dae90feabb2899bdf7b4e5d37c4de4bacc22e1f8856ab6350ee0a3df"
+            ],
+            [
+              17882935,
+              5,
+              "hook_call",
+              "85f5604193af80f5c597d1b3fb097fb44110f07bb2f758b1fa224b965ca664ff"
+            ],
+            [
+              19806959,
+              5,
+              "hook_call",
+              "79e91d90fa8c3214b9cab4bc63d9ecb757781902c3a7895e5ee8a17705cbe45a"
+            ],
+            [
+              19825504,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              19890383,
+              5,
+              "hook_call",
+              "319b642b69baa68d6cf40be765cd06612e6cef740604747ce2b513499d947f08"
+            ],
+            [
+              19902532,
+              5,
+              "hook_call",
+              "2427f292ae193366f922eebda1eec0c840779bfd97240fb5bda602681013b269"
+            ],
+            [
+              19947019,
+              5,
+              "hook_call",
+              "dab77ff360f29dd6569b7ea3413af99f9727ff4ccc5f74bd6539efbfb941353a"
+            ],
+            [
+              19951706,
+              5,
+              "hook_call",
+              "98e7be9585848d40663a76e9d6324bff68d48113df252053baea03d757cb4d13"
+            ],
+            [
+              19952650,
+              5,
+              "hook_call",
+              "98e7be9585848d40663a76e9d6324bff68d48113df252053baea03d757cb4d13"
+            ],
+            [
+              20090741,
+              5,
+              "hook_call",
+              "2cbfb4397a78affcde00cb28311da827f59dabdfb316fbc55f64be9f8537f132"
+            ],
+            [
+              20090883,
+              5,
+              "hook_call",
+              "8657d49c28114e93167c99306ee9a39e7a85423afeafe2fce4c99edab7d750e1"
+            ],
+            [
+              20103506,
+              5,
+              "hook_call",
+              "cc50ec75822599c1033bb590697008e6d0aa4db0625d51cfd2d6bc8a0a082a57"
+            ],
+            [
+              20275536,
+              7,
+              "hook_sdl_thunk",
+              "fb312fa449dc1771a00c8a2c48483adb26fdb61aa10e0166a261df6eb21bf709"
+            ],
+            [
+              20275648,
+              7,
+              "hook_sdl_thunk",
+              "7199fdf0d51c62b811afe31baeb9c965584324332174e30380707548ad160f26"
+            ],
+            [
+              20276512,
+              7,
+              "hook_sdl_thunk",
+              "8be5004ad86ac2f22720c7e4db11d68589e05a5444ef13b6c58ddd659bcb75b1"
+            ],
+            [
+              20276560,
+              7,
+              "hook_sdl_thunk",
+              "3192905a24e1c1cb037acf3318d87f9727a9bcdd6e29a5ab65eecd554a88663e"
+            ],
+            [
+              20276592,
+              7,
+              "hook_sdl_thunk",
+              "1da348af7199a01f375f99fbfb29fc00259a22de1bc2a9cd625ef2789c8cf6dd"
+            ],
+            [
+              20277168,
+              7,
+              "hook_sdl_thunk",
+              "d6dfed7b8b81b638591e0ea3150a817654bc293a0f67eb9e2730ab2c554254b5"
+            ],
+            [
+              20286608,
+              7,
+              "hook_sdl_thunk",
+              "11d975d19dcf60487169834ea675f969526d96f2822f01e5a0e297d7fa71d58f"
+            ],
+            [
+              20286640,
+              7,
+              "hook_sdl_thunk",
+              "401e072d8fc38f0308b5494a2e42818394b5b0b9d0c88a117078ffd4739179a8"
+            ],
+            [
+              20286672,
+              7,
+              "hook_sdl_thunk",
+              "269cddd2828c32d9507fe7d5694fe7b7947eb0120498bfa285d97d28db57dac6"
+            ]
+          ]
+        },
+        "dlss": {
+          "dll_sha256": "f32204ca12f1be333e7fbfafa0a52b1c664c35234436171ab171620bd919e18f",
+          "sites": [
+            [
+              9000493,
+              5,
+              "hook_call",
+              "d1e5ab5420ae8701493945e030bb2314cd729768b30e4a5cfeb47392154d7311"
+            ],
+            [
+              9009709,
+              5,
+              "hook_call",
+              "d1e5ab5420ae8701493945e030bb2314cd729768b30e4a5cfeb47392154d7311"
+            ],
+            [
+              9009949,
+              5,
+              "hook_call",
+              "d1e5ab5420ae8701493945e030bb2314cd729768b30e4a5cfeb47392154d7311"
+            ],
+            [
+              9149804,
+              5,
+              "hook_call",
+              "159ca54d966f74246eac7a9e82ed47651cb7c396c3188041ad43dea2aa11f1f7"
+            ],
+            [
+              9334041,
+              5,
+              "hook_call",
+              "37df6a2c36acf5a2a8b704b1e596e49505646727916f0416ecccf7925f6fb174"
+            ],
+            [
+              9334277,
+              5,
+              "hook_call",
+              "d1e5ab5420ae8701493945e030bb2314cd729768b30e4a5cfeb47392154d7311"
+            ],
+            [
+              9583103,
+              5,
+              "hook_call",
+              "37df6a2c36acf5a2a8b704b1e596e49505646727916f0416ecccf7925f6fb174"
+            ],
+            [
+              9675887,
+              5,
+              "hook_call",
+              "159ca54d966f74246eac7a9e82ed47651cb7c396c3188041ad43dea2aa11f1f7"
+            ],
+            [
+              9686675,
+              5,
+              "hook_call",
+              "37df6a2c36acf5a2a8b704b1e596e49505646727916f0416ecccf7925f6fb174"
+            ],
+            [
+              11311059,
+              5,
+              "hook_call",
+              "82cb9f53d5bc6e5486deb28d11a6a380ba22bb12a699b6107b96660d18c4c6f1"
+            ],
+            [
+              11327816,
+              5,
+              "hook_jump",
+              null
+            ],
+            [
+              11339761,
+              5,
+              "hook_call",
+              "932cf075a307bc597e2e1ae445430fb6e20b6f58b1fc34687932bd4ce3658d22"
+            ],
+            [
+              12333601,
+              1,
+              "patch_bytes",
+              "2fa1b377bf67309f65e5e7bc9d924345ca648dec4e601a398a9cb497dcba3765"
+            ],
+            [
+              12440969,
+              5,
+              "hook_call",
+              "0280626afe507810f2a7ee12f111ca197e06a29e4c3d1ddc6709167331e21fe7"
+            ],
+            [
+              12447976,
+              5,
+              "hook_call",
+              "0280626afe507810f2a7ee12f111ca197e06a29e4c3d1ddc6709167331e21fe7"
+            ],
+            [
+              12448630,
+              5,
+              "hook_call",
+              "0280626afe507810f2a7ee12f111ca197e06a29e4c3d1ddc6709167331e21fe7"
+            ],
+            [
+              12453263,
+              5,
+              "hook_call",
+              "0280626afe507810f2a7ee12f111ca197e06a29e4c3d1ddc6709167331e21fe7"
+            ],
+            [
+              12453295,
+              5,
+              "hook_call",
+              "0280626afe507810f2a7ee12f111ca197e06a29e4c3d1ddc6709167331e21fe7"
+            ],
+            [
+              12468196,
+              1,
+              "patch_bytes",
+              "47dc540c94ceb704a23875c11273e16bb0b8a87aed84de911f2133568115f254"
+            ],
+            [
+              12498826,
+              5,
+              "hook_call",
+              "d39b68e04df5e42c5a66cadab589d1376249770fb40a78399f54535a7a22de25"
+            ],
+            [
+              12596333,
+              7,
+              "hook_jump",
+              null
+            ],
+            [
+              12606660,
+              5,
+              "hook_call",
+              "f2dfb6e06248d5ccdf14e79190876f7fb1d6680f5cbbcd6cc06cd11a6b4f364a"
+            ],
+            [
+              12612166,
+              8,
+              "patch_bytes",
+              "1e4bb0ada981214e79ec2d866d0d56e03256283c1a0e2b856b5d556e6667a870"
+            ],
+            [
+              12612216,
+              5,
+              "hook_call",
+              "e4277ac3dd70ab155f9bf4696b0edb0e8b5e8c206581bf38ec4092969b8588e6"
+            ],
+            [
+              12615020,
+              5,
+              "hook_call",
+              "e4277ac3dd70ab155f9bf4696b0edb0e8b5e8c206581bf38ec4092969b8588e6"
+            ],
+            [
+              14106928,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              14110185,
+              10,
+              "hook_jump",
+              null
+            ],
+            [
+              19347076,
+              6,
+              "hook_jump",
+              null
+            ],
+            [
+              20275488,
+              7,
+              "hook_sdl_thunk",
+              "bb09e5a1f10c202367871b79f0ab4b6b5fb56c6d72b8d1afd61aa02c1d7d8a6b"
+            ],
+            [
+              20275600,
+              7,
+              "hook_sdl_thunk",
+              "3841449d2f5a018a60e1ea6c1952e2ca4ba90ac10aa850e298934b693e6801c1"
+            ],
+            [
+              20275648,
+              7,
+              "hook_sdl_thunk",
+              "7199fdf0d51c62b811afe31baeb9c965584324332174e30380707548ad160f26"
+            ],
+            [
+              20275664,
+              7,
+              "hook_sdl_thunk",
+              "6f584bf244cb572475dee5a04a58846dc21e80cf4657a8dd71763bf381a6dd0e"
+            ],
+            [
+              20275680,
+              7,
+              "hook_sdl_thunk",
+              "bc07301818cce042c4d7b41281f7d99d78060f101ca1d7ee1c8ca2ecafc5cf2e"
+            ],
+            [
+              20275744,
+              7,
+              "hook_sdl_thunk",
+              "a209e228783e06f62f561a51da2beec4c03f0d96b921879c45bf7c6401bb2eda"
+            ],
+            [
+              20276576,
+              7,
+              "hook_sdl_thunk",
+              "bc79a266b902cb8ed90964cf7ed663a321db28106545b2aecf1a9baaf85c36e0"
+            ],
+            [
+              20277168,
+              7,
+              "hook_sdl_thunk",
+              "d6dfed7b8b81b638591e0ea3150a817654bc293a0f67eb9e2730ab2c554254b5"
+            ],
+            [
+              20277488,
+              7,
+              "hook_sdl_thunk",
+              "a966d58e60926ce6171f2759501d1fbb8d44ddb811c20614b99a1e3f3049d253"
+            ],
+            [
+              20277520,
+              7,
+              "hook_sdl_thunk",
+              "22456d847a3a3071505d813a3184d10b06209c3f3114d498f32b243a9dc09513"
+            ],
+            [
+              20286656,
+              7,
+              "hook_sdl_thunk",
+              "4995f92c5ade93d1717559846404cc99c116baf75df07716e4962b5955ebcd8b"
+            ],
+            [
+              20288128,
+              7,
+              "hook_sdl_thunk",
+              "f462007192061a064e948fce01fc76069d729641e542c85ed0926d663b104273"
+            ],
+            [
+              20290016,
+              7,
+              "hook_sdl_thunk",
+              "29731676cba2464736c1dc9086bb0812fd25615c13f93a27f5916ef5e41e9a6f"
+            ],
+            [
+              20294576,
+              7,
+              "hook_sdl_thunk",
+              "fbfb72737b0decbc7fec0ba2f34ea1d900a9f48a99da582acdcfb3b75dfe6a81"
+            ]
+          ]
+        },
+        "engine-sounds": {
+          "dll_sha256": "6ffbcfc9e48885d7368e3e83a2c7c667f4faf0cf9d2ab39f51c05bf7f9a268f5",
+          "sites": [
+            [
+              9151528,
+              5,
+              "hook_call",
+              "9f8e8523d17ded353ff9e7debd8610e24b91985a0387126d5aafdd9732582768"
+            ],
+            [
+              11445032,
+              5,
+              "hook_call",
+              "faadfa8c428c5c7e826ae166357d4dfe9cfe27f0ec8f57d1d9ec73328ab194b6"
+            ],
+            [
+              11445663,
+              5,
+              "hook_call",
+              "faadfa8c428c5c7e826ae166357d4dfe9cfe27f0ec8f57d1d9ec73328ab194b6"
+            ],
+            [
+              11446586,
+              5,
+              "hook_call",
+              "faadfa8c428c5c7e826ae166357d4dfe9cfe27f0ec8f57d1d9ec73328ab194b6"
+            ],
+            [
+              11456595,
+              5,
+              "hook_call",
+              "47b398ba66ee4d35d69f5439f8320b4c3c033e90359d817d9692a60743e6ebd7"
+            ],
+            [
+              11682596,
+              5,
+              "hook_call",
+              "6c7e8d288c02c162173cfe8d2b794b74e5a4a4468ad78d76efee80faa7db3d59"
+            ],
+            [
+              12606660,
+              5,
+              "hook_call",
+              "f2dfb6e06248d5ccdf14e79190876f7fb1d6680f5cbbcd6cc06cd11a6b4f364a"
+            ],
+            [
+              20277168,
+              7,
+              "hook_sdl_thunk",
+              "d6dfed7b8b81b638591e0ea3150a817654bc293a0f67eb9e2730ab2c554254b5"
+            ],
+            [
+              20286000,
+              7,
+              "hook_sdl_thunk",
+              "4194f8b528052d2a91bd6d00a982f610086121c198a761f4389fa281c8b8f366"
+            ]
+          ]
+        },
+        "flowing-water": {
+          "dll_sha256": "4ce25f7168515019e92ad87f90faa85e8fb242b9ddb2a77406cd8c97fd36f81f",
+          "sites": [
+            [
+              19813479,
+              5,
+              "hook_call",
+              "c519e3ac54c728e697bcbfd2509a94ce65789fa3009946ba9d4abece017c0ebf"
+            ],
+            [
+              19813789,
+              5,
+              "hook_call",
+              "c519e3ac54c728e697bcbfd2509a94ce65789fa3009946ba9d4abece017c0ebf"
+            ],
+            [
+              20275488,
+              7,
+              "hook_sdl_thunk",
+              "bb09e5a1f10c202367871b79f0ab4b6b5fb56c6d72b8d1afd61aa02c1d7d8a6b"
+            ],
+            [
+              20275648,
+              7,
+              "hook_sdl_thunk",
+              "7199fdf0d51c62b811afe31baeb9c965584324332174e30380707548ad160f26"
+            ],
+            [
+              20276560,
+              7,
+              "hook_sdl_thunk",
+              "3192905a24e1c1cb037acf3318d87f9727a9bcdd6e29a5ab65eecd554a88663e"
+            ],
+            [
+              20276592,
+              7,
+              "hook_sdl_thunk",
+              "1da348af7199a01f375f99fbfb29fc00259a22de1bc2a9cd625ef2789c8cf6dd"
+            ],
+            [
+              20277168,
+              7,
+              "hook_sdl_thunk",
+              "d6dfed7b8b81b638591e0ea3150a817654bc293a0f67eb9e2730ab2c554254b5"
+            ],
+            [
+              20286640,
+              7,
+              "hook_sdl_thunk",
+              "401e072d8fc38f0308b5494a2e42818394b5b0b9d0c88a117078ffd4739179a8"
+            ],
+            [
+              20286672,
+              7,
+              "hook_sdl_thunk",
+              "269cddd2828c32d9507fe7d5694fe7b7947eb0120498bfa285d97d28db57dac6"
+            ]
+          ]
+        },
+        "fsr": {
+          "dll_sha256": "844194116e6d66c44b3b47d54ff67c0fe63c5c660b292718b67456e9aef678d1",
+          "sites": [
+            [
+              9000493,
+              5,
+              "hook_call",
+              "d1e5ab5420ae8701493945e030bb2314cd729768b30e4a5cfeb47392154d7311"
+            ],
+            [
+              9009709,
+              5,
+              "hook_call",
+              "d1e5ab5420ae8701493945e030bb2314cd729768b30e4a5cfeb47392154d7311"
+            ],
+            [
+              9009949,
+              5,
+              "hook_call",
+              "d1e5ab5420ae8701493945e030bb2314cd729768b30e4a5cfeb47392154d7311"
+            ],
+            [
+              9149804,
+              5,
+              "hook_call",
+              "159ca54d966f74246eac7a9e82ed47651cb7c396c3188041ad43dea2aa11f1f7"
+            ],
+            [
+              9334041,
+              5,
+              "hook_call",
+              "37df6a2c36acf5a2a8b704b1e596e49505646727916f0416ecccf7925f6fb174"
+            ],
+            [
+              9334277,
+              5,
+              "hook_call",
+              "d1e5ab5420ae8701493945e030bb2314cd729768b30e4a5cfeb47392154d7311"
+            ],
+            [
+              9583103,
+              5,
+              "hook_call",
+              "37df6a2c36acf5a2a8b704b1e596e49505646727916f0416ecccf7925f6fb174"
+            ],
+            [
+              9675887,
+              5,
+              "hook_call",
+              "159ca54d966f74246eac7a9e82ed47651cb7c396c3188041ad43dea2aa11f1f7"
+            ],
+            [
+              9686675,
+              5,
+              "hook_call",
+              "37df6a2c36acf5a2a8b704b1e596e49505646727916f0416ecccf7925f6fb174"
+            ],
+            [
+              11311059,
+              5,
+              "hook_call",
+              "82cb9f53d5bc6e5486deb28d11a6a380ba22bb12a699b6107b96660d18c4c6f1"
+            ],
+            [
+              11327816,
+              5,
+              "hook_jump",
+              null
+            ],
+            [
+              11339761,
+              5,
+              "hook_call",
+              "932cf075a307bc597e2e1ae445430fb6e20b6f58b1fc34687932bd4ce3658d22"
+            ],
+            [
+              12333601,
+              1,
+              "patch_bytes",
+              "2fa1b377bf67309f65e5e7bc9d924345ca648dec4e601a398a9cb497dcba3765"
+            ],
+            [
+              12440969,
+              5,
+              "hook_call",
+              "0280626afe507810f2a7ee12f111ca197e06a29e4c3d1ddc6709167331e21fe7"
+            ],
+            [
+              12447976,
+              5,
+              "hook_call",
+              "0280626afe507810f2a7ee12f111ca197e06a29e4c3d1ddc6709167331e21fe7"
+            ],
+            [
+              12448630,
+              5,
+              "hook_call",
+              "0280626afe507810f2a7ee12f111ca197e06a29e4c3d1ddc6709167331e21fe7"
+            ],
+            [
+              12453263,
+              5,
+              "hook_call",
+              "0280626afe507810f2a7ee12f111ca197e06a29e4c3d1ddc6709167331e21fe7"
+            ],
+            [
+              12453295,
+              5,
+              "hook_call",
+              "0280626afe507810f2a7ee12f111ca197e06a29e4c3d1ddc6709167331e21fe7"
+            ],
+            [
+              12468196,
+              1,
+              "patch_bytes",
+              "47dc540c94ceb704a23875c11273e16bb0b8a87aed84de911f2133568115f254"
+            ],
+            [
+              12498826,
+              5,
+              "hook_call",
+              "d39b68e04df5e42c5a66cadab589d1376249770fb40a78399f54535a7a22de25"
+            ],
+            [
+              12596333,
+              7,
+              "hook_jump",
+              null
+            ],
+            [
+              12606660,
+              5,
+              "hook_call",
+              "f2dfb6e06248d5ccdf14e79190876f7fb1d6680f5cbbcd6cc06cd11a6b4f364a"
+            ],
+            [
+              12612166,
+              8,
+              "patch_bytes",
+              "1e4bb0ada981214e79ec2d866d0d56e03256283c1a0e2b856b5d556e6667a870"
+            ],
+            [
+              12612216,
+              5,
+              "hook_call",
+              "e4277ac3dd70ab155f9bf4696b0edb0e8b5e8c206581bf38ec4092969b8588e6"
+            ],
+            [
+              12615020,
+              5,
+              "hook_call",
+              "e4277ac3dd70ab155f9bf4696b0edb0e8b5e8c206581bf38ec4092969b8588e6"
+            ],
+            [
+              14106928,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              14110185,
+              10,
+              "hook_jump",
+              null
+            ],
+            [
+              19347076,
+              6,
+              "hook_jump",
+              null
+            ],
+            [
+              20275488,
+              7,
+              "hook_sdl_thunk",
+              "bb09e5a1f10c202367871b79f0ab4b6b5fb56c6d72b8d1afd61aa02c1d7d8a6b"
+            ],
+            [
+              20275600,
+              7,
+              "hook_sdl_thunk",
+              "3841449d2f5a018a60e1ea6c1952e2ca4ba90ac10aa850e298934b693e6801c1"
+            ],
+            [
+              20275648,
+              7,
+              "hook_sdl_thunk",
+              "7199fdf0d51c62b811afe31baeb9c965584324332174e30380707548ad160f26"
+            ],
+            [
+              20275664,
+              7,
+              "hook_sdl_thunk",
+              "6f584bf244cb572475dee5a04a58846dc21e80cf4657a8dd71763bf381a6dd0e"
+            ],
+            [
+              20275680,
+              7,
+              "hook_sdl_thunk",
+              "bc07301818cce042c4d7b41281f7d99d78060f101ca1d7ee1c8ca2ecafc5cf2e"
+            ],
+            [
+              20275744,
+              7,
+              "hook_sdl_thunk",
+              "a209e228783e06f62f561a51da2beec4c03f0d96b921879c45bf7c6401bb2eda"
+            ],
+            [
+              20276576,
+              7,
+              "hook_sdl_thunk",
+              "bc79a266b902cb8ed90964cf7ed663a321db28106545b2aecf1a9baaf85c36e0"
+            ],
+            [
+              20277168,
+              7,
+              "hook_sdl_thunk",
+              "d6dfed7b8b81b638591e0ea3150a817654bc293a0f67eb9e2730ab2c554254b5"
+            ],
+            [
+              20277488,
+              7,
+              "hook_sdl_thunk",
+              "a966d58e60926ce6171f2759501d1fbb8d44ddb811c20614b99a1e3f3049d253"
+            ],
+            [
+              20277520,
+              7,
+              "hook_sdl_thunk",
+              "22456d847a3a3071505d813a3184d10b06209c3f3114d498f32b243a9dc09513"
+            ],
+            [
+              20286656,
+              7,
+              "hook_sdl_thunk",
+              "4995f92c5ade93d1717559846404cc99c116baf75df07716e4962b5955ebcd8b"
+            ],
+            [
+              20288128,
+              7,
+              "hook_sdl_thunk",
+              "f462007192061a064e948fce01fc76069d729641e542c85ed0926d663b104273"
+            ],
+            [
+              20290016,
+              7,
+              "hook_sdl_thunk",
+              "29731676cba2464736c1dc9086bb0812fd25615c13f93a27f5916ef5e41e9a6f"
+            ],
+            [
+              20294576,
+              7,
+              "hook_sdl_thunk",
+              "fbfb72737b0decbc7fec0ba2f34ea1d900a9f48a99da582acdcfb3b75dfe6a81"
+            ]
+          ]
+        },
+        "heavy-shaders": {
+          "dll_sha256": "346e2f404b2eb49ae00c22433243acdcbf399bba31b671f036ab9e457e09efa9",
+          "sites": [
+            [
+              9050345,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9171990,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9582755,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9677104,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              12380654,
+              5,
+              "hook_call",
+              "418e5a0d84d14b75dc00a9bef09ecfb1a569dc6170d979b0976dc6a5b38ad8fc"
+            ],
+            [
+              12380692,
+              5,
+              "hook_call",
+              "418e5a0d84d14b75dc00a9bef09ecfb1a569dc6170d979b0976dc6a5b38ad8fc"
+            ],
+            [
+              12606660,
+              5,
+              "hook_call",
+              "f2dfb6e06248d5ccdf14e79190876f7fb1d6680f5cbbcd6cc06cd11a6b4f364a"
+            ],
+            [
+              19813479,
+              5,
+              "hook_call",
+              "c519e3ac54c728e697bcbfd2509a94ce65789fa3009946ba9d4abece017c0ebf"
+            ],
+            [
+              19813789,
+              5,
+              "hook_call",
+              "c519e3ac54c728e697bcbfd2509a94ce65789fa3009946ba9d4abece017c0ebf"
+            ],
+            [
+              20275488,
+              7,
+              "hook_sdl_thunk",
+              "bb09e5a1f10c202367871b79f0ab4b6b5fb56c6d72b8d1afd61aa02c1d7d8a6b"
+            ],
+            [
+              20275648,
+              7,
+              "hook_sdl_thunk",
+              "7199fdf0d51c62b811afe31baeb9c965584324332174e30380707548ad160f26"
+            ],
+            [
+              20275680,
+              7,
+              "hook_sdl_thunk",
+              "bc07301818cce042c4d7b41281f7d99d78060f101ca1d7ee1c8ca2ecafc5cf2e"
+            ],
+            [
+              20276560,
+              7,
+              "hook_sdl_thunk",
+              "3192905a24e1c1cb037acf3318d87f9727a9bcdd6e29a5ab65eecd554a88663e"
+            ],
+            [
+              20276592,
+              7,
+              "hook_sdl_thunk",
+              "1da348af7199a01f375f99fbfb29fc00259a22de1bc2a9cd625ef2789c8cf6dd"
+            ],
+            [
+              20277168,
+              7,
+              "hook_sdl_thunk",
+              "d6dfed7b8b81b638591e0ea3150a817654bc293a0f67eb9e2730ab2c554254b5"
+            ],
+            [
+              20286592,
+              7,
+              "hook_sdl_thunk",
+              "dcd0c734461f17c7bb8d83a79aeb0976faa27342bc0071679fa39a6d72458ec0"
+            ],
+            [
+              20286640,
+              7,
+              "hook_sdl_thunk",
+              "401e072d8fc38f0308b5494a2e42818394b5b0b9d0c88a117078ffd4739179a8"
+            ],
+            [
+              20286672,
+              7,
+              "hook_sdl_thunk",
+              "269cddd2828c32d9507fe7d5694fe7b7947eb0120498bfa285d97d28db57dac6"
+            ]
+          ]
+        },
+        "ingame-control": {
+          "dll_sha256": "8a0f05a76d4abd09bff5f39622d900f5427e61e08bc034ca0159659bdbb9836c",
+          "sites": [
+            [
+              9050345,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9171990,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9582755,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9677104,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              18910948,
+              5,
+              "hook_call",
+              "0e72766d26c5a56c2a9a26a3d6a9e64dbf9edf4721227d401bf4bd6ff7cb0642"
+            ],
+            [
+              19087209,
+              5,
+              "hook_call",
+              "1aed05d0b2d0efd593b8ec96649ba435f7169150a27cf0e82bdb7a3936ead793"
+            ]
+          ]
+        },
+        "materials": {
+          "dll_sha256": "70b955908bf317aa78d0760ab207b42631e109589acbfa0f5d861e688b247247",
+          "sites": [
+            [
+              9050345,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9171990,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9582755,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9677104,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              12606660,
+              5,
+              "hook_call",
+              "f2dfb6e06248d5ccdf14e79190876f7fb1d6680f5cbbcd6cc06cd11a6b4f364a"
+            ],
+            [
+              19813479,
+              5,
+              "hook_call",
+              "c519e3ac54c728e697bcbfd2509a94ce65789fa3009946ba9d4abece017c0ebf"
+            ],
+            [
+              19813789,
+              5,
+              "hook_call",
+              "c519e3ac54c728e697bcbfd2509a94ce65789fa3009946ba9d4abece017c0ebf"
+            ],
+            [
+              20275488,
+              7,
+              "hook_sdl_thunk",
+              "bb09e5a1f10c202367871b79f0ab4b6b5fb56c6d72b8d1afd61aa02c1d7d8a6b"
+            ],
+            [
+              20275648,
+              7,
+              "hook_sdl_thunk",
+              "7199fdf0d51c62b811afe31baeb9c965584324332174e30380707548ad160f26"
+            ],
+            [
+              20276560,
+              7,
+              "hook_sdl_thunk",
+              "3192905a24e1c1cb037acf3318d87f9727a9bcdd6e29a5ab65eecd554a88663e"
+            ],
+            [
+              20276592,
+              7,
+              "hook_sdl_thunk",
+              "1da348af7199a01f375f99fbfb29fc00259a22de1bc2a9cd625ef2789c8cf6dd"
+            ],
+            [
+              20277168,
+              7,
+              "hook_sdl_thunk",
+              "d6dfed7b8b81b638591e0ea3150a817654bc293a0f67eb9e2730ab2c554254b5"
+            ],
+            [
+              20286640,
+              7,
+              "hook_sdl_thunk",
+              "401e072d8fc38f0308b5494a2e42818394b5b0b9d0c88a117078ffd4739179a8"
+            ],
+            [
+              20286672,
+              7,
+              "hook_sdl_thunk",
+              "269cddd2828c32d9507fe7d5694fe7b7947eb0120498bfa285d97d28db57dac6"
+            ]
+          ]
+        },
+        "multiplayer-optimizations": {
+          "dll_sha256": "d92a22b3cc4fb73afc938874e39a886ec23700ded8618b25a4b196ef06547730",
+          "sites": [
+            [
+              8620631,
+              5,
+              "hook_call",
+              "accb48eeacb1f4eaa76d19f5bde814673e09d131db67f1020e13124cd2733a34"
+            ],
+            [
+              8627434,
+              5,
+              "hook_call",
+              "3ef5bf133ca00b885f5c7e82cf8efa518df841c45038ac84feb0414c1d6eb8c1"
+            ],
+            [
+              8627578,
+              5,
+              "hook_call",
+              "a492059ed9fc8a8d40aa3a03ea551c9f86dcb263bfc6cd1200553f1846063c96"
+            ],
+            [
+              11748928,
+              5,
+              "hook_call",
+              "9ec75e4eecd8597446145b9d4778371799f049ed605cc189a4b7fd74d54b908d"
+            ],
+            [
+              11749184,
+              11,
+              "hook_jump",
+              null
+            ],
+            [
+              11749362,
+              5,
+              "hook_call",
+              "ad9a6393c238b3ae6271b10c158328708caf92f3b01abf77837181362c0c0329"
+            ],
+            [
+              11749392,
+              19,
+              "hook_jump",
+              null
+            ],
+            [
+              11749988,
+              5,
+              "hook_call",
+              "66711123cad5bb2f744a13f1c8a41cd59d03a859c28d9da460a6d848e2d7a1e3"
+            ],
+            [
+              11750195,
+              5,
+              "hook_call",
+              "ad9a6393c238b3ae6271b10c158328708caf92f3b01abf77837181362c0c0329"
+            ],
+            [
+              11758736,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              11760192,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              11761257,
+              5,
+              "hook_call",
+              "df3cd8b7e7e05e8ba3b1844ed3fe5f40135ca55515191ac8f6b04cb9cf30ef98"
+            ],
+            [
+              11778809,
+              5,
+              "hook_call",
+              "ad9a6393c238b3ae6271b10c158328708caf92f3b01abf77837181362c0c0329"
+            ],
+            [
+              11781337,
+              9,
+              "hook_jump",
+              null
+            ],
+            [
+              11816666,
+              4,
+              "patch_bytes",
+              "ab9963428faff60e32d450cd0654c21f136a70c611a04fcf1f198d1b17ecd9af"
+            ],
+            [
+              11818170,
+              4,
+              "patch_bytes",
+              "ab9963428faff60e32d450cd0654c21f136a70c611a04fcf1f198d1b17ecd9af"
+            ],
+            [
+              11824331,
+              12,
+              "patch_bytes",
+              "1892e17c5c28ac2a812537b0d471297cc5f1afc0252e60a745f748c108f1c037"
+            ],
+            [
+              11825240,
+              6,
+              "patch_bytes",
+              "65550ea6f75d156c7909720ab017b5abf2d45f19dc1cc7074b32866925c90b7a"
+            ],
+            [
+              11834834,
+              5,
+              "hook_call",
+              "3ab1aac629b3d68616fa5e4d3456ec872ac4a972eb5b53530325031c069ef1e8"
+            ],
+            [
+              11837666,
+              6,
+              "hook_jump",
+              null
+            ],
+            [
+              11838603,
+              5,
+              "hook_call",
+              "3caaf2f8c48f8f0b7b893dd98c39c416f8a14e90f651e66eb0e033debb29745a"
+            ],
+            [
+              11851336,
+              4,
+              "patch_bytes",
+              "ab9963428faff60e32d450cd0654c21f136a70c611a04fcf1f198d1b17ecd9af"
+            ],
+            [
+              11855310,
+              4,
+              "patch_bytes",
+              "5d0234275dc37a155970c0d65b75d370b5d704b87ca180df6d6ccc2796b0f378"
+            ],
+            [
+              11857055,
+              8,
+              "hook_jump",
+              null
+            ],
+            [
+              11857695,
+              5,
+              "hook_call",
+              "f467ab263b175254c92bccc44ae7a815230cff51f2a9737d746d617b945644f4"
+            ],
+            [
+              11864531,
+              5,
+              "hook_call",
+              "6210c6b985b32b79e7dd642fdaba0b96d287359c884a608fc77a146073769c51"
+            ],
+            [
+              11864876,
+              5,
+              "hook_call",
+              "6210c6b985b32b79e7dd642fdaba0b96d287359c884a608fc77a146073769c51"
+            ],
+            [
+              11884801,
+              5,
+              "hook_call",
+              "5545dbb4ea95b4bb15ba1f7aef288ee615046277ea70cd4e715335da45654a28"
+            ],
+            [
+              11888915,
+              4,
+              "patch_bytes",
+              "b057cf8487db0613c3a631ad5348a48e99ca7b56a3344388440f6131b34e844a"
+            ],
+            [
+              11889151,
+              4,
+              "patch_bytes",
+              "f2ef5a28c7787ddf357eb490a372320c083f6dd6275cda52257f0be7f55bad26"
+            ],
+            [
+              11890379,
+              5,
+              "hook_call",
+              "a492059ed9fc8a8d40aa3a03ea551c9f86dcb263bfc6cd1200553f1846063c96"
+            ],
+            [
+              11891174,
+              5,
+              "hook_call",
+              "3ef5bf133ca00b885f5c7e82cf8efa518df841c45038ac84feb0414c1d6eb8c1"
+            ],
+            [
+              11916349,
+              5,
+              "hook_call",
+              "67adec84ed651930fba08975635478deb5ebb440a70cb1be4e07c93c15b38fa9"
+            ],
+            [
+              11916684,
+              5,
+              "hook_call",
+              "7138bae1bbc88e68f4fb9f594efc1343a8e32ae77fdb265f742447cc1199bfc0"
+            ],
+            [
+              11927245,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              11927327,
+              5,
+              "hook_call",
+              "3492e54d0a3075e9d0a36705335dca3c146e6381f3e1ed87677f47fba8ccfccc"
+            ],
+            [
+              11928300,
+              10,
+              "hook_jump",
+              null
+            ],
+            [
+              11933284,
+              5,
+              "hook_call",
+              "3492e54d0a3075e9d0a36705335dca3c146e6381f3e1ed87677f47fba8ccfccc"
+            ],
+            [
+              11942218,
+              5,
+              "hook_call",
+              "ad9a6393c238b3ae6271b10c158328708caf92f3b01abf77837181362c0c0329"
+            ],
+            [
+              11945761,
+              5,
+              "hook_call",
+              "e44137ded658c75e3189e5feccaaad235171a77504e208f7ed49d476d8b5bb11"
+            ],
+            [
+              11951665,
+              5,
+              "hook_call",
+              "214a0a52096635c7f4d4c329b1d713a5f879e490e3e6fb3349b35581e17784bb"
+            ],
+            [
+              11952568,
+              32,
+              "hook_jump",
+              null
+            ],
+            [
+              11957800,
+              5,
+              "hook_call",
+              "5a38c6199ce84a581a0a05bbd2263f86e29290674e58b173bfb1b1202daaf696"
+            ],
+            [
+              11961312,
+              19,
+              "hook_jump",
+              null
+            ],
+            [
+              11964232,
+              4,
+              "patch_bytes",
+              "44e9b405cbc42c97b1079a76aa99928ce614881759cb86f64f973669692b6e77"
+            ],
+            [
+              11964451,
+              8,
+              "hook_jump",
+              null
+            ],
+            [
+              11966611,
+              10,
+              "patch_bytes",
+              "1da6e165d0a9e3c3007a96380ccdd1250e8a9d260b32c04102113ed651dc608c"
+            ],
+            [
+              11966625,
+              9,
+              "patch_bytes",
+              "54f97bb51feee2e4eec7ea9b5f967268afdd474d0f5d3fcfbe270c971681a1e0"
+            ],
+            [
+              11966638,
+              9,
+              "patch_bytes",
+              "2e54657ebdd98cc2f73ed3e6a4cb95e7e0f612bbb3b77b81cc62ed5b9680fcd2"
+            ],
+            [
+              11966663,
+              12,
+              "patch_bytes",
+              "9b0313fb6432da1e9e608307ccc5ca5e065839590256ac22fffd00e2dd328494"
+            ],
+            [
+              11966928,
+              5,
+              "hook_call",
+              "3492e54d0a3075e9d0a36705335dca3c146e6381f3e1ed87677f47fba8ccfccc"
+            ],
+            [
+              11967520,
+              9,
+              "patch_bytes",
+              "5aa42632c4425938701dea09cc49c2ecccc7c03a8476b51efaf1c786089a55a8"
+            ],
+            [
+              11967536,
+              9,
+              "patch_bytes",
+              "571f9c00f0390203e2f64bae5a4558a289a9b27fab670ba2f5a270412b5c64a6"
+            ],
+            [
+              11967549,
+              9,
+              "patch_bytes",
+              "93810b585939d3e667f60a777a0d06799055a7c210cecfcca777cd7750596dc5"
+            ],
+            [
+              11967565,
+              13,
+              "patch_bytes",
+              "41c6a090730e6c4ec623af41f45387ead9f7e37681de43ead134f42775cd51c1"
+            ],
+            [
+              11968707,
+              5,
+              "hook_call",
+              "67adec84ed651930fba08975635478deb5ebb440a70cb1be4e07c93c15b38fa9"
+            ],
+            [
+              11969625,
+              9,
+              "patch_bytes",
+              "177e8fd059f3b437fb4a896a1fc21b3e5df1be69142d0b6b70987224727ac59c"
+            ],
+            [
+              11970324,
+              5,
+              "patch_bytes",
+              "006f369b6bb85475e9c60c8c1b001f4b5aac244b689af48044559739ebb673d0"
+            ],
+            [
+              11970458,
+              5,
+              "hook_call",
+              "3492e54d0a3075e9d0a36705335dca3c146e6381f3e1ed87677f47fba8ccfccc"
+            ],
+            [
+              11986572,
+              5,
+              "patch_bytes",
+              "11f22734900b8ce863175409ffc5710c33e1d1655a3dbce10170df71592fa8ba"
+            ],
+            [
+              11986605,
+              5,
+              "patch_bytes",
+              "11f22734900b8ce863175409ffc5710c33e1d1655a3dbce10170df71592fa8ba"
+            ],
+            [
+              11988897,
+              8,
+              "hook_jump",
+              null
+            ],
+            [
+              11990879,
+              9,
+              "hook_jump",
+              null
+            ],
+            [
+              11992870,
+              5,
+              "hook_call",
+              "f467ab263b175254c92bccc44ae7a815230cff51f2a9737d746d617b945644f4"
+            ],
+            [
+              11996884,
+              9,
+              "hook_jump",
+              null
+            ],
+            [
+              11997215,
+              9,
+              "patch_bytes",
+              "2dec4b42b74103d8f647d7d61b9dff57a93c1a84b9fb2685cd70f4813732ee2a"
+            ],
+            [
+              11997542,
+              9,
+              "hook_jump",
+              null
+            ],
+            [
+              11997789,
+              8,
+              "patch_bytes",
+              "5f5de372dbc957a095a943a5556d58b2abc8fac8b33e7afed9f994db91de23b6"
+            ],
+            [
+              11998199,
+              9,
+              "hook_jump",
+              null
+            ],
+            [
+              11999362,
+              24,
+              "hook_jump",
+              null
+            ],
+            [
+              12001508,
+              3,
+              "patch_bytes",
+              "34e1112197c39f024b891efde031650469342022fc4c06c639114c76216c974d"
+            ],
+            [
+              12001565,
+              16,
+              "hook_jump",
+              null
+            ],
+            [
+              12007561,
+              10,
+              "patch_bytes",
+              "8ed51059c363c3a4ef6bbb6a1413e2e19bec5b99d6a569579e5da8742e779017"
+            ],
+            [
+              12057459,
+              5,
+              "hook_call",
+              "9ec75e4eecd8597446145b9d4778371799f049ed605cc189a4b7fd74d54b908d"
+            ],
+            [
+              12096236,
+              5,
+              "hook_call",
+              "a492059ed9fc8a8d40aa3a03ea551c9f86dcb263bfc6cd1200553f1846063c96"
+            ],
+            [
+              12117619,
+              5,
+              "hook_call",
+              "3ab1aac629b3d68616fa5e4d3456ec872ac4a972eb5b53530325031c069ef1e8"
+            ],
+            [
+              12131541,
+              5,
+              "hook_call",
+              "f467ab263b175254c92bccc44ae7a815230cff51f2a9737d746d617b945644f4"
+            ],
+            [
+              12194585,
+              5,
+              "hook_call",
+              "66711123cad5bb2f744a13f1c8a41cd59d03a859c28d9da460a6d848e2d7a1e3"
+            ],
+            [
+              12218621,
+              6,
+              "hook_jump",
+              null
+            ],
+            [
+              12887391,
+              5,
+              "hook_call",
+              "1dc2118fec511009110dd4d160e2094925d40f907e41f7e5717c5cb6e5976cb4"
+            ],
+            [
+              13054493,
+              3,
+              "patch_bytes",
+              "6e4baf7928287972f8dfbf69423dfc8798dd01153d2c32788b6b228d599609d1"
+            ],
+            [
+              13173691,
+              8,
+              "hook_jump",
+              null
+            ],
+            [
+              13178461,
+              4,
+              "patch_bytes",
+              "e9f5bd979719d77acf40747c08571365db9e1db7b0d768936a7e1fd486c1adcc"
+            ],
+            [
+              13178712,
+              8,
+              "hook_jump",
+              null
+            ],
+            [
+              13204861,
+              12,
+              "hook_jump",
+              null
+            ],
+            [
+              13205545,
+              3,
+              "patch_bytes",
+              "f99d07618c00334f4b9e59adbc5e51f6ee661ac728e30b8d88a2ad45bd2ad117"
+            ],
+            [
+              14015270,
+              4,
+              "patch_bytes",
+              "7db972cb89d618b8a9b86c7113180179601486cc2299d91fa986169de916303f"
+            ],
+            [
+              14062513,
+              8,
+              "hook_jump",
+              null
+            ],
+            [
+              14572676,
+              5,
+              "hook_call",
+              "4da3353444625df2e2da4dfbe2bf82f86806d28860d143636fb404e40a59124a"
+            ],
+            [
+              15778461,
+              5,
+              "hook_call",
+              "33a733279837a0832f72ef5127fd9756a66b8711858f0536f481c4e3f666cf37"
+            ],
+            [
+              15778510,
+              10,
+              "hook_jump",
+              null
+            ],
+            [
+              15991101,
+              14,
+              "hook_jump",
+              null
+            ],
+            [
+              16031120,
+              8,
+              "hook_jump",
+              null
+            ],
+            [
+              16031220,
+              4,
+              "patch_bytes",
+              "13eb34373e75137d09fa05ebb2028cf34edfd116ca201f611a75b8643c0218f5"
+            ],
+            [
+              16033728,
+              13,
+              "hook_jump",
+              null
+            ],
+            [
+              16690804,
+              13,
+              "hook_jump",
+              null
+            ],
+            [
+              16730439,
+              9,
+              "hook_jump",
+              null
+            ],
+            [
+              17550793,
+              16,
+              "hook_jump",
+              null
+            ],
+            [
+              17844522,
+              5,
+              "hook_call",
+              "1dc2118fec511009110dd4d160e2094925d40f907e41f7e5717c5cb6e5976cb4"
+            ],
+            [
+              17846429,
+              5,
+              "hook_call",
+              "1dc2118fec511009110dd4d160e2094925d40f907e41f7e5717c5cb6e5976cb4"
+            ],
+            [
+              17847419,
+              5,
+              "hook_call",
+              "1dc2118fec511009110dd4d160e2094925d40f907e41f7e5717c5cb6e5976cb4"
+            ],
+            [
+              17848413,
+              5,
+              "hook_call",
+              "1dc2118fec511009110dd4d160e2094925d40f907e41f7e5717c5cb6e5976cb4"
+            ],
+            [
+              17869023,
+              5,
+              "hook_call",
+              "1dc2118fec511009110dd4d160e2094925d40f907e41f7e5717c5cb6e5976cb4"
+            ],
+            [
+              18099615,
+              9,
+              "hook_jump",
+              null
+            ],
+            [
+              18107733,
+              5,
+              "hook_jump",
+              null
+            ],
+            [
+              18918096,
+              25,
+              "hook_jump",
+              null
+            ]
+          ]
+        },
+        "outlines": {
+          "dll_sha256": "4ca25b48b61d5a3ea99cd80ffd5e8bf68e2f0699ac1b3345b9df3dc875f04bfe",
+          "sites": [
+            [
+              12498434,
+              5,
+              "hook_call",
+              "d39b68e04df5e42c5a66cadab589d1376249770fb40a78399f54535a7a22de25"
+            ],
+            [
+              12498742,
+              5,
+              "hook_call",
+              "d39b68e04df5e42c5a66cadab589d1376249770fb40a78399f54535a7a22de25"
+            ],
+            [
+              12501355,
+              5,
+              "hook_call",
+              "d39b68e04df5e42c5a66cadab589d1376249770fb40a78399f54535a7a22de25"
+            ],
+            [
+              20277168,
+              7,
+              "hook_sdl_thunk",
+              "d6dfed7b8b81b638591e0ea3150a817654bc293a0f67eb9e2730ab2c554254b5"
+            ]
+          ]
+        },
+        "qh400-helicopter": {
+          "dll_sha256": "a4587f4b224a788564e7d4d84b75710c5d8ad813770678d09d91bcf0d3d40149",
+          "sites": [
+            [
+              4590974,
+              5,
+              "hook_call",
+              "1c00e73f7d01460ba5e7f53cf67c622e465b87b43d409d118823655bda81795f"
+            ],
+            [
+              5534176,
+              5,
+              "hook_call",
+              "4d437ddd0d5052b5aee3e328a466cb483867390989998ced5b34b12ce771bcc4"
+            ],
+            [
+              5547001,
+              5,
+              "hook_call",
+              "4d437ddd0d5052b5aee3e328a466cb483867390989998ced5b34b12ce771bcc4"
+            ],
+            [
+              9050345,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9151528,
+              5,
+              "hook_call",
+              "9f8e8523d17ded353ff9e7debd8610e24b91985a0387126d5aafdd9732582768"
+            ],
+            [
+              9171990,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9582755,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9677104,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              12468196,
+              1,
+              "patch_bytes",
+              "47dc540c94ceb704a23875c11273e16bb0b8a87aed84de911f2133568115f254"
+            ],
+            [
+              12606660,
+              5,
+              "hook_call",
+              "f2dfb6e06248d5ccdf14e79190876f7fb1d6680f5cbbcd6cc06cd11a6b4f364a"
+            ],
+            [
+              12615020,
+              5,
+              "hook_call",
+              "e4277ac3dd70ab155f9bf4696b0edb0e8b5e8c206581bf38ec4092969b8588e6"
+            ],
+            [
+              12616717,
+              5,
+              "hook_call",
+              "e4277ac3dd70ab155f9bf4696b0edb0e8b5e8c206581bf38ec4092969b8588e6"
+            ],
+            [
+              13146477,
+              5,
+              "hook_call",
+              "4d437ddd0d5052b5aee3e328a466cb483867390989998ced5b34b12ce771bcc4"
+            ],
+            [
+              13146551,
+              5,
+              "hook_call",
+              "7e2e8f73940d2a7e0e0be74c80e0d2e0ece6e1233e801ebaa00939a4fde7c1ee"
+            ],
+            [
+              14087694,
+              5,
+              "hook_call",
+              "f993598736a8b9292b31671a5e4af12be591434a20066355efe4140a984755d7"
+            ],
+            [
+              14088079,
+              5,
+              "hook_call",
+              "f993598736a8b9292b31671a5e4af12be591434a20066355efe4140a984755d7"
+            ],
+            [
+              14088317,
+              5,
+              "hook_call",
+              "f993598736a8b9292b31671a5e4af12be591434a20066355efe4140a984755d7"
+            ],
+            [
+              14094004,
+              5,
+              "hook_call",
+              "f993598736a8b9292b31671a5e4af12be591434a20066355efe4140a984755d7"
+            ],
+            [
+              14187996,
+              5,
+              "hook_call",
+              "cf0d69eb01f0dc2f42ee57eddd3338951d78943d102958faa879520bbc1a1fb0"
+            ],
+            [
+              14204188,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14205372,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14213097,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14213119,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14217287,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14217310,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14240538,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14243015,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14259632,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              17879359,
+              5,
+              "hook_call",
+              "2dfb72b1ceba3906ba21728e253b0ab319666cc94db8e8a407a6845398f33c9b"
+            ],
+            [
+              17879367,
+              5,
+              "hook_call",
+              "d7bb9fcc71086914a70309908f0a7c69a978fe569f377a2c9d428163e7494d8b"
+            ],
+            [
+              17879848,
+              5,
+              "hook_call",
+              "2d04d33a7e42af7d083d91842e0fd4216ae990138cbd6bef95bc3dbd01bc4245"
+            ],
+            [
+              17883904,
+              5,
+              "hook_call",
+              "7a49371922401dd463fe0fb13965c3a911fccefb6305b2f906eed6baba24c10c"
+            ],
+            [
+              18804850,
+              5,
+              "hook_call",
+              "6b3e49a0bfda3d83534cc22caba09f07fb3a9f2eb9cf56a06927f827a9d8c670"
+            ],
+            [
+              18805247,
+              5,
+              "hook_call",
+              "6088aac449b099032fbbfbc854e69eee21ad5dfbccdc008f95fb75e9c191e01d"
+            ],
+            [
+              18806244,
+              5,
+              "hook_call",
+              "e1343c604bd0053223c52f6b7652c1a013f9c91b2ae80413241785ba98ad223c"
+            ],
+            [
+              18830733,
+              5,
+              "hook_call",
+              "34b5e0774757a1c0a0bc3ad157deff146eb5a593a0814e42ab7242aed811e37e"
+            ],
+            [
+              18870173,
+              5,
+              "hook_call",
+              "657d6d025a2d1ac80f31323e6c30186d24af1de6c83257cf40b6f43246785be4"
+            ],
+            [
+              18871856,
+              5,
+              "hook_call",
+              "6a9a69effc18e338b833a691dec0ccdd84efacdccfe7827dea42252d7f1c1a3f"
+            ],
+            [
+              18922198,
+              5,
+              "hook_call",
+              "ae58fb2bb8992d899c50b624a8564516e1f345573f4d7c76ab66b53fa824bc4d"
+            ],
+            [
+              20277168,
+              7,
+              "hook_sdl_thunk",
+              "d6dfed7b8b81b638591e0ea3150a817654bc293a0f67eb9e2730ab2c554254b5"
+            ],
+            [
+              20281504,
+              7,
+              "hook_sdl_thunk",
+              "fab8cd797ec8bb17f2dc9dab8fd103f9950a551c32b7ad1cc5bcd0b57f72681e"
+            ],
+            [
+              20286000,
+              7,
+              "hook_sdl_thunk",
+              "4194f8b528052d2a91bd6d00a982f610086121c198a761f4389fa281c8b8f366"
+            ]
+          ]
+        },
+        "resolution-picker": {
+          "dll_sha256": "128e5c0169e4b060379019e261c6a6d71fcde27eb198793d0422e4011c4aab06",
+          "sites": [
+            [
+              11338367,
+              5,
+              "hook_call",
+              "ffbb790b6642ab93a03a190b2359e6e5da32e46fdf494b2520d393b9ddc8dee9"
+            ]
+          ]
+        },
+        "ridge10-glider": {
+          "dll_sha256": "595c90bfc21822035acca62dde2525cc1662affb0b136f20863c25c91f9dcd52",
+          "sites": [
+            [
+              5534176,
+              5,
+              "hook_call",
+              "4d437ddd0d5052b5aee3e328a466cb483867390989998ced5b34b12ce771bcc4"
+            ],
+            [
+              5547001,
+              5,
+              "hook_call",
+              "4d437ddd0d5052b5aee3e328a466cb483867390989998ced5b34b12ce771bcc4"
+            ],
+            [
+              9050345,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9151528,
+              5,
+              "hook_call",
+              "9f8e8523d17ded353ff9e7debd8610e24b91985a0387126d5aafdd9732582768"
+            ],
+            [
+              9171990,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9582755,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9677104,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              11927327,
+              5,
+              "hook_call",
+              "3492e54d0a3075e9d0a36705335dca3c146e6381f3e1ed87677f47fba8ccfccc"
+            ],
+            [
+              11933284,
+              5,
+              "hook_call",
+              "3492e54d0a3075e9d0a36705335dca3c146e6381f3e1ed87677f47fba8ccfccc"
+            ],
+            [
+              11966928,
+              5,
+              "hook_call",
+              "3492e54d0a3075e9d0a36705335dca3c146e6381f3e1ed87677f47fba8ccfccc"
+            ],
+            [
+              11970458,
+              5,
+              "hook_call",
+              "3492e54d0a3075e9d0a36705335dca3c146e6381f3e1ed87677f47fba8ccfccc"
+            ],
+            [
+              12013443,
+              5,
+              "hook_call",
+              "bbdffed03459c3929f9d1c22d7f0e35de4c23ef07f5c04400922ff9622c97be7"
+            ],
+            [
+              12013553,
+              5,
+              "hook_call",
+              "bbdffed03459c3929f9d1c22d7f0e35de4c23ef07f5c04400922ff9622c97be7"
+            ],
+            [
+              12468196,
+              1,
+              "patch_bytes",
+              "47dc540c94ceb704a23875c11273e16bb0b8a87aed84de911f2133568115f254"
+            ],
+            [
+              12606660,
+              5,
+              "hook_call",
+              "f2dfb6e06248d5ccdf14e79190876f7fb1d6680f5cbbcd6cc06cd11a6b4f364a"
+            ],
+            [
+              13146477,
+              5,
+              "hook_call",
+              "4d437ddd0d5052b5aee3e328a466cb483867390989998ced5b34b12ce771bcc4"
+            ],
+            [
+              13146551,
+              5,
+              "hook_call",
+              "7e2e8f73940d2a7e0e0be74c80e0d2e0ece6e1233e801ebaa00939a4fde7c1ee"
+            ],
+            [
+              17879359,
+              5,
+              "hook_call",
+              "2dfb72b1ceba3906ba21728e253b0ab319666cc94db8e8a407a6845398f33c9b"
+            ],
+            [
+              17879367,
+              5,
+              "hook_call",
+              "d7bb9fcc71086914a70309908f0a7c69a978fe569f377a2c9d428163e7494d8b"
+            ],
+            [
+              17879848,
+              5,
+              "hook_call",
+              "2d04d33a7e42af7d083d91842e0fd4216ae990138cbd6bef95bc3dbd01bc4245"
+            ],
+            [
+              17883904,
+              5,
+              "hook_call",
+              "7a49371922401dd463fe0fb13965c3a911fccefb6305b2f906eed6baba24c10c"
+            ],
+            [
+              20277168,
+              7,
+              "hook_sdl_thunk",
+              "d6dfed7b8b81b638591e0ea3150a817654bc293a0f67eb9e2730ab2c554254b5"
+            ],
+            [
+              20286000,
+              7,
+              "hook_sdl_thunk",
+              "4194f8b528052d2a91bd6d00a982f610086121c198a761f4389fa281c8b8f366"
+            ]
+          ]
+        },
+        "s70-skidsteer": {
+          "dll_sha256": "808ac2a891ecf2a5f3685eb050c1ff5e7fc46376aa42fae98f5a9eb6def78930",
+          "sites": []
+        },
+        "tx240-trencher": {
+          "dll_sha256": "088a77df306f3b4d193eebc820afe7707b6368aaeaee897253d06039fdc48a6f",
+          "sites": []
+        },
+        "vehicle-framework": {
+          "dll_sha256": "9296b9e7cc8f526b212096ecc4525f473e514c832c3d6f87bc0ecdfec952e9d1",
+          "sites": [
+            [
+              4590974,
+              5,
+              "hook_call",
+              "1c00e73f7d01460ba5e7f53cf67c622e465b87b43d409d118823655bda81795f"
+            ],
+            [
+              5534176,
+              5,
+              "hook_call",
+              "4d437ddd0d5052b5aee3e328a466cb483867390989998ced5b34b12ce771bcc4"
+            ],
+            [
+              5547001,
+              5,
+              "hook_call",
+              "4d437ddd0d5052b5aee3e328a466cb483867390989998ced5b34b12ce771bcc4"
+            ],
+            [
+              9050345,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9151528,
+              5,
+              "hook_call",
+              "9f8e8523d17ded353ff9e7debd8610e24b91985a0387126d5aafdd9732582768"
+            ],
+            [
+              9171990,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9195693,
+              5,
+              "hook_call",
+              "872890059a07a6fb5b02e16aeda43e5be0fbfd0489079e8e64580ed9b22f225e"
+            ],
+            [
+              9582755,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9677104,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              11927327,
+              5,
+              "hook_call",
+              "3492e54d0a3075e9d0a36705335dca3c146e6381f3e1ed87677f47fba8ccfccc"
+            ],
+            [
+              11933284,
+              5,
+              "hook_call",
+              "3492e54d0a3075e9d0a36705335dca3c146e6381f3e1ed87677f47fba8ccfccc"
+            ],
+            [
+              11966928,
+              5,
+              "hook_call",
+              "3492e54d0a3075e9d0a36705335dca3c146e6381f3e1ed87677f47fba8ccfccc"
+            ],
+            [
+              11970458,
+              5,
+              "hook_call",
+              "3492e54d0a3075e9d0a36705335dca3c146e6381f3e1ed87677f47fba8ccfccc"
+            ],
+            [
+              12013443,
+              5,
+              "hook_call",
+              "bbdffed03459c3929f9d1c22d7f0e35de4c23ef07f5c04400922ff9622c97be7"
+            ],
+            [
+              12013553,
+              5,
+              "hook_call",
+              "bbdffed03459c3929f9d1c22d7f0e35de4c23ef07f5c04400922ff9622c97be7"
+            ],
+            [
+              12468196,
+              1,
+              "patch_bytes",
+              "47dc540c94ceb704a23875c11273e16bb0b8a87aed84de911f2133568115f254"
+            ],
+            [
+              12597037,
+              5,
+              "hook_call",
+              "ec80f386a0e316d35047df099fd2204ff902770461b3fc17a0a1de64e2c91ccc"
+            ],
+            [
+              12606660,
+              5,
+              "hook_call",
+              "f2dfb6e06248d5ccdf14e79190876f7fb1d6680f5cbbcd6cc06cd11a6b4f364a"
+            ],
+            [
+              12615020,
+              5,
+              "hook_call",
+              "e4277ac3dd70ab155f9bf4696b0edb0e8b5e8c206581bf38ec4092969b8588e6"
+            ],
+            [
+              12616717,
+              5,
+              "hook_call",
+              "e4277ac3dd70ab155f9bf4696b0edb0e8b5e8c206581bf38ec4092969b8588e6"
+            ],
+            [
+              13146477,
+              5,
+              "hook_call",
+              "4d437ddd0d5052b5aee3e328a466cb483867390989998ced5b34b12ce771bcc4"
+            ],
+            [
+              13146551,
+              5,
+              "hook_call",
+              "7e2e8f73940d2a7e0e0be74c80e0d2e0ece6e1233e801ebaa00939a4fde7c1ee"
+            ],
+            [
+              14087694,
+              5,
+              "hook_call",
+              "f993598736a8b9292b31671a5e4af12be591434a20066355efe4140a984755d7"
+            ],
+            [
+              14088079,
+              5,
+              "hook_call",
+              "f993598736a8b9292b31671a5e4af12be591434a20066355efe4140a984755d7"
+            ],
+            [
+              14088317,
+              5,
+              "hook_call",
+              "f993598736a8b9292b31671a5e4af12be591434a20066355efe4140a984755d7"
+            ],
+            [
+              14094004,
+              5,
+              "hook_call",
+              "f993598736a8b9292b31671a5e4af12be591434a20066355efe4140a984755d7"
+            ],
+            [
+              14187996,
+              5,
+              "hook_call",
+              "cf0d69eb01f0dc2f42ee57eddd3338951d78943d102958faa879520bbc1a1fb0"
+            ],
+            [
+              14204188,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14205372,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14213097,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14213119,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14217287,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14217310,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14240538,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14243015,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              14259632,
+              5,
+              "hook_call",
+              "8f53dcef4c1e29e5e999ea76927874192b5083cdd7b20a3af9359141fe56afd8"
+            ],
+            [
+              17879359,
+              5,
+              "hook_call",
+              "2dfb72b1ceba3906ba21728e253b0ab319666cc94db8e8a407a6845398f33c9b"
+            ],
+            [
+              17879367,
+              5,
+              "hook_call",
+              "d7bb9fcc71086914a70309908f0a7c69a978fe569f377a2c9d428163e7494d8b"
+            ],
+            [
+              17879848,
+              5,
+              "hook_call",
+              "2d04d33a7e42af7d083d91842e0fd4216ae990138cbd6bef95bc3dbd01bc4245"
+            ],
+            [
+              17883904,
+              5,
+              "hook_call",
+              "7a49371922401dd463fe0fb13965c3a911fccefb6305b2f906eed6baba24c10c"
+            ],
+            [
+              17892743,
+              5,
+              "hook_call",
+              "81c31006e7fde5a0d568f1beb2c1ba12b74f59f16a18158338c31ec2fa9375cb"
+            ],
+            [
+              18804850,
+              5,
+              "hook_call",
+              "6b3e49a0bfda3d83534cc22caba09f07fb3a9f2eb9cf56a06927f827a9d8c670"
+            ],
+            [
+              18805247,
+              5,
+              "hook_call",
+              "6088aac449b099032fbbfbc854e69eee21ad5dfbccdc008f95fb75e9c191e01d"
+            ],
+            [
+              18806244,
+              5,
+              "hook_call",
+              "e1343c604bd0053223c52f6b7652c1a013f9c91b2ae80413241785ba98ad223c"
+            ],
+            [
+              18830733,
+              5,
+              "hook_call",
+              "34b5e0774757a1c0a0bc3ad157deff146eb5a593a0814e42ab7242aed811e37e"
+            ],
+            [
+              18870173,
+              5,
+              "hook_call",
+              "657d6d025a2d1ac80f31323e6c30186d24af1de6c83257cf40b6f43246785be4"
+            ],
+            [
+              18871856,
+              5,
+              "hook_call",
+              "6a9a69effc18e338b833a691dec0ccdd84efacdccfe7827dea42252d7f1c1a3f"
+            ],
+            [
+              18922198,
+              5,
+              "hook_call",
+              "ae58fb2bb8992d899c50b624a8564516e1f345573f4d7c76ab66b53fa824bc4d"
+            ],
+            [
+              19460384,
+              5,
+              "hook_call",
+              "c559a557a1204edac96fcfce0641df94dea3f12ade44e3c5d13a5325c32c7090"
+            ],
+            [
+              20277168,
+              7,
+              "hook_sdl_thunk",
+              "d6dfed7b8b81b638591e0ea3150a817654bc293a0f67eb9e2730ab2c554254b5"
+            ],
+            [
+              20281504,
+              7,
+              "hook_sdl_thunk",
+              "fab8cd797ec8bb17f2dc9dab8fd103f9950a551c32b7ad1cc5bcd0b57f72681e"
+            ],
+            [
+              20286000,
+              7,
+              "hook_sdl_thunk",
+              "4194f8b528052d2a91bd6d00a982f610086121c198a761f4389fa281c8b8f366"
+            ]
+          ]
+        },
+        "vehicle-optimization": {
+          "dll_sha256": "92ccdd1ebbfb0041f20796bc031d1a33b9509ee08167e13a1cbae6ac8db835a3",
+          "sites": [
+            [
+              8944682,
+              5,
+              "hook_call",
+              "150f105c963faa02202f1532a2ec8c74f292560e3fe39f60379d859e63fb12b8"
+            ],
+            [
+              12380654,
+              5,
+              "hook_call",
+              "418e5a0d84d14b75dc00a9bef09ecfb1a569dc6170d979b0976dc6a5b38ad8fc"
+            ],
+            [
+              12500885,
+              5,
+              "hook_call",
+              "e4277ac3dd70ab155f9bf4696b0edb0e8b5e8c206581bf38ec4092969b8588e6"
+            ],
+            [
+              12612216,
+              5,
+              "hook_call",
+              "e4277ac3dd70ab155f9bf4696b0edb0e8b5e8c206581bf38ec4092969b8588e6"
+            ],
+            [
+              12615020,
+              5,
+              "hook_call",
+              "e4277ac3dd70ab155f9bf4696b0edb0e8b5e8c206581bf38ec4092969b8588e6"
+            ],
+            [
+              15166786,
+              5,
+              "hook_call",
+              "150f105c963faa02202f1532a2ec8c74f292560e3fe39f60379d859e63fb12b8"
+            ],
+            [
+              15435105,
+              5,
+              "hook_call",
+              "354eb9a9d82539002ba673b8a0dc494633e1c4c457e1c3cdeeee750b26b63ce4"
+            ],
+            [
+              15435145,
+              5,
+              "hook_call",
+              "150f105c963faa02202f1532a2ec8c74f292560e3fe39f60379d859e63fb12b8"
+            ],
+            [
+              19813479,
+              5,
+              "hook_call",
+              "c519e3ac54c728e697bcbfd2509a94ce65789fa3009946ba9d4abece017c0ebf"
+            ],
+            [
+              19813789,
+              5,
+              "hook_call",
+              "c519e3ac54c728e697bcbfd2509a94ce65789fa3009946ba9d4abece017c0ebf"
+            ],
+            [
+              20275488,
+              7,
+              "hook_sdl_thunk",
+              "bb09e5a1f10c202367871b79f0ab4b6b5fb56c6d72b8d1afd61aa02c1d7d8a6b"
+            ],
+            [
+              20275648,
+              7,
+              "hook_sdl_thunk",
+              "7199fdf0d51c62b811afe31baeb9c965584324332174e30380707548ad160f26"
+            ],
+            [
+              20275680,
+              7,
+              "hook_sdl_thunk",
+              "bc07301818cce042c4d7b41281f7d99d78060f101ca1d7ee1c8ca2ecafc5cf2e"
+            ],
+            [
+              20276560,
+              7,
+              "hook_sdl_thunk",
+              "3192905a24e1c1cb037acf3318d87f9727a9bcdd6e29a5ab65eecd554a88663e"
+            ],
+            [
+              20276592,
+              7,
+              "hook_sdl_thunk",
+              "1da348af7199a01f375f99fbfb29fc00259a22de1bc2a9cd625ef2789c8cf6dd"
+            ],
+            [
+              20277168,
+              7,
+              "hook_sdl_thunk",
+              "d6dfed7b8b81b638591e0ea3150a817654bc293a0f67eb9e2730ab2c554254b5"
+            ],
+            [
+              20286592,
+              7,
+              "hook_sdl_thunk",
+              "dcd0c734461f17c7bb8d83a79aeb0976faa27342bc0071679fa39a6d72458ec0"
+            ],
+            [
+              20286640,
+              7,
+              "hook_sdl_thunk",
+              "401e072d8fc38f0308b5494a2e42818394b5b0b9d0c88a117078ffd4739179a8"
+            ],
+            [
+              20286672,
+              7,
+              "hook_sdl_thunk",
+              "269cddd2828c32d9507fe7d5694fe7b7947eb0120498bfa285d97d28db57dac6"
+            ]
+          ]
+        },
+        "visual-overhaul": {
+          "dll_sha256": "90a1f9d42de763ebbbaee2f854233b27fba5f72af63c36bbe794fcf6a7296781",
+          "sites": [
+            [
+              9050345,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9171990,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9582755,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              9677104,
+              5,
+              "hook_call",
+              "15a530be965f7da752af69618cc866f8f93f466707a14c8ffb21355cde1a4013"
+            ],
+            [
+              12380654,
+              5,
+              "hook_call",
+              "418e5a0d84d14b75dc00a9bef09ecfb1a569dc6170d979b0976dc6a5b38ad8fc"
+            ],
+            [
+              12380692,
+              5,
+              "hook_call",
+              "418e5a0d84d14b75dc00a9bef09ecfb1a569dc6170d979b0976dc6a5b38ad8fc"
+            ],
+            [
+              12606660,
+              5,
+              "hook_call",
+              "f2dfb6e06248d5ccdf14e79190876f7fb1d6680f5cbbcd6cc06cd11a6b4f364a"
+            ],
+            [
+              19813479,
+              5,
+              "hook_call",
+              "c519e3ac54c728e697bcbfd2509a94ce65789fa3009946ba9d4abece017c0ebf"
+            ],
+            [
+              19813789,
+              5,
+              "hook_call",
+              "c519e3ac54c728e697bcbfd2509a94ce65789fa3009946ba9d4abece017c0ebf"
+            ],
+            [
+              20275488,
+              7,
+              "hook_sdl_thunk",
+              "bb09e5a1f10c202367871b79f0ab4b6b5fb56c6d72b8d1afd61aa02c1d7d8a6b"
+            ],
+            [
+              20275648,
+              7,
+              "hook_sdl_thunk",
+              "7199fdf0d51c62b811afe31baeb9c965584324332174e30380707548ad160f26"
+            ],
+            [
+              20275680,
+              7,
+              "hook_sdl_thunk",
+              "bc07301818cce042c4d7b41281f7d99d78060f101ca1d7ee1c8ca2ecafc5cf2e"
+            ],
+            [
+              20276560,
+              7,
+              "hook_sdl_thunk",
+              "3192905a24e1c1cb037acf3318d87f9727a9bcdd6e29a5ab65eecd554a88663e"
+            ],
+            [
+              20276592,
+              7,
+              "hook_sdl_thunk",
+              "1da348af7199a01f375f99fbfb29fc00259a22de1bc2a9cd625ef2789c8cf6dd"
+            ],
+            [
+              20277168,
+              7,
+              "hook_sdl_thunk",
+              "d6dfed7b8b81b638591e0ea3150a817654bc293a0f67eb9e2730ab2c554254b5"
+            ],
+            [
+              20277488,
+              7,
+              "hook_sdl_thunk",
+              "a966d58e60926ce6171f2759501d1fbb8d44ddb811c20614b99a1e3f3049d253"
+            ],
+            [
+              20277520,
+              7,
+              "hook_sdl_thunk",
+              "22456d847a3a3071505d813a3184d10b06209c3f3114d498f32b243a9dc09513"
+            ],
+            [
+              20277536,
+              7,
+              "hook_sdl_thunk",
+              "0df69ebc633af7374ac9af588ceb34527e55b9b2a24bab70b4204d0d41a74c5d"
+            ],
+            [
+              20286592,
+              7,
+              "hook_sdl_thunk",
+              "dcd0c734461f17c7bb8d83a79aeb0976faa27342bc0071679fa39a6d72458ec0"
+            ],
+            [
+              20286640,
+              7,
+              "hook_sdl_thunk",
+              "401e072d8fc38f0308b5494a2e42818394b5b0b9d0c88a117078ffd4739179a8"
+            ],
+            [
+              20286672,
+              7,
+              "hook_sdl_thunk",
+              "269cddd2828c32d9507fe7d5694fe7b7947eb0120498bfa285d97d28db57dac6"
+            ]
+          ]
+        }
+      }
+    },
     "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f": {
       "build_id": "27267753",
       "mods": {
         "<host>": {
-          "dll_sha256": "7e2ab23d4104cad9aecde3365711be162f46ef58aa139c94b02b4d500745d4c6",
+          "dll_sha256": "4338bdbbf162788db1092bb39aa3224225fbdc46f5a8f33c28f3fdb92d89632c",
           "sites": [
             [
               8718761,
@@ -8900,7 +11779,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "e1759c460eb9280b852ed55bca993a19254d5cd767308482b070883b2f8a9121",
+          "dll_sha256": "e0e1fa4004d104d5f8631fbd5d0f9d01dcfc5435557ee33d035a2ecd12667923",
           "sites": [
             [
               19392982,
@@ -8945,7 +11824,7 @@
           "sites": []
         },
         "core-optimizations": {
-          "dll_sha256": "cd03d7f36b1f36996a22ac8ad0ce7f60bacecbbcc3216b5a29640aa12757ccfd",
+          "dll_sha256": "b50ef4186726015a9e89db29842cdf80ded81c8d76ab0b53f856cd85bc7a129f",
           "sites": [
             [
               4304766,
@@ -9196,7 +12075,7 @@
           ]
         },
         "dlss": {
-          "dll_sha256": "e7d2edfff10e9b4b4ad3e98157b3e4e76f3fce5e374f5a11ce687912ffbb3683",
+          "dll_sha256": "f32204ca12f1be333e7fbfafa0a52b1c664c35234436171ab171620bd919e18f",
           "sites": [
             [
               8668973,
@@ -9453,7 +12332,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "3b1fdbb402d34a393fbe17891f506f2777e41548b90b9ca78015c4735eb5d9f3",
+          "dll_sha256": "6ffbcfc9e48885d7368e3e83a2c7c667f4faf0cf9d2ab39f51c05bf7f9a268f5",
           "sites": [
             [
               8820342,
@@ -9512,7 +12391,7 @@
           ]
         },
         "flowing-water": {
-          "dll_sha256": "686e74a0662ff58e09fdf16fb18d569925306b595702bd8b3b08330a54fcef6f",
+          "dll_sha256": "4ce25f7168515019e92ad87f90faa85e8fb242b9ddb2a77406cd8c97fd36f81f",
           "sites": [
             [
               19494375,
@@ -9571,7 +12450,7 @@
           ]
         },
         "fsr": {
-          "dll_sha256": "01745eb88a0cd386506592dfc9bde78c8fde68507778b978e53325752a4ee4d7",
+          "dll_sha256": "844194116e6d66c44b3b47d54ff67c0fe63c5c660b292718b67456e9aef678d1",
           "sites": [
             [
               8668973,
@@ -9828,7 +12707,7 @@
           ]
         },
         "heavy-shaders": {
-          "dll_sha256": "0bf761232705cb6fbf11e9cce062ca91d357ea41e4bf49834892cae0b2a3a918",
+          "dll_sha256": "346e2f404b2eb49ae00c22433243acdcbf399bba31b671f036ab9e457e09efa9",
           "sites": [
             [
               8718761,
@@ -9941,7 +12820,7 @@
           ]
         },
         "ingame-control": {
-          "dll_sha256": "e7e70254d4f94dd6632380c6c4fd882e758caaf28f0b6a6b147197b6f7dd88db",
+          "dll_sha256": "8a0f05a76d4abd09bff5f39622d900f5427e61e08bc034ca0159659bdbb9836c",
           "sites": [
             [
               8718761,
@@ -9982,7 +12861,7 @@
           ]
         },
         "materials": {
-          "dll_sha256": "ae3a3a646d9922def72ba4b339f9284f18daf1086974e891b6e86019cdaf4d34",
+          "dll_sha256": "70b955908bf317aa78d0760ab207b42631e109589acbfa0f5d861e688b247247",
           "sites": [
             [
               8718761,
@@ -10071,7 +12950,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "dd266e068d12b2369ad26d9271551ba8fa8ca621a929850855067266104e8f6e",
+          "dll_sha256": "d92a22b3cc4fb73afc938874e39a886ec23700ded8618b25a4b196ef06547730",
           "sites": [
             [
               8293207,
@@ -10718,7 +13597,7 @@
           ]
         },
         "outlines": {
-          "dll_sha256": "c87576455a8e14f499fd81838c24bd6e65296950396ce07b9de067d42f319f97",
+          "dll_sha256": "4ca25b48b61d5a3ea99cd80ffd5e8bf68e2f0699ac1b3345b9df3dc875f04bfe",
           "sites": [
             [
               12163138,
@@ -10747,7 +13626,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "7b82813a41eb3489c9db6f39515cd3044723deaef5fbc6f52f364d24057a7d2a",
+          "dll_sha256": "a4587f4b224a788564e7d4d84b75710c5d8ad813770678d09d91bcf0d3d40149",
           "sites": [
             [
               4304766,
@@ -11004,7 +13883,7 @@
           ]
         },
         "resolution-picker": {
-          "dll_sha256": "e56ffca5592048f5ccb5275d56392098315506e9095df9744f6a4aad4b01f8aa",
+          "dll_sha256": "128e5c0169e4b060379019e261c6a6d71fcde27eb198793d0422e4011c4aab06",
           "sites": [
             [
               11005375,
@@ -11015,7 +13894,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "6765f1175432b1c8c580b0f9bbefa865789b567ea7c44fd375506bd2450ea888",
+          "dll_sha256": "595c90bfc21822035acca62dde2525cc1662affb0b136f20863c25c91f9dcd52",
           "sites": [
             [
               5196192,
@@ -11166,7 +14045,7 @@
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "679b3847edcba448393dd1534e1c9167f6591f72eceb9228bf5e8f2a3c4837c0",
+          "dll_sha256": "9296b9e7cc8f526b212096ecc4525f473e514c832c3d6f87bc0ecdfec952e9d1",
           "sites": [
             [
               4304766,
@@ -11483,7 +14362,7 @@
           ]
         },
         "vehicle-optimization": {
-          "dll_sha256": "5d7037fb8c054144f26515597f3c4790c1a65e1854d251f473403b45f96720b1",
+          "dll_sha256": "92ccdd1ebbfb0041f20796bc031d1a33b9509ee08167e13a1cbae6ac8db835a3",
           "sites": [
             [
               8613162,
@@ -11602,7 +14481,7 @@
           ]
         },
         "visual-overhaul": {
-          "dll_sha256": "8e110887c2d5ec96679ccc61b28982522fa46f1496a3501e5fa0b24ce0c3092b",
+          "dll_sha256": "90a1f9d42de763ebbbaee2f854233b27fba5f72af63c36bbe794fcf6a7296781",
           "sites": [
             [
               8718761,
