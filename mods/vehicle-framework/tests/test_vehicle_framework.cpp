@@ -105,6 +105,98 @@ static bool material_fixture_readable(uintptr_t address, size_t bytes) {
     return g_material_heap.contains(address, bytes);
 }
 
+static void test_grain_palette_permit() {
+    using namespace dt_vf;
+    static struct {
+        const void* active_system = nullptr;
+        uint32_t count = 32u;
+        uint32_t registered_version = DT_GRAIN_PALETTE_ABI_VERSION;
+        uint32_t callback_calls = 0u;
+        bool present = true;
+        DtGrainPaletteService service{};
+    } fixture;
+    fixture.service = {
+        DT_GRAIN_PALETTE_ABI_VERSION,
+        sizeof(DtGrainPaletteService),
+        [](const void* system) -> uint32_t {
+            ++fixture.callback_calls;
+            return system == fixture.active_system ? fixture.count : 0u;
+        },
+    };
+    DtHostApi host{};
+    host.api_version = DT_HOST_API_VERSION;
+    host.struct_size = sizeof(DtHostApi);
+    host.query_service = [](const char* name, uint32_t minimum_version, uint32_t* version) -> const void* {
+        assert(std::strcmp(name, DT_GRAIN_PALETTE_SERVICE_NAME) == 0);
+        assert(minimum_version == DT_GRAIN_PALETTE_ABI_VERSION);
+        *version = fixture.registered_version;
+        return fixture.present ? &fixture.service : nullptr;
+    };
+
+    uint32_t first_system = 0u, second_system = 0u;
+    fixture.active_system = &first_system;
+    assert(active_grain_material_limit(nullptr, true, &first_system) == 16u);
+    assert(active_grain_material_limit(&host, false, &first_system) == 16u);
+    assert(active_grain_material_limit(&host, true, nullptr) == 16u);
+    host.struct_size = offsetof(DtHostApi, query_service);
+    assert(active_grain_material_limit(&host, true, &first_system) == 16u);
+    host.struct_size = sizeof(DtHostApi);
+    fixture.present = false;
+    assert(active_grain_material_limit(&host, true, &first_system) == 16u);
+    fixture.present = true;
+    fixture.registered_version = 2u;
+    assert(active_grain_material_limit(&host, true, &first_system) == 16u);
+    fixture.registered_version = DT_GRAIN_PALETTE_ABI_VERSION;
+    fixture.service.abi_version = 2u;
+    assert(active_grain_material_limit(&host, true, &first_system) == 16u);
+    fixture.service.abi_version = DT_GRAIN_PALETTE_ABI_VERSION;
+    fixture.service.struct_size = offsetof(DtGrainPaletteService, active_material_count);
+    assert(active_grain_material_limit(&host, true, &first_system) == 16u);
+    fixture.service.struct_size = sizeof(DtGrainPaletteService);
+    const auto callback = fixture.service.active_material_count;
+    fixture.service.active_material_count = nullptr;
+    assert(active_grain_material_limit(&host, true, &first_system) == 16u);
+    fixture.service.active_material_count = callback;
+    assert(fixture.callback_calls == 0u);
+
+    assert(active_grain_material_limit(&host, true, &second_system) == 16u);
+    for (const uint32_t invalid : {0u, 15u, 16u, 33u, UINT32_MAX}) {
+        fixture.count = invalid;
+        assert(active_grain_material_limit(&host, true, &first_system) == 16u);
+    }
+    fixture.count = 17u;
+    assert(active_grain_material_limit(&host, true, &first_system) == 17u);
+    fixture.count = 32u;
+    fixture.active_system = &second_system;
+    assert(active_grain_material_limit(&host, true, &first_system) == 16u);
+    const uint32_t expanded_limit = active_grain_material_limit(&host, true, &second_system);
+    assert(expanded_limit == 32u);
+
+    MaterialRowFixture rows[kGroundMaterialSlots]{};
+    rows[15].set_material("stock_soil", "soil", 100000.0f, 0u);
+    rows[16].set_material("extra_soil", "soil", 150000.0f, 0u);
+    rows[31].set_material("last_soil", "soil", 175000.0f, 0u);
+    const auto begin = reinterpret_cast<uintptr_t>(rows);
+    const auto end = begin + sizeof(rows);
+    const uintptr_t full_vector[] = {begin, end, end};
+    const uintptr_t low_vector[] = {begin, begin + sizeof(rows[0]) * 16u, end};
+    g_material_rows = {begin, sizeof(rows)};
+    const auto expanded = read_terrain_material_cuts(full_vector, material_fixture_readable, expanded_limit);
+    assert(expanded.count == 32u);
+    assert(expanded.pressure(15u) == 100000.0f);
+    assert(expanded.pressure(16u) == 150000.0f);
+    assert(expanded.pressure(31u) == 175000.0f);
+    assert(expanded.pressure(32u) == kProtectedTerrainCutPa);
+    const auto stock = read_terrain_material_cuts(low_vector, material_fixture_readable);
+    assert(stock.count == 16u && stock.pressure(15u) == 100000.0f);
+    assert(stock.pressure(16u) == kProtectedTerrainCutPa);
+    for (const uint32_t cap : {0u, 16u, 17u, 31u, 33u}) {
+        assert(read_terrain_material_cuts(full_vector, material_fixture_readable, cap).count == 0u);
+    }
+    g_material_rows.bytes = sizeof(rows) - 1u;
+    assert(read_terrain_material_cuts(full_vector, material_fixture_readable, expanded_limit).count == 0u);
+}
+
 static void test_active_terrain_material_rows() {
     using namespace dt_vf;
     MaterialRowFixture rows[16]{};
@@ -490,6 +582,7 @@ static void attach_mock_qh400(dt_vf::VehicleFrameworkWorld& w, ExtHeliMock& mock
 }
 
 int main() {
+    test_grain_palette_permit();
     test_active_terrain_material_rows();
     test_cut_matching_terrain_layers();
     test_occupied_vehicle_stow();

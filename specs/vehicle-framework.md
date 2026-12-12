@@ -56,7 +56,14 @@ grain hook forwards stock calls from other worlds unchanged.
 Fractional bucket cut volume and TX240 conveyor spoil stay separate by exact
 five-bit material ID. These transient amounts are outside the save and
 multiplayer formats. Stock loose-grain simulation supports up to 16 active
-materials. On Valley, check that an S70 digs snow and leaves asphalt, rock
+materials. On build 27290801 only, an optional
+[`dt.grain_palette` v1 service](../sdk/dt_grain_palette_api.h) can report a
+limit of 17–32 for the active world's grain system during one synchronous
+step. The framework checks both the service limit and the live material
+table before cutting or spawning. A missing or incompatible provider keeps
+the stock limit. The framework itself does not expand the stock simulator.
+
+On Valley, check that an S70 digs snow and leaves asphalt, rock
 and concrete. Check that a TX240 digs snow and duff, saws rock and quartz,
 and leaves pavement, including beside and below softer terrain.
 

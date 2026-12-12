@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dt_grain_palette_api.h"
+#include "dt_mod_api.h"
 #include "vf_math.h"
 
 namespace dt_vf {
@@ -9,17 +11,35 @@ constexpr uint32_t kStockTerrainMaterialCount = 16u;
 constexpr float kMaxDiggableSoilCutPa = 1000000.0f;
 constexpr float kProtectedTerrainCutPa = 8000000.0f;
 
+inline uint32_t active_grain_material_limit(
+    const DtHostApi* api, bool verified_build, const void* grain_system
+) {
+    if (!verified_build || !grain_system || !DT_HOST_HAS_FIELD(api, query_service) || !api->query_service)
+        return kStockTerrainMaterialCount;
+    uint32_t version = 0u;
+    const auto* service = static_cast<const DtGrainPaletteService*>(
+        api->query_service(DT_GRAIN_PALETTE_SERVICE_NAME, DT_GRAIN_PALETTE_ABI_VERSION, &version));
+    if (!service || version != DT_GRAIN_PALETTE_ABI_VERSION
+        || service->abi_version != DT_GRAIN_PALETTE_ABI_VERSION
+        || service->struct_size < sizeof(DtGrainPaletteService) || !service->active_material_count)
+        return kStockTerrainMaterialCount;
+
+    const uint32_t count = service->active_material_count(grain_system);
+    return count > kStockTerrainMaterialCount && count <= kGroundMaterialSlots ? count : kStockTerrainMaterialCount;
+}
+
 struct TerrainMaterialCutTable {
     uint32_t count = 0u;
-    float cut_pa[kStockTerrainMaterialCount]{};
+    float cut_pa[kGroundMaterialSlots]{};
 
     float pressure(uint32_t id) const {
-        return id < count && id < kStockTerrainMaterialCount ? cut_pa[id] : kProtectedTerrainCutPa;
+        return id < count && id < kGroundMaterialSlots ? cut_pa[id] : kProtectedTerrainCutPa;
     }
 };
 
 inline TerrainMaterialCutTable read_terrain_material_cuts(
-    const uintptr_t (&vector)[3], bool (*readable)(uintptr_t, size_t)
+    const uintptr_t (&vector)[3], bool (*readable)(uintptr_t, size_t),
+    uint32_t material_limit = kStockTerrainMaterialCount
 ) {
     constexpr size_t stride = 0x170u;
     constexpr size_t hard_offset = 0x40u;
@@ -29,8 +49,10 @@ inline TerrainMaterialCutTable read_terrain_material_cuts(
 
     const auto [begin, end, cap] = vector;
     if (!readable || !begin || begin % alignof(uintptr_t) != 0u || end <= begin || cap < end) return {};
+    if (material_limit < kStockTerrainMaterialCount || material_limit > kGroundMaterialSlots)
+        material_limit = kStockTerrainMaterialCount;
     const size_t bytes = end - begin;
-    if (bytes % stride != 0u || bytes > kStockTerrainMaterialCount * stride
+    if (bytes % stride != 0u || bytes > material_limit * stride
         || (cap - begin) % stride != 0u || !readable(begin, bytes)) return {};
 
     TerrainMaterialCutTable table{};

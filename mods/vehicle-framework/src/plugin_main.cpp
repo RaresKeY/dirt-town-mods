@@ -1563,19 +1563,32 @@ bool terrain_memory_readable(uintptr_t address, size_t size) {
 
 struct LiveTerrainCutScope {
     void* world;
+    void* grain_system;
     void* previous_edit;
     void* previous_query;
     dt_vf::TerrainMaterialCutTable cuts{};
+    uint32_t material_limit = 0u;
     bool material_rows_read = false;
 
     explicit LiveTerrainCutScope(void* live_world)
-        : world(live_world), previous_edit(g_vf.terrain_edit_ctx), previous_query(g_vf.terrain_mat_query_ctx) {
+        : world(live_world),
+          grain_system(live_world && g_build->off_world_grains
+              ? static_cast<uint8_t*>(live_world) + g_build->off_world_grains : nullptr),
+          previous_edit(g_vf.terrain_edit_ctx), previous_query(g_vf.terrain_mat_query_ctx) {
         g_vf.terrain_edit_ctx = this;
         g_vf.terrain_mat_query_ctx = this;
     }
     ~LiveTerrainCutScope() {
         g_vf.terrain_edit_ctx = previous_edit;
         g_vf.terrain_mat_query_ctx = previous_query;
+    }
+
+    uint32_t material_count_limit() {
+        if (world != g_active_world) return dt_vf::kStockTerrainMaterialCount;
+        if (material_limit == 0u) {
+            material_limit = dt_vf::active_grain_material_limit(g_api, g_build == &kBuild27290801, grain_system);
+        }
+        return material_limit;
     }
 
     const dt_vf::TerrainMaterialCutTable& materials() {
@@ -1585,7 +1598,7 @@ struct LiveTerrainCutScope {
             uintptr_t rows[3]{};
             if (terrain_memory_readable(field, sizeof(rows))) {
                 memcpy(rows, reinterpret_cast<const void*>(field), sizeof(rows));
-                cuts = dt_vf::read_terrain_material_cuts(rows, &terrain_memory_readable);
+                cuts = dt_vf::read_terrain_material_cuts(rows, &terrain_memory_readable, material_count_limit());
             }
         }
         return cuts;
@@ -2781,18 +2794,22 @@ bool live_terrain_mat_query_cb(double x, double z, uint32_t* out_mat_id, float* 
 }
 
 bool live_grain_spawn_cb(void* ctx, const float pos[3], const float vel[3], uint32_t mat_id) {
-    if (!ctx || mat_id >= dt_vf::kStockTerrainMaterialCount) return false;
+    auto* scope = static_cast<LiveTerrainCutScope*>(ctx);
+    if (!scope || scope->world != g_active_world || !scope->grain_system
+        || mat_id >= scope->materials().count)
+        return false;
+    void* const gs = scope->grain_system;
     if (g_grain_spawn_dedup) {
-        if (g_grain_spawn_dedup(ctx, pos, vel, mat_id) != 0u) return true;
+        if (g_grain_spawn_dedup(gs, pos, vel, mat_id) != 0u) return true;
         // On tight dedup spacing inside a filling bucket, stack cleanly upward by 1..2 grain diameters (0.105 m)
         float stacked[3] = {pos[0], pos[1], pos[2]};
         for (int lift = 1; lift <= 2; ++lift) {
             stacked[1] = pos[1] + static_cast<float>(lift) * 0.105f;
-            if (g_grain_spawn_dedup(ctx, stacked, vel, mat_id) != 0u) return true;
+            if (g_grain_spawn_dedup(gs, stacked, vel, mat_id) != 0u) return true;
         }
         return false;
     }
-    return g_grain_spawn_raw ? (g_grain_spawn_raw(ctx, pos, vel, mat_id) != 0u) : false;
+    return g_grain_spawn_raw ? (g_grain_spawn_raw(gs, pos, vel, mat_id) != 0u) : false;
 }
 
 void WIN_ABI hook_grain_set_tools(void* gs, DtRawVec<dt_vf::DtGrainTool>* tools_vec, DtRawVec<uint8_t>* flags_vec) {
@@ -2837,7 +2854,7 @@ void WIN_ABI hook_grain_set_tools(void* gs, DtRawVec<dt_vf::DtGrainTool>* tools_
     // 2. Run 7-point soil cutting & real 3D physical grain spawning into the hollow bucket cavity
     if (g_grain_spawn_dedup) {
         LiveTerrainCutScope cuts{world};
-        g_vf.step_all_soil_cutting_grains(live_terrain_cb, world, live_grain_spawn_cb, gs);
+        g_vf.step_all_soil_cutting_grains(live_terrain_cb, world, live_grain_spawn_cb, &cuts);
     }
 
     // 3. Reserve tail slots inside Dirt Town's hard 1024-tool GPU buffer for active VF vehicles.
