@@ -290,10 +290,12 @@ void dt_upload_skin_27267753();
 void dt_begin_tow_range();
 void dt_begin_tow_range_27184849();
 void dt_begin_tow_range_27267753();
+void dt_begin_tow_range_27314317();
 void dt_begin_tow_range_27290801();
 void dt_end_tow_range();
 void dt_end_tow_range_27184849();
 void dt_end_tow_range_27267753();
+void dt_end_tow_range_27314317();
 void dt_end_tow_range_27290801();
 void dt_create_sampler_hook();
 void dt_release_sampler_hook();
@@ -313,6 +315,7 @@ int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
 
 namespace {
 
+constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
@@ -376,6 +379,31 @@ struct TemporalBuildTable {
     uint32_t fxaa_pass_target;
     uint32_t screenshot_target;
     uint32_t screenshot_sites[6];
+};
+
+constexpr TemporalBuildTable kBuild27314317 = {
+    27314317u, -0x5C60, 0xDADE0u, -0x5AC0,
+    0xBDB860u, 0x1AB29F0u, 0x1A5C8E0u, 0x1A5C320u,
+    0xAC8110u, 0xACF400u, 0xAC93A0u, 0x2Cu, 0x1B82340u, 0x18E0F20u, 0xBC3290u,
+    0x12DA670u, 0x1276800u, 0x1273917u, 0xACD99Fu,
+    0xBC3221u, 0xBE3FE4u, 0xC07246u,
+    {0x48, 0x8d, 0x84, 0x24, 0x80, 0x03, 0x00, 0x00},
+    {0x48, 0x8b, 0x84, 0x24, 0x50, 0x00, 0x00, 0x00},
+    0xC05CC4u, 0xBEB570u,
+    0xC0346Du, {0x4c, 0x8b, 0xa3, 0x50, 0x90, 0x00, 0x00},
+    0x93A46Fu, 0x8B9D6Cu, 0x12E3410u,
+    0x1273684u, {0x8b, 0x43, 0x2c, 0x83, 0xf8, 0x4b},
+    0xACD948u, {0xe8, 0xa3, 0x50, 0xfe, 0x00},
+    0xAD07F1u, 0xAC97D3u,
+    {0x89562Du, 0x897A2Du, 0x897B1Du, 0x8E6E05u},
+    0xC07D6Cu, 0xC07278u,
+    {0xBDD589u, 0xBDF0E8u, 0xBDF376u},
+    {0xBE058Fu, 0xBE05AFu},
+    0xD74130u, 12u, {0x48, 0x69, 0x44, 0x24, 0x48, 0x20, 0x04, 0x00, 0x00, 0x48, 0x01, 0xd0, 0x00, 0x00, 0x00},
+    0xD74DE9u, {0x49, 0xb8, 0xe1, 0x83, 0x0f, 0x3e, 0xf8, 0xe0, 0x83, 0x0f},
+    0x60u, 0x16C20u, 0x16F60u, 0x16F78u, 0x16FE8u, 0x173C4u,
+    0xBEB78Au, 0xBEB2A0u,
+    0xBED6A0u, {0x8E6D19u, 0x9239FFu, 0x93CE93u, 0u, 0u, 0u},
 };
 
 constexpr TemporalBuildTable kBuild27290801 = {
@@ -498,7 +526,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_host_log = api->log;
 
     const TemporalBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27314317Sha)) {
+        tbl = &kBuild27314317;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
         tbl = &kBuild27290801;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
         tbl = &kBuild27267753;
@@ -507,12 +537,13 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, "dlss", "Unsupported Dirt Town build (requires Steam build 27290801, 27267753, 27184849, or 27140130); skipping DLSS");
+        api->log(DT_LOG_WARN, "dlss", "Unsupported Dirt Town build (requires Steam build 27314317, 27290801, 27267753, 27184849, or 27140130); skipping DLSS");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
+    const bool is_27314317 = tbl->build_id == 27314317u;
     const bool is_27290801 = tbl->build_id == 27290801u;
-    const bool uses_staging_layout = tbl->build_id == 27267753u || is_27290801;
+    const bool uses_staging_layout = tbl->build_id == 27267753u || is_27290801 || is_27314317;
     const bool is_27184849 = tbl->build_id == 27184849u;
 
     dt_off_renderer_tail = tbl->off_renderer_tail;
@@ -669,8 +700,11 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         void* fn_te = uses_staging_layout
             ? reinterpret_cast<void*>(&dt_end_tow_range_27267753)
             : (is_27184849 ? reinterpret_cast<void*>(&dt_end_tow_range_27184849) : reinterpret_cast<void*>(&dt_end_tow_range));
-        // This build moves the World draw range and simulation tick read by the tow hooks.
-        if (is_27290801) {
+        // The tow hooks read the World draw range and simulation tick at build-specific offsets.
+        if (is_27314317) {
+            fn_tb = reinterpret_cast<void*>(&dt_begin_tow_range_27314317);
+            fn_te = reinterpret_cast<void*>(&dt_end_tow_range_27314317);
+        } else if (is_27290801) {
             fn_tb = reinterpret_cast<void*>(&dt_begin_tow_range_27290801);
             fn_te = reinterpret_cast<void*>(&dt_end_tow_range_27290801);
         }

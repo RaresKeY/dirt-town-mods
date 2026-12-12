@@ -35,7 +35,7 @@ Never modifies `dirttown.exe` on disk and runs alongside Outline Toggle, Resolut
 
 ## Requirements
 
-1. Stock **Dirt Town** on Staging builds `27290801` or `27267753`, Public build `27184849`, or Legacy build `27140130`.
+1. Stock **Dirt Town** on Staging builds `27314317`, `27290801`, or `27267753`, Public build `27184849`, or Legacy build `27140130`.
 2. **Dirt Town Native Mod Loader (`v0.4.0+`)** providing the `version.dll` runtime plugin host.
 3. User-supplied **`nvngx_dlss.dll`** downloaded locally by you from [NVIDIA DLSS 310.9.16 Windows x64](https://github.com/NVIDIA/DLSS/tree/9981c6350dc5/lib/Windows_x86_64/rel) (place next to `dirttown.exe` or inside `mods/dlss/`):
    - Expected SHA-256: `d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e`
