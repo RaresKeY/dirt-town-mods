@@ -27,6 +27,7 @@ MOD_ID = "visual-overhaul"
 DLL_NAME = "visual_overhaul.dll"
 BUILD_ID = "27184849"
 KNOWN_EXE_SHAS = {
+    "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd": "27314317",
     "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1": "27290801",
     "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f": "27267753",
     "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140": "27184849",
@@ -122,7 +123,7 @@ def select_patches(patches_dir: Path, stock_shaders_dir: Path, build_id: str) ->
     for stem, variants in sorted(grouped.items()):
         stock_file = stock_shaders_dir / f"{stem}.dxil"
         if not stock_file.is_file():
-            if build_id != BUILD_ID and stem in OPTIONAL_LEGACY_SHADERS:
+            if build_id == "27140130" and stem in OPTIONAL_LEGACY_SHADERS:
                 continue
             raise FileNotFoundError(f"Missing stock shader: {stock_file}")
         chosen = variants.get(build_id) or variants.get(None) or next(iter(variants.values()))

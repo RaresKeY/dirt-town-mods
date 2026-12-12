@@ -1,7 +1,7 @@
 /* Dirt Town Heavy Shaders & Materials — Standalone Runtime Plugin (heavy_shaders.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 38).
- * Supports Steam App 5275590 Builds 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Pass A: On-the-fly CPU geometry analyzer hooked at UploadMeshToGPU (VB + IB) baking
@@ -115,6 +115,7 @@ using namespace dt_heavy;
 #endif
 
 constexpr char kTag[] = "heavy-shaders";
+constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
@@ -134,7 +135,7 @@ constexpr uint32_t kPageReadWrite = 0x04u;
 constexpr uint32_t kMemRelease = 0x8000u;
 constexpr uint32_t kWaitInfinite = 0xFFFFFFFFu;
 
-// Verified shared Renderer LookConfig & quality offsets (identical on Builds 27290801, 27267753, 27184849 & 27140130).
+// LookConfig and quality move together, independently of clods reach and the GPU context.
 constexpr uint32_t kOffRendererGrassNear = 0x598u;
 constexpr uint32_t kOffRendererGrassRadius = 0x5B8u;
 constexpr uint32_t kOffRendererTerrainLodScale = 0x780u;
@@ -433,6 +434,19 @@ struct HeavyBuildTable {
     uint32_t ui_end_combo;
     uint32_t ui_selectable;
     uint32_t ui_default_focus;
+    uint32_t renderer_look_delta;
+};
+
+constexpr HeavyBuildTable kBuild27314317 = {
+    0xBF3A80u, -0x5C60, 0xDADE0u, 0x60u,
+    0xACF400u, 0x28u, 0x93Cu,
+    0xBCE9EEu, 0xBCEA14u, 0x12E3810u,
+    0x12E5467u, 0x12E559Du, 0x12E4B10u,
+    0xC05CC4u, 0xBEB570u,
+    {0x8A18E9u, 0x8BF416u, 0x9238A3u, 0x93A930u}, 0x179C4F0u,
+    0x12DA670u, 0x1768FD0u, 0x1768FF0u, 0x1769B30u, 0x1276800u,
+    0x1769270u, 0x17FAB60u, 0x17FB1C0u, 0x180A050u, 0x176A4A0u,
+    0x8u,
 };
 
 constexpr HeavyBuildTable kBuild27290801 = {
@@ -444,6 +458,7 @@ constexpr HeavyBuildTable kBuild27290801 = {
     {0x889AE9u, 0x8A7616u, 0x90BA63u, 0x922AD0u}, 0x178DBF0u,
     0x12CBD70u, 0x175A6D0u, 0x175A6F0u, 0x175B230u, 0x1267F00u,
     0x175A970u, 0x17EC260u, 0x17EC8C0u, 0x17FB750u, 0x175BBA0u,
+    0u,
 };
 
 constexpr HeavyBuildTable kBuild27267753 = {
@@ -455,6 +470,7 @@ constexpr HeavyBuildTable kBuild27267753 = {
     {0x8509A9u, 0x86B476u, 0x8D22E3u, 0x8E9420u}, 0x174E670u,
     0x128C830u, 0x171B150u, 0x171B170u, 0x171BCB0u, 0x1225B40u,
     0x171B3F0u, 0x17ACCE0u, 0x17AD340u, 0x17BC1D0u, 0x171C620u,
+    0u,
 };
 
 constexpr HeavyBuildTable kBuild27184849 = {
@@ -466,6 +482,7 @@ constexpr HeavyBuildTable kBuild27184849 = {
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
     0x134D3B0u, 0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x12DDBA0u,
     0x17E2070u, 0x1873960u, 0x1873FC0u, 0x1882E50u, 0x17E32A0u,
+    0u,
 };
 
 constexpr HeavyBuildTable kBuild27140130 = {
@@ -477,6 +494,7 @@ constexpr HeavyBuildTable kBuild27140130 = {
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
     0x12DA670u, 0x176EA90u, 0x176EAB0u, 0x176F5F0u, 0x126B6E0u,
     0x176ED30u, 0x1800620u, 0x1800C80u, 0x180FB10u, 0x176FF60u,
+    0u,
 };
 
 struct SpinLock {
@@ -615,6 +633,7 @@ void* g_heavy_renderer = nullptr;
 uint32_t g_renderer_tail_delta = 0x48u;
 uint32_t g_off_settings_graphics = 0x28u;
 uint32_t g_off_renderer_clods_reach = 0x934u;
+uint32_t g_renderer_look_delta = 0u;
 using GetSettingsFn = void* (WIN_ABI *)();
 GetSettingsFn g_get_settings = nullptr;
 
@@ -902,7 +921,7 @@ uint32_t read_live_quality_and_look(const HeavyConfig& cfg, void* renderer, Look
     int32_t raw_q = 3;
     bool got_q = false;
     // Prefer live Settings->graphics when available so Title Screen Frame 0 respects Low/Medium
-    // immediately before gameplay renderFrame copies Settings->graphics into Renderer+0x870.
+    // immediately before gameplay renderFrame copies Settings->graphics into the renderer quality preset.
     if (g_get_settings) {
         if (const void* settings = g_get_settings()) {
             const auto* sbytes = static_cast<const unsigned char*>(settings);
@@ -912,16 +931,16 @@ uint32_t read_live_quality_and_look(const HeavyConfig& cfg, void* renderer, Look
     }
     if (!got_q && renderer) {
         const auto* rbytes = static_cast<const unsigned char*>(renderer);
-        raw_q = *reinterpret_cast<const int32_t*>(rbytes + kOffRendererQualityPreset);
+        raw_q = *reinterpret_cast<const int32_t*>(rbytes + g_renderer_look_delta + kOffRendererQualityPreset);
     }
     const uint32_t live_q = clamp_quality_preset(raw_q);
     const uint32_t eff_q = effective_quality_tier(cfg, live_q);
     if (renderer) {
         const auto* rbytes = static_cast<const unsigned char*>(renderer);
         LookDistances raw{};
-        raw.grass_near = *reinterpret_cast<const float*>(rbytes + kOffRendererGrassNear + eff_q * 4u);
-        raw.grass_radius = *reinterpret_cast<const float*>(rbytes + kOffRendererGrassRadius + eff_q * 4u);
-        raw.terrain_lod_scale = *reinterpret_cast<const float*>(rbytes + kOffRendererTerrainLodScale + eff_q * 4u);
+        raw.grass_near = *reinterpret_cast<const float*>(rbytes + g_renderer_look_delta + kOffRendererGrassNear + eff_q * 4u);
+        raw.grass_radius = *reinterpret_cast<const float*>(rbytes + g_renderer_look_delta + kOffRendererGrassRadius + eff_q * 4u);
+        raw.terrain_lod_scale = *reinterpret_cast<const float*>(rbytes + g_renderer_look_delta + kOffRendererTerrainLodScale + eff_q * 4u);
         raw.clods_reach = *reinterpret_cast<const float*>(rbytes + g_off_renderer_clods_reach + eff_q * 4u);
         out_look = sanitize_look_distances(raw, eff_q);
     } else {
@@ -3047,7 +3066,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const HeavyBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27314317Sha)) {
+        tbl = &kBuild27314317;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
         tbl = &kBuild27290801;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
         tbl = &kBuild27267753;
@@ -3064,6 +3085,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_renderer_tail_delta = tbl->renderer_tail_delta;
     g_off_settings_graphics = tbl->off_settings_graphics;
     g_off_renderer_clods_reach = tbl->off_renderer_clods_reach;
+    g_renderer_look_delta = tbl->renderer_look_delta;
     if (api->game_dir && api->game_dir[0] != '\0')
         str_copy(g_host_game_dir, sizeof(g_host_game_dir), api->game_dir);
     if (api->mod_dir && api->mod_dir[0] != '\0')

@@ -185,6 +185,7 @@ struct SdlGpuTextureSamplerBinding {
 };
 static_assert(sizeof(SdlGpuTextureSamplerBinding) == 16);
 
+constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
@@ -216,6 +217,19 @@ struct MaterialBuildTable {
     uint32_t imgui_render_sites[4];
     uint32_t imgui_render_target;
     uint32_t renderer_gpu_ctx_off;
+    uint32_t renderer_look_delta;
+};
+
+constexpr MaterialBuildTable kBuild27314317 = {
+    0xBF3A80u, -0x5C60, 0xDADE0u,
+    0xACF400u, 0x28u, 0x93Cu,
+    0x7468F0u, 0x12DA670u, 0x1768FD0u, 0x1768FF0u, 0x1769B30u, 0x1276800u,
+    0x1769270u, 0x17FAB60u, 0x17FB1C0u, 0x180A050u, 0x176A4A0u,
+    0x12E5467u, 0x12E559Du, 0x12E4B10u,
+    0xC05CC4u, 0xBEB570u,
+    {0x8A18E9u, 0x8BF416u, 0x9238A3u, 0x93A930u}, 0x179C4F0u,
+    0xB88u,
+    0x8u,
 };
 
 constexpr MaterialBuildTable kBuild27290801 = {
@@ -227,6 +241,7 @@ constexpr MaterialBuildTable kBuild27290801 = {
     0xBEDE84u, 0xBD3730u,
     {0x889AE9u, 0x8A7616u, 0x90BA63u, 0x922AD0u}, 0x178DBF0u,
     0xB88u,
+    0u,
 };
 
 constexpr MaterialBuildTable kBuild27267753 = {
@@ -238,6 +253,7 @@ constexpr MaterialBuildTable kBuild27267753 = {
     0xBB3EC4u, 0xB997B0u,
     {0x8509A9u, 0x86B476u, 0x8D22E3u, 0x8E9420u}, 0x174E670u,
     0xB88u,
+    0u,
 };
 
 constexpr MaterialBuildTable kBuild27184849 = {
@@ -249,6 +265,7 @@ constexpr MaterialBuildTable kBuild27184849 = {
     0xC2B051u, 0xC11570u,
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
     0xB70u,
+    0u,
 };
 
 constexpr MaterialBuildTable kBuild27140130 = {
@@ -260,11 +277,13 @@ constexpr MaterialBuildTable kBuild27140130 = {
     0xBE46F7u, 0xBCBC90u,
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
     0xB28u,
+    0u,
 };
 
 uint32_t g_renderer_gpu_ctx_off = 0xB70u;
 uint32_t g_off_settings_graphics = 0x28u;
 uint32_t g_off_renderer_clods_reach = 0x934u;
+uint32_t g_renderer_look_delta = 0u;
 constexpr uint32_t kOffRendererGrassNear = 0x598u;
 constexpr uint32_t kOffRendererGrassRadius = 0x5B8u;
 constexpr uint32_t kOffRendererTerrainLodScale = 0x780u;
@@ -522,16 +541,16 @@ uint32_t read_live_quality_and_look(QualityScalingMode qs, void* renderer, LookD
     }
     if (!got_q && renderer) {
         const auto* rbytes = static_cast<const unsigned char*>(renderer);
-        raw_q = *reinterpret_cast<const int32_t*>(rbytes + kOffRendererQualityPreset);
+        raw_q = *reinterpret_cast<const int32_t*>(rbytes + g_renderer_look_delta + kOffRendererQualityPreset);
     }
     const uint32_t live_q = clamp_quality_preset(raw_q);
     const uint32_t eff_q = effective_quality_tier(qs, live_q);
     if (renderer) {
         const auto* rbytes = static_cast<const unsigned char*>(renderer);
         LookDistances raw{};
-        raw.grass_near = *reinterpret_cast<const float*>(rbytes + kOffRendererGrassNear + eff_q * 4u);
-        raw.grass_radius = *reinterpret_cast<const float*>(rbytes + kOffRendererGrassRadius + eff_q * 4u);
-        raw.terrain_lod_scale = *reinterpret_cast<const float*>(rbytes + kOffRendererTerrainLodScale + eff_q * 4u);
+        raw.grass_near = *reinterpret_cast<const float*>(rbytes + g_renderer_look_delta + kOffRendererGrassNear + eff_q * 4u);
+        raw.grass_radius = *reinterpret_cast<const float*>(rbytes + g_renderer_look_delta + kOffRendererGrassRadius + eff_q * 4u);
+        raw.terrain_lod_scale = *reinterpret_cast<const float*>(rbytes + g_renderer_look_delta + kOffRendererTerrainLodScale + eff_q * 4u);
         raw.clods_reach = *reinterpret_cast<const float*>(rbytes + g_off_renderer_clods_reach + eff_q * 4u);
         out_look = sanitize_look_distances(raw, eff_q);
     } else {
@@ -1951,7 +1970,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         || api->struct_size < offsetof(DtHostApi, register_graphics_row) + sizeof(api->register_graphics_row))
         return DT_MOD_ERR_INVALID_ARG;
     const MaterialBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27314317Sha)) {
+        tbl = &kBuild27314317;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
         tbl = &kBuild27290801;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
         tbl = &kBuild27267753;
@@ -1966,6 +1987,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_renderer_gpu_ctx_off = tbl->renderer_gpu_ctx_off;
     g_off_settings_graphics = tbl->off_settings_graphics;
     g_off_renderer_clods_reach = tbl->off_renderer_clods_reach;
+    g_renderer_look_delta = tbl->renderer_look_delta;
 
     g_host_log = api->log;
     if (DT_HOST_HAS_FIELD(api, read_mod_choice) && api->read_mod_choice)
