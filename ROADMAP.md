@@ -127,6 +127,13 @@
   for tow/winch-attached machines, preserving immediate host-seat priority) and bounded
   15-tick `0x31` `line_pull` handoff carryover in `mods/multiplayer-optimizations/src/mp_chain_net_opt.{h,cpp}`
   Core Optimizations supplies the local tow-chain solver.
+- [ ] **Investigate co-op rejection at five players.** Two groups report
+  “The hosts game is modified. Could not join” when a fifth player joins.
+  One group reported matching mods and versions. The same player could
+  join as the fourth after someone left. Repeat that sequence, then have
+  the departing player rejoin as fifth. Compare host and joining client
+  diagnostic ZIPs across attempts to isolate whether rejection follows
+  the player count. Verify five players can stay connected and play.
 - **16-player co-op live multi-peer testing.** Verify live 9–16 player Steam
   co-op joins, full-session rejection, reconnect slot reuse, `0xF1` 16-bit P2P
   mesh sync, `0xF2` slot 8–15 bed deposits, and crew-wide digging with
