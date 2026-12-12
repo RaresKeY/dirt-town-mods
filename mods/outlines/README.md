@@ -37,7 +37,7 @@ Measured on an NVIDIA GeForce RTX 2080 Ti (`D3D12` 1 GHz hardware timestamps, he
 
 ## Requirements
 
-1. Stock **Dirt Town** on Staging builds `27290801` or `27267753`, Public build `27184849`, or Legacy build `27140130`.
+1. Stock **Dirt Town** on Staging builds `27314317`, `27290801`, or `27267753`, Public build `27184849`, or Legacy build `27140130`.
 2. **Dirt Town Native Mod Loader (`v0.4.0+`)** providing `version.dll`.
 3. **Linux / Steam Deck (Proton) only**: Set Steam Launch Options once to `WINEDLLOVERRIDES="version=n,b" %command%`.
 

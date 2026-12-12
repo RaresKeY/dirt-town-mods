@@ -12,7 +12,7 @@ Never modifies `dirttown.exe` on disk and composes cleanly alongside DLSS/FSR, O
 
 ## Requirements
 
-1. Stock **Dirt Town** on Staging builds `27290801` or `27267753`, Public build `27184849`, or Legacy build `27140130`.
+1. Stock **Dirt Town** on Staging builds `27314317`, `27290801`, or `27267753`, Public build `27184849`, or Legacy build `27140130`.
 2. **Dirt Town Native Mod Loader (`v0.4.0+`)** providing `version.dll`.
 3. **Linux / Steam Deck (Proton) only**: Set Steam Launch Options once to `WINEDLLOVERRIDES="version=n,b" %command%`.
 

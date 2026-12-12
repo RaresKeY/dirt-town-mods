@@ -1,7 +1,7 @@
 /* Dirt Town Engine Sounds Mod — Standalone Native Runtime Plugin (engine_sounds.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Supports Steam App 5275590 Builds 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Loads 12 original clean-room 48 kHz mono PCM16 engine WAV banks (204 WAVs + 5 shared
@@ -13,7 +13,7 @@
  *   3. Publishes versioned C service "dt.engine_sounds" v1 via DtHostApi::register_service so
  *      vehicle-framework and custom vehicle mods (Buggy, Skidsteer, Helicopter) attach live engines.
  *   4. Optional stock vehicle audio integration (Custom Only / Blend / Replace Stock) on Steam
- *      builds 27290801, 27267753, 27184849, & 27140130, controlled live in MOD SETTINGS and saved to settings.engine_sounds.toml.
+ *      builds 27314317, 27290801, 27267753, 27184849, & 27140130, controlled live in MOD SETTINGS and saved to settings.engine_sounds.toml.
  */
 
 #include "bank_worker.h"
@@ -101,6 +101,7 @@ using dt_eng_mod::SettingsField;
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
@@ -154,6 +155,23 @@ struct EngineSoundsBuildTable {
     uint32_t off_voice_running;
     uint32_t off_voice_cab_res_a;
     uint32_t off_voice_cab_res_b;
+};
+
+constexpr EngineSoundsBuildTable kBuild27314317 = {
+    0x8BA428u, 0x8A2720u,
+    0xC05CC4u, 0xBEB570u,
+    0xB24324u, 0x1359160u,
+    0xAED053u, 0xAE89D0u,
+    0xAE6110u, {0xAEA328u, 0xAEA59Fu, 0xAEA93Au},
+    0x18F14F0u, 0x18F1720u,
+    0x7468F0u, 0xACF400u, 0x14u, 0x1BCF430u,
+    -0x5C60, 0xDADE0u,
+    0x1276800u, 0x129C030u, 0x1768F00u,
+    0x1768FD0u, 0x1768FF0u, 0x1763BF0u,
+    0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B20u,
+    0xEFCCu, 0xEFD0u,
+    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu,
+    0x1A3Cu, 0x1A40u,
 };
 
 constexpr EngineSoundsBuildTable kBuild27290801 = {
@@ -1633,7 +1651,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
     g_api = api;
 
-    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27290801Sha)) {
+    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27314317Sha)) {
+        g_build = &kBuild27314317;
+    } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27290801Sha)) {
         g_build = &kBuild27290801;
     } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27267753Sha)) {
         g_build = &kBuild27267753;
@@ -1680,7 +1700,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
     g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27290801 || g_build == &kBuild27267753);
+        g_build == &kBuild27314317 || g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(g_build->ui_same_line));
     g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(g_build->ui_cursor));
     g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(g_build->ui_set_cursor));

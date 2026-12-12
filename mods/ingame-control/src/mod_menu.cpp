@@ -27,6 +27,7 @@ namespace {
 struct Point { float x, y; };
 
 constexpr char kPluginId[] = "ingame-control";
+constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
@@ -63,6 +64,16 @@ struct MenuBuildTable {
     uint32_t add_text;
     uint32_t calc_text_size;
     uint32_t dummy;
+};
+
+constexpr MenuBuildTable kBuild27314317 = {
+    0x179C4F0u, 0x1768F00u, 0x1233F69u,
+    {0x8A18E9u, 0x8BF416u, 0x9238A3u, 0x93A930u},
+    0x1208EE4u, 0x129AF60u,
+    0x21458A8u, 0x1768FD0u, 0x1769B30u, 0x1768FF0u, 0x1763BF0u,
+    0x1276800u, 0x129C030u, 0x1271E90u, 0x178A950u, 0x1797270u, 0x129A080u,
+    0x129AF40u, 0x12769B0u, 0x129CA90u, 0x1809760u, 0x1763A00u,
+    0x175FF20u, 0x1763B90u, 0x17C3020u, 0x17C2F10u, 0x17D8840u, 0x17604C0u, 0x17F92D0u,
 };
 
 constexpr MenuBuildTable kBuild27290801 = {
@@ -1240,7 +1251,10 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
 
     const MenuBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27314317Sha)) {
+        tbl = &kBuild27314317;
+        g_title_mods_label = "NATIVE MODS";
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
         tbl = &kBuild27290801;
         g_title_mods_label = "NATIVE MODS";
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
@@ -1285,7 +1299,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     font_size = resolve<decltype(font_size)>(api, tbl->font_size);
     draw_label = resolve<decltype(draw_label)>(api, tbl->draw_label);
     paper_button = DtPaperButton::resolve(api->resolve_rva(tbl->paper_button),
-        tbl == &kBuild27290801 || tbl == &kBuild27267753);
+        tbl == &kBuild27314317 || tbl == &kBuild27290801 || tbl == &kBuild27267753);
     modal_setup = resolve<decltype(modal_setup)>(api, tbl->modal_setup);
     begin_window = resolve<decltype(begin_window)>(api, tbl->begin_window);
     end_window = resolve<decltype(end_window)>(api, tbl->end_window);

@@ -2,7 +2,7 @@
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
  *
  * Clean-room freestanding Win64 C++20 DLL (kernel32.dll-only imports, dt_mod_init-only export):
- *   - Known builds (27290801, 27267753, 27184849 & 27140130): hooks Dirt Town's 6 central data.pack reader/query
+ *   - Known builds (27314317, 27290801, 27267753, 27184849 & 27140130): hooks Dirt Town's 6 central data.pack reader/query
  *     call sites (readEntry, findEntry x2, isDir x2, listDir) with full in-memory loose-file
  *     overrides, ordered overlay roots (dt_overlays/order.toml), full-.toml key-level merging
  *     (including multiline arrays/strings, subtables, and explicit deletions), in-memory
@@ -183,7 +183,18 @@ struct AssetOverlayProfile {
     uint32_t ui_font_size;
 };
 
+constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
+
+constexpr AssetOverlayProfile kOverlay27314317 = {
+    0x12CF629u, 0x12CAF70u,
+    0x12CC936u, 0x12CCAEEu, 0x12CAA90u,
+    0x12CC796u, 0x12CCBEBu, 0x12CABB0u,
+    0x12CE6A1u, 0x12CCC70u,
+    0x1BA5B40u, 0x1BA5AE0u,
+    0x1276800u, 0x129C030u, 0x1768F00u,
+    0x1768FD0u, 0x1768FF0u, 0x1763BF0u,
+};
 
 constexpr AssetOverlayProfile kOverlay27290801 = {
     0x12C0D29u, 0x12BC670u,
@@ -207,6 +218,8 @@ constexpr AssetOverlayProfile kOverlay27267753 = {
     0x171B150u, 0x171B170u, 0x1715D70u,
 };
 
+constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
+
 constexpr AssetOverlayProfile kOverlay27184849 = {
     0x1343229u, 0x133EB70u,
     0x1340536u, 0x13406EEu, 0x133E690u,
@@ -216,6 +229,8 @@ constexpr AssetOverlayProfile kOverlay27184849 = {
     0x12DDBA0u, 0x1308B90u, 0x17E1D00u,
     0x17E1DD0u, 0x17E1DF0u, 0x17DC9F0u,
 };
+
+constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
 
 constexpr AssetOverlayProfile kOverlay27140130 = {
     0x12D04E9u, 0x12CBE70u,
@@ -2173,15 +2188,18 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
     g_api = api;
 
-    if (str_eq(api->build_id, "27290801")
-        || (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)))
+    const bool has_sha = api->exe_sha256 && *api->exe_sha256;
+    if (has_sha && str_eq(api->exe_sha256, kBuild27314317Sha))
+        g_profile = &kOverlay27314317;
+    else if (str_eq(api->build_id, "27314317"))
+        return DT_MOD_ERR_UNSUPPORTED_BUILD;
+    else if (has_sha ? str_eq(api->exe_sha256, kBuild27290801Sha) : str_eq(api->build_id, "27290801"))
         g_profile = &kOverlay27290801;
-    else if (str_eq(api->build_id, "27267753")
-        || (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)))
+    else if (has_sha ? str_eq(api->exe_sha256, kBuild27267753Sha) : str_eq(api->build_id, "27267753"))
         g_profile = &kOverlay27267753;
-    else if (str_eq(api->build_id, "27184849"))
+    else if (has_sha ? str_eq(api->exe_sha256, kBuild27184849Sha) : str_eq(api->build_id, "27184849"))
         g_profile = &kOverlay27184849;
-    else if (str_eq(api->build_id, "27140130"))
+    else if (has_sha ? str_eq(api->exe_sha256, kBuild27140130Sha) : str_eq(api->build_id, "27140130"))
         g_profile = &kOverlay27140130;
     else
         g_profile = nullptr;
@@ -2214,7 +2232,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         g_game_delete = reinterpret_cast<GameOpDeleteFn>(api->resolve_rva(p.op_delete));
         g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(p.ui_draw_label));
         g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(p.ui_paper_button),
-            g_profile == &kOverlay27290801 || g_profile == &kOverlay27267753);
+            g_profile == &kOverlay27314317 || g_profile == &kOverlay27290801 || g_profile == &kOverlay27267753);
         g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(p.ui_same_line));
         g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(p.ui_cursor));
         g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(p.ui_set_cursor));
