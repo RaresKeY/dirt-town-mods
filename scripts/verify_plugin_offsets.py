@@ -123,24 +123,6 @@ AUDITED_MODS: tuple[str, ...] = (
     "ridge10-glider",
 )
 
-# Keep this list explicit. An executable pin does not confer support on other plugins.
-STAGING_27314317_MODS = (
-    "asset-overlay", "baja-buggy", "engine-sounds", "flowing-water", "ingame-control",
-    "outlines", "qh400-helicopter", "resolution-picker", "ridge10-glider",
-    "s70-skidsteer", "tx240-trencher", "vehicle-framework", "vehicle-optimization",
-)
-
-
-def audited_mods(build_id: str) -> tuple[str, ...]:
-    return STAGING_27314317_MODS if build_id == "27314317" else AUDITED_MODS
-
-
-def audited_stacks(build_id: str) -> dict[str, tuple[str, ...]]:
-    if build_id == "27314317":
-        return {"staging": STAGING_27314317_MODS}
-    return NON_CONFLICTING_STACKS
-
-
 NON_CONFLICTING_STACKS: dict[str, tuple[str, ...]] = {
     "dlss-full": tuple(m for m in AUDITED_MODS if m not in ("fsr", "heavy-shaders", "visual-overhaul")),
     "fsr-full": tuple(m for m in AUDITED_MODS if m not in ("dlss", "heavy-shaders", "visual-overhaul")),
@@ -361,7 +343,7 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
     all_profiles: dict[str, dict[str, object]] = {}
     parse_errors: list[str] = []
 
-    for mod in audited_mods(build_id):
+    for mod in AUDITED_MODS:
         mod_scalars: dict[str, int] = {}
         for hp in sorted((ROOT / "mods" / mod / "src").glob("*.h")):
             clean = _strip_comments(hp.read_text(encoding="utf-8", errors="ignore"))
@@ -426,6 +408,11 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
 
             def resolve_bytes(expr: str) -> bytes:
                 e = expr.strip()
+                selector = re.fullmatch(
+                    r"g_core_ctx\.build\s*==\s*GameBuild::Build(\d+)\s*\?\s*(\w+)\s*:\s*(\w+)", e,
+                )
+                if selector:
+                    e = selector[2] if build_id == selector[1] else selector[3]
                 if e.startswith("&"):
                     e = e[1:].strip()
                 if e.startswith(_PROF_PREFIXES):
@@ -557,7 +544,7 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
 
             # Also parse build-specific helper wrappers `install_jump_<build>(api, rva, exp, len, ...)`
             # (used in multiplayer-optimizations/src/mp_cap_16p.cpp for build-specific SteamID jumps).
-            if build_id in ("27184849", "27267753", "27290801"):
+            if build_id in ("27184849", "27267753", "27290801", "27314317"):
                 helper_name = f"install_jump_{build_id}"
                 for m in re.finditer(rf"\b{helper_name}\s*\(", clean):
                     argstr, _ = _extract_balanced(clean, m.end() - 1, "(", ")")
@@ -740,7 +727,7 @@ def verify_disassembly_struct_contracts(
     """Verify critical struct offsets & wire layouts directly in disassembly."""
     objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
     if not objdump:
-        return [], ["llvm-objdump/objdump not found; skipped disassembly struct-offset audit"]
+        return ["llvm-objdump/objdump required to verify struct offsets"], []
 
     def dis(rva: int, length: int) -> str:
         s = pe.image_base + rva
@@ -755,6 +742,13 @@ def verify_disassembly_struct_contracts(
     errors: list[str] = []
     passed: list[str] = []
 
+    cpu = profiles[f"kCpuSim{build_id}"]
+    terr = profiles[f"kMpTerrain{build_id}"]
+    cap = profiles[f"kMpCap{build_id}"]
+    ghost = profiles[f"kMpGhost{build_id}"]
+    chain = profiles[f"kMpChainNet{build_id}"]
+    gpu = profiles[f"kGrainGpu{build_id}"]
+
     def expect_dis(label: str, rva: int, length: int, checks: list[tuple[str, str]]) -> None:
         text = dis(rva, length)
         missing = [desc for desc, pat in checks if not re.search(pat, text, re.I)]
@@ -763,114 +757,103 @@ def verify_disassembly_struct_contracts(
         else:
             passed.append(label)
 
+    # 1. Ground::terrain_revision offset inside Ground::flushBlock (caught 0x928 -> 0x940 drift!)
+    rev_off = int(cpu["off_ground_terrain_revision"])  # type: ignore[arg-type]
+    expect_dis(
+        f"Ground::flushBlock terrain_revision=+0x{rev_off:X}",
+        int(cpu["ground_flush_block"]),  # type: ignore[arg-type]
+        0x360,
+        [(f"terrain_revision 0x{rev_off:x}", rf"0x{rev_off:x}\(")],
+    )
+
+    # 2. World->ground and World->floorHeights inside World::readSurfaceHeight & World::ridgeFactor
+    wg = int(cpu["off_world_ground"])  # type: ignore[arg-type]
+    wf = int(cpu["off_world_floor_heights"])  # type: ignore[arg-type]
+    expect_dis(
+        f"World::readSurfaceHeight ground=+0x{wg:X} floor=+0x{wf:X}",
+        int(cpu["world_read_surface"]),  # type: ignore[arg-type]
+        0xC0,
+        [(f"world->ground 0x{wg:x}", rf"0x{wg:x}\("), (f"world->floorHeights 0x{wf:x}", rf"0x{wf:x}\(")],
+    )
+
+    # 3. Packet 0x0C BlockSyncEntry wire header & vector offsets (caught +0x10 u32 drift!)
+    p0c_cells = int(terr["off_pkt0c_cells"])  # type: ignore[arg-type]
+    p0c_floats = int(terr["off_pkt0c_floats"])  # type: ignore[arg-type]
+    p0c_subvecs = int(terr["off_pkt0c_subvecs"])  # type: ignore[arg-type]
+    p0c_trail = int(terr["off_pkt0c_trailing"])  # type: ignore[arg-type]
     staging = build_id in ("27267753", "27290801", "27314317")
-    if "multiplayer-optimizations" in audited_mods(build_id):
-        cpu = profiles[f"kCpuSim{build_id}"]
-        terr = profiles[f"kMpTerrain{build_id}"]
-        cap = profiles[f"kMpCap{build_id}"]
-        ghost = profiles[f"kMpGhost{build_id}"]
-        chain = profiles[f"kMpChainNet{build_id}"]
-        gpu = profiles[f"kGrainGpu{build_id}"]
+    p0c_reg = "%r14" if staging else "%r12"
+    p0c_checks = [
+        (f"cells +0x{p0c_cells:x}", rf"0x{p0c_cells:x}\({p0c_reg}\)"),
+        (f"floats +0x{p0c_floats:x}", rf"0x{p0c_floats:x}\({p0c_reg}\)"),
+        (f"subvecs +0x{p0c_subvecs:x}", rf"0x{p0c_subvecs:x}\({p0c_reg}\)"),
+        (f"trailing +0x{p0c_trail:x}", rf"0x{p0c_trail:x}\({p0c_reg}\)"),
+    ]
+    if int(terr["pkt0c_hdr_bytes"]) == 17:  # type: ignore[arg-type]
+        p0c_checks.append(("extra u32 header field +0x10", rf"leaq\s+0x10\({p0c_reg}\)"))
+    expect_dis(
+        f"SerializePkt0C hdr={terr['pkt0c_hdr_bytes']}B cells=+0x{p0c_cells:X} trail=+0x{p0c_trail:X}",
+        int(terr["serialize_pkt0c"]),  # type: ignore[arg-type]
+        0x2B0,
+        p0c_checks,
+    )
 
-        # 1. Ground::terrain_revision offset inside Ground::flushBlock (caught 0x928 -> 0x940 drift!)
-        rev_off = int(cpu["off_ground_terrain_revision"])  # type: ignore[arg-type]
-        expect_dis(
-            f"Ground::flushBlock terrain_revision=+0x{rev_off:X}",
-            int(cpu["ground_flush_block"]),  # type: ignore[arg-type]
-            0x360,
-            [(f"terrain_revision 0x{rev_off:x}", rf"0x{rev_off:x}\(")],
-        )
+    # 4. World->terrain_enq / water_enq in EnqueueWholeBlockDedup
+    we_w = int(terr["off_world_water_enq"])  # type: ignore[arg-type]
+    expect_dis(
+        f"EnqueueWholeBlockDedup water_enq=+0x{we_w:X}",
+        int(terr["enqueue_whole_block_dedup"]),  # type: ignore[arg-type]
+        0x280,
+        [(f"world->water_enq 0x{we_w:x}", rf"0x{we_w:x}\("), ("uset +0x290", r"0x290\("), ("queue +0x130", r"0x130\(")],
+    )
 
-        # 2. World->ground and World->floorHeights inside World::readSurfaceHeight & World::ridgeFactor
-        wg = int(cpu["off_world_ground"])  # type: ignore[arg-type]
-        wf = int(cpu["off_world_floor_heights"])  # type: ignore[arg-type]
-        expect_dis(
-            f"World::readSurfaceHeight ground=+0x{wg:X} floor=+0x{wf:X}",
-            int(cpu["world_read_surface"]),  # type: ignore[arg-type]
-            0xC0,
-            [(f"world->ground 0x{wg:x}", rf"0x{wg:x}\("), (f"world->floorHeights 0x{wf:x}", rf"0x{wf:x}\(")],
-        )
+    # 5. ChainApplyLinePull world_tick + sender_slot + pull_tick + 0x5a max_age
+    wt = int(chain["off_world_tick"])  # type: ignore[arg-type]
+    sender_off = int(chain["off_chain_sender_slot"])  # type: ignore[arg-type]
+    pull_off = int(chain["off_chain_pull_tick"])  # type: ignore[arg-type]
+    expect_dis(
+        f"ChainApplyLinePull world_tick=+0x{wt:X} sender=+0x{sender_off:X} pull=+0x{pull_off:X} max_age=0x5A",
+        int(chain["line_pull_owner_site"]) - 0x90,  # type: ignore[operator]
+        0x140,
+        [
+            (f"world->tick 0x{wt:x}", rf"0x{wt:x}\("),
+            (f"sender_slot +0x{sender_off:x}", rf"0x{sender_off:x}\("),
+            (f"pull_tick +0x{pull_off:x}", rf"0x{pull_off:x}\("),
+            ("max_age 0x5a", r"\$0x5a"),
+        ],
+    )
 
-        # 3. Packet 0x0C BlockSyncEntry wire header & vector offsets (caught +0x10 u32 drift!)
-        p0c_cells = int(terr["off_pkt0c_cells"])  # type: ignore[arg-type]
-        p0c_floats = int(terr["off_pkt0c_floats"])  # type: ignore[arg-type]
-        p0c_subvecs = int(terr["off_pkt0c_subvecs"])  # type: ignore[arg-type]
-        p0c_trail = int(terr["off_pkt0c_trailing"])  # type: ignore[arg-type]
-        p0c_reg = "%r14" if staging else "%r12"
-        p0c_checks = [
-            (f"cells +0x{p0c_cells:x}", rf"0x{p0c_cells:x}\({p0c_reg}\)"),
-            (f"floats +0x{p0c_floats:x}", rf"0x{p0c_floats:x}\({p0c_reg}\)"),
-            (f"subvecs +0x{p0c_subvecs:x}", rf"0x{p0c_subvecs:x}\({p0c_reg}\)"),
-            (f"trailing +0x{p0c_trail:x}", rf"0x{p0c_trail:x}\({p0c_reg}\)"),
-        ]
-        if int(terr["pkt0c_hdr_bytes"]) == 17:  # type: ignore[arg-type]
-            p0c_checks.append(("extra u32 header field +0x10", rf"leaq\s+0x10\({p0c_reg}\)"))
-        expect_dis(
-            f"SerializePkt0C hdr={terr['pkt0c_hdr_bytes']}B cells=+0x{p0c_cells:X} trail=+0x{p0c_trail:X}",
-            int(terr["serialize_pkt0c"]),  # type: ignore[arg-type]
-            0x2B0,
-            p0c_checks,
-        )
+    # 6. GrainSystem offsets in WaitReadback & HullDedup
+    expect_dis(
+        "GrainSystem WaitReadback +0x228/+0x4C8/+0xC60/+0xC65",
+        int(gpu["wait_readback"]),  # type: ignore[arg-type]
+        0x400,
+        [("fence +0x228", r"0x228\("), ("cpu_grains +0x4c8", r"0x4c8\("), ("hwm +0xc60", r"0xc60\("), ("mirror +0xc65", r"0xc65\(")],
+    )
 
-        # 4. World->terrain_enq / water_enq in EnqueueWholeBlockDedup
-        we_w = int(terr["off_world_water_enq"])  # type: ignore[arg-type]
-        expect_dis(
-            f"EnqueueWholeBlockDedup water_enq=+0x{we_w:X}",
-            int(terr["enqueue_whole_block_dedup"]),  # type: ignore[arg-type]
-            0x280,
-            [(f"world->water_enq 0x{we_w:x}", rf"0x{we_w:x}\("), ("uset +0x290", r"0x290\("), ("queue +0x130", r"0x130\(")],
-        )
+    # 7. RebuildRosterTrees local_slot & 0x78 entry stride
+    ls = int(cap["off_world_local_slot"])  # type: ignore[arg-type]
+    expect_dis(
+        f"RebuildRosterTrees local_slot=+0x{ls:X}",
+        int(cap["rebuild_roster_trees"]),  # type: ignore[arg-type]
+        0x350,
+        [(f"local_slot 0x{ls:x}", rf"0x{ls:x}\("), ("stride 0x78", r"\$0x78"), ("src_root +0x58", r"0x58\(")],
+    )
 
-        # 5. ChainApplyLinePull world_tick + sender_slot + pull_tick + 0x5a max_age
-        wt = int(chain["off_world_tick"])  # type: ignore[arg-type]
-        sender_off = int(chain["off_chain_sender_slot"])  # type: ignore[arg-type]
-        pull_off = int(chain["off_chain_pull_tick"])  # type: ignore[arg-type]
-        expect_dis(
-            f"ChainApplyLinePull world_tick=+0x{wt:X} sender=+0x{sender_off:X} pull=+0x{pull_off:X} max_age=0x5A",
-            int(chain["line_pull_owner_site"]) - 0x90,  # type: ignore[operator]
-            0x140,
-            [
-                (f"world->tick 0x{wt:x}", rf"0x{wt:x}\("),
-                (f"sender_slot +0x{sender_off:x}", rf"0x{sender_off:x}\("),
-                (f"pull_tick +0x{pull_off:x}", rf"0x{pull_off:x}\("),
-                ("max_age 0x5a", r"\$0x5a"),
-            ],
-        )
-
-        # 6. GrainSystem offsets in WaitReadback & HullDedup
-        expect_dis(
-            "GrainSystem WaitReadback +0x228/+0x4C8/+0xC60/+0xC65",
-            int(gpu["wait_readback"]),  # type: ignore[arg-type]
-            0x400,
-            [("fence +0x228", r"0x228\("), ("cpu_grains +0x4c8", r"0x4c8\("), ("hwm +0xc60", r"0xc60\("), ("mirror +0xc65", r"0xc65\(")],
-        )
-
-        # 7. RebuildRosterTrees local_slot & 0x78 entry stride
-        ls = int(cap["off_world_local_slot"])  # type: ignore[arg-type]
-        expect_dis(
-            f"RebuildRosterTrees local_slot=+0x{ls:X}",
-            int(cap["rebuild_roster_trees"]),  # type: ignore[arg-type]
-            0x350,
-            [(f"local_slot 0x{ls:x}", rf"0x{ls:x}\("), ("stride 0x78", r"\$0x78"), ("src_root +0x58", r"0x58\(")],
-        )
-
-        # 8. sim_hz float == 60.0f
-        hz_bytes = pe.read_rva(int(ghost["sim_hz_float"]), 4)  # type: ignore[arg-type]
-        if hz_bytes is None or struct.unpack("<f", hz_bytes)[0] != 60.0:
-            errors.append(f"sim_hz_float @ 0x{ghost['sim_hz_float']:X} != 60.0f")
-        else:
-            passed.append("sim_hz_float==60.0f")
-
-        # 9. SteamConnection::pendingBytes devirtualization offsets (+0x138 / +0x150)
-        expect_dis(
-            "SteamConnection::pendingBytes +0x138/+0x150",
-            int(ghost["steam_pending_bytes_fn"]),  # type: ignore[arg-type]
-            0x20,
-            [("queue_a +0x138", r"0x138\("), ("queue_b +0x150", r"0x150\(")],
-        )
-
+    # 8. sim_hz float == 60.0f
+    hz_bytes = pe.read_rva(int(ghost["sim_hz_float"]), 4)  # type: ignore[arg-type]
+    if hz_bytes is None or struct.unpack("<f", hz_bytes)[0] != 60.0:
+        errors.append(f"sim_hz_float @ 0x{ghost['sim_hz_float']:X} != 60.0f")
     else:
-        chain = None
+        passed.append("sim_hz_float==60.0f")
+
+    # 9. SteamConnection::pendingBytes devirtualization offsets (+0x138 / +0x150)
+    expect_dis(
+        "SteamConnection::pendingBytes +0x138/+0x150",
+        int(ghost["steam_pending_bytes_fn"]),  # type: ignore[arg-type]
+        0x20,
+        [("queue_a +0x138", r"0x138\("), ("queue_b +0x150", r"0x150\(")],
+    )
 
     # 10. QH-400 Controls confirmed Reset-All site clears 0x138 (27267753) / 0x130 (27184849/27140130) after reset call
     qh_prof = profiles[f"qh400-helicopter:kBuild{build_id}"]
@@ -966,6 +949,20 @@ def verify_disassembly_struct_contracts(
     vf_prof = profiles.get(f"vehicle-framework:kBuild{build_id}")
     es_prof = profiles.get(f"engine-sounds:kBuild{build_id}")
     if vf_prof:
+        if (vf_prof["off_world_ground"] != wg
+                or vf_prof["ground_read_cell"] != cpu["ground_read_cell"]
+                or vf_prof["ground_write_cell"] != cpu["ground_write_cell"]):
+            errors.append("Vehicle cutter and Core disagree on Ground access")
+        # The stock water sampler independently reads all six members of the cutter's grid.
+        grid = wg + int(vf_prof["off_ground_width"])  # type: ignore[arg-type]
+        expect_dis(
+            "Vehicle Framework terrain grid dimensions and origin",
+            int(vf_prof["query_water"]),  # type: ignore[arg-type]
+            0x220,
+            [(f"{name} +0x{grid + delta:x}", rf"0x{grid + delta:x}\(")
+             for name, delta in (("width", 0), ("height", 4), ("chunk columns", 8),
+                                 ("cell size", 16), ("origin x", 32), ("origin z", 36))],
+        )
         # Verify Jolt .refptr indirection levels for BOTH vehicle-framework and qh400-helicopter!
         for label, field, target_sec, check_vtable_slot0 in (
             ("JPH StaticCompoundShapeSettings vtable .refptr", "jph_static_compound_vtable_ptr", ".rdata", True),
@@ -1459,7 +1456,7 @@ def verify_disassembly_struct_contracts(
     if vf_prof and qh_prof:
         vf_stride = int(vf_prof["world_chain_stride"])  # type: ignore[arg-type]
         qh_stride = int(qh_prof["world_chain_stride"])  # type: ignore[arg-type]
-        mp_stride = int(chain["chain_entry_stride"]) if chain else vf_stride  # type: ignore[arg-type]
+        mp_stride = int(chain["chain_entry_stride"])  # type: ignore[arg-type]
         if not (mp_stride == vf_stride == qh_stride):
             errors.append(
                 f"TowRecord stride mismatch: mp=0x{mp_stride:X} vf=0x{vf_stride:X} qh=0x{qh_stride:X}"
@@ -1486,7 +1483,7 @@ def verify_disassembly_struct_contracts(
                 "27267753": (0xCA6CBA, 0x12BD13A),
             }[build_id]
             wc_off = int(vf_prof["off_world_chains"])  # type: ignore[arg-type]
-            if chain and wc_off != chain["off_world_chains_beg"]:
+            if wc_off != chain["off_world_chains_beg"]:
                 errors.append("World::chains offset differs between vehicle and multiplayer profiles")
             expect_dis(
                 f"World::chains TowRecord stride 0x{mp_stride:X} @ +0x{wc_off:X}",
@@ -1694,7 +1691,7 @@ def verify_exe(exe_path: Path, forced_build: str | None = None, allow_partial_sh
 
     # Multi-mod stack overlap & host-budget checks across all non-conflicting full stacks
     stack_summaries: list[str] = []
-    for sname, smods in audited_stacks(build_id).items():
+    for sname, smods in NON_CONFLICTING_STACKS.items():
         s_errs, counts = check_stack_overlaps_and_budget(ops, sname, smods, build_id=build_id)
         errors.extend(s_errs)
         stack_summaries.append(
@@ -1712,13 +1709,13 @@ def verify_exe(exe_path: Path, forced_build: str | None = None, allow_partial_sh
     errors.extend(dis_errs)
 
     print(
-        f"  mods={len(audited_mods(build_id))} ops={len(ops)} | {' '.join(stack_summaries)} | {'; '.join(dis_notes)}"
+        f"  mods={len(AUDITED_MODS)} ops={len(ops)} | {' '.join(stack_summaries)} | {'; '.join(dis_notes)}"
     )
     if errors:
         for e in errors:
             print(f"  [ERR] {e}")
         return 1
-    print(f"  [PASS] Build {build_id}: all {len(audited_mods(build_id))} plugins verified — 0 byte/target/thunk mismatches, 0 illegal overlaps, 0 struct-offset drifts.")
+    print(f"  [PASS] Build {build_id}: all {len(AUDITED_MODS)} plugins verified — 0 byte/target/thunk mismatches, 0 illegal overlaps, 0 struct-offset drifts.")
     return 0
 
 
@@ -1728,13 +1725,12 @@ def run_self_test() -> int:
     for build_id in BUILD_SHAS:
         ops, profiles, parse_errors = collect_plugin_ops(build_id)
         errs = list(parse_errors)
-        for sname, smods in audited_stacks(build_id).items():
+        for sname, smods in NON_CONFLICTING_STACKS.items():
             s_errs, _ = check_stack_overlaps_and_budget(ops, sname, smods, build_id=build_id)
             errs.extend(s_errs)
         errs.extend(check_other_plugin_collisions(ops))
-        minimum = 194 if build_id == "27314317" else 200
-        if len(ops) < minimum:
-            errs.append(f"Expected >= {minimum} ops across all {len(audited_mods(build_id))} plugins for build {build_id}, got {len(ops)}")
+        if len(ops) < 200:
+            errs.append(f"Expected >= 200 ops across all {len(AUDITED_MODS)} plugins for build {build_id}, got {len(ops)}")
         expected_profiles = {
             f"kOverlay{build_id}",
             f"kGrainGpu{build_id}",
@@ -1759,17 +1755,13 @@ def run_self_test() -> int:
             f"vehicle-optimization:kBuild{build_id}",
             f"ridge10-glider:kBuild{build_id}",
         }
-        if build_id == "27314317":
-            expected_profiles = {
-                f"{name}:kBuild{build_id}" for name in audited_mods(build_id)
-                if name not in ("asset-overlay", "baja-buggy", "s70-skidsteer", "tx240-trencher")
-            } | {f"kOverlay{build_id}"}
         missing = sorted(expected_profiles - set(profiles.keys()))
         if missing:
             errs.append(f"Missing profiles for {build_id}: {missing}")
         vf_prof = profiles.get(f"vehicle-framework:kBuild{build_id}")
         if vf_prof:
             req_vf_fields = (
+                "off_ground_width", "off_world_ground", "ground_read_cell", "ground_write_cell",
                 "build_light_clusters_site", "build_light_clusters_target",
                 "off_cluster_lamps", "off_lights0_cbuf",
                 "off_world_trees", "off_world_species",
@@ -1847,7 +1839,7 @@ def run_self_test() -> int:
                 print(f"  {e}")
             rc = 1
         else:
-            print(f"[PASS] self-test build {build_id}: {len(ops)} ops across {len(audited_mods(build_id))} plugins parsed, 0 illegal overlaps.")
+            print(f"[PASS] self-test build {build_id}: {len(ops)} ops across {len(AUDITED_MODS)} plugins parsed, 0 illegal overlaps.")
     return rc
 
 
@@ -2059,7 +2051,6 @@ def write_hook_catalog(output: Path, release_tag: str, release_dist: Path, execu
                     "sites": sorted(sites[mod_id], key=lambda item: (*item[:3], item[3] or "")),
                 }
                 for mod_id, dll in sorted(dlls.items())
-                if mod_id == "<host>" or mod_id in audited_mods(build_id)
             },
         }
 

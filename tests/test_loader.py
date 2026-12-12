@@ -608,6 +608,10 @@ class TestLoader(unittest.TestCase):
             ("27290801", "stock-files-27290801.sha256"),
             core.KNOWN_STOCK_BUILDS.values(),
         )
+        self.assertEqual(core.KNOWN_STOCK_BUILDS[core.STOCK_EXE_27314317_SHA256],
+                         ("27314317", "stock-files-27314317.sha256"))
+        self.assertEqual(core._GAME_COMMITS[core.STOCK_EXE_27314317_SHA256], "4b79ec0bbdee")
+        self.assertIn(core.STOCK_EXE_27314317_SHA256, core._EXPANDED_AVATAR_EXES)
         for exe_sha, (build_id, manifest_name) in core.KNOWN_STOCK_BUILDS.items():
             with self.subTest(build_id=build_id):
                 manifest = core.load_stock_manifest(LOADER_DIR, manifest_name)

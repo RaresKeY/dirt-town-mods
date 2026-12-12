@@ -313,6 +313,7 @@ struct VehicleFrameworkBuildTable {
     /* Seated Walker/Machine virtual method slot offsets */
     uint32_t off_vtable_get_seat_pose;
     uint32_t off_world_material_rows;
+    uint32_t off_ground_width;
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27314317 = {
@@ -356,7 +357,7 @@ constexpr VehicleFrameworkBuildTable kBuild27314317 = {
     0x11F558Du, 0x1277340u, 0x120BAD6u, 0x12A8150u, 0x11FF630u, 0x1EC80u,
     0xC749D0u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x11A14u,
     0xBDB860u, 0xC07D6Cu, 0xC0840Du,
-    0x128u, 0x31D8u,
+    0x128u, 0x31D8u, 0xB4u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27290801 = {
@@ -400,7 +401,7 @@ constexpr VehicleFrameworkBuildTable kBuild27290801 = {
     0x11E6FCDu, 0x1268A40u, 0x11FD316u, 0x1299850u, 0x11F10A0u, 0x1EC40u,
     0xC68790u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119F4u,
     0xBC3A20u, 0xBEFF2Cu, 0xBF05CDu,
-    0x120u, 0x31D8u,
+    0x120u, 0x31D8u, 0x9Cu,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27267753 = {
@@ -444,7 +445,7 @@ constexpr VehicleFrameworkBuildTable kBuild27267753 = {
     0x11AAD0Du, 0x1226680u, 0x11C1156u, 0x125CD40u, 0x11B4CD0u, 0x1EE80u,
     0xC2E650u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119D4u,
     0xB89AA0u, 0xBB5F6Cu, 0xBB660Du,
-    0x118u, 0x31B8u,
+    0x118u, 0x31B8u, 0x9Cu,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27184849 = {
@@ -488,7 +489,7 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0x124C556u, 0x12DE6D0u, 0x1260416u, 0x131EEB0u, 0x1251740u, 0x19550u,
     0xCAABD0u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11750u,
     0xC02D70u, 0xC2A0EBu, 0xC2F30Fu,
-    0x118u, 0x3090u,
+    0x118u, 0x3090u, 0x9Cu,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27140130 = {
@@ -532,7 +533,7 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0x11E1E7Au, 0x126C210u, 0x11F3C13u, 0x12AC810u, 0x11E7028u, 0x19520u,
     0xC62430u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11574u,
     0xBBD230u, 0xBE376Au, 0xBE7819u,
-    0x118u, 0x3090u,
+    0x118u, 0x3090u, 0x9Cu,
 };
 
 struct DtCamera {
@@ -1677,13 +1678,15 @@ LiveTerrainGrid live_cut_grid(const LiveTerrainCutScope* scope) {
     auto* world = static_cast<uint8_t*>(scope->world);
     if (world[g_build->off_world_terrain_lock] != 0u) return {};
     auto* ground = world + g_build->off_world_ground;
-    const uint32_t gw = *reinterpret_cast<const uint32_t*>(ground + 0x9Cu);
-    const uint32_t gh = *reinterpret_cast<const uint32_t*>(ground + 0xA0u);
-    const float cell_sz = *reinterpret_cast<const float*>(ground + 0xACu);
+    // The grid descriptor moved inside Ground. Cell callbacks still take the object base.
+    const auto* grid = ground + g_build->off_ground_width;
+    const uint32_t gw = *reinterpret_cast<const uint32_t*>(grid);
+    const uint32_t gh = *reinterpret_cast<const uint32_t*>(grid + 0x4u);
+    const float cell_sz = *reinterpret_cast<const float*>(grid + 0x10u);
     if (!gw || !gh || gw > INT32_MAX || gh > INT32_MAX || gh > UINT32_MAX / gw
         || !(cell_sz >= 0.05f && cell_sz <= 8.0f)) return {};
-    const int32_t org_x = *reinterpret_cast<const int32_t*>(ground + 0xBCu);
-    const int32_t org_z = *reinterpret_cast<const int32_t*>(ground + 0xC0u);
+    const int32_t org_x = *reinterpret_cast<const int32_t*>(grid + 0x20u);
+    const int32_t org_z = *reinterpret_cast<const int32_t*>(grid + 0x24u);
     return {ground, gw, gh, cell_sz, org_x, org_z};
 }
 
@@ -1699,7 +1702,7 @@ float live_cut_terrain(double x, double z, float target_y, float radius_m,
 
     const auto* world = static_cast<const uint8_t*>(scope->world);
     const auto* chunk_meta = *reinterpret_cast<const uint8_t* const*>(world + g_build->off_world_chunk_meta);
-    const uint32_t chunk_cols = *reinterpret_cast<const uint32_t*>(ground + 0xA4u);
+    const uint32_t chunk_cols = *reinterpret_cast<const uint32_t*>(ground + g_build->off_ground_width + 8u);
     if (!chunk_meta || !chunk_cols) return 0.0f;
 
     const float fx = static_cast<float>(x);

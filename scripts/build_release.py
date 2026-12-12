@@ -412,7 +412,7 @@ def build_runtime_only_zip(
     rev = source_revision or "main"
     readme = (
         f"# Dirt Town Native Mod Runtime {version}\n\n"
-        f"DLL-only Runtime Only package for Steam Public build {BUILD_ID}, Staging builds 27290801 and 27267753, and Legacy build 27140130. "
+        f"DLL-only Runtime Only package for Steam Public build {BUILD_ID}, Staging builds 27314317, 27290801 and 27267753, and Legacy build 27140130. "
         "This single `runtime/version.dll` is the plugin host required by Dirt Town native plugins — "
         "it hooks the game in memory, checks the stock game build, leaves `dirttown.exe` unchanged on disk, "
         "and works 100% offline with zero scripts or executables.\n\n"

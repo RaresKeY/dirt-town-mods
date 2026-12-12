@@ -532,6 +532,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             text=True,
         )
         self.assertEqual(proc.returncode, 0, f"verify_plugin_offsets --self-test failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("self-test build 27314317", proc.stdout)
         self.assertIn("self-test build 27184849", proc.stdout)
         self.assertIn("self-test build 27140130", proc.stdout)
 
@@ -558,7 +559,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
         }
         slots = (-1, 0, 1, 3, 4, 7, 8, 15, 16, 0xFFFFFFFF)
         patch_names = ("kExpWelcome", "kExpPeerIdentity", "kExpOwnership", "kExpRoster", "kExpEmptyReplay")
-        for build, delta in (("27290801", 0), ("27267753", -0x39FC0), ("27184849", None), ("27140130", None)):
+        for build, delta in (("27314317", 0x17E40), ("27290801", 0), ("27267753", -0x39FC0), ("27184849", None), ("27140130", None)):
             with self.subTest(build=build):
                 all_ops, _, errors = verifier.collect_plugin_ops(build)
                 self.assertEqual(errors, [])
