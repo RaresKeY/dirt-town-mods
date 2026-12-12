@@ -453,6 +453,79 @@ static float STOCK_TERRAIN_CALL mock_stock_terrain_normal(
     return mock_stock_terrain_height(world, x, z, hint_y);
 }
 
+struct StationGround {
+    DtTerrainQuery query;
+    mutable unsigned probes = 0;
+    float water = -1.0f;
+};
+
+static float STOCK_TERRAIN_CALL station_ground(const void* world, float x, float z, float ref) {
+    assert(std::isfinite(x) && std::isfinite(z) && std::isfinite(ref));
+    ++static_cast<const StationGround*>(world)->probes;
+    return 10.0f;
+}
+
+static float STOCK_TERRAIN_CALL station_ground_normal(
+    const void* world, float x, float z, float ref, float* normal) {
+    assert(normal && reinterpret_cast<uintptr_t>(normal) % 16u == 0u);
+    volatile float* out = normal;
+    for (unsigned i = 0; i < 4; ++i) out[i] = i == 1 ? 1.0f : 0.0f;
+    return station_ground(world, x, z, ref);
+}
+
+static void test_tx240_station(const DtTerrainQuery query) {
+    static dt_vf::VehicleFrameworkWorld world{};
+    world.init_defaults();
+    const char* id = "dt_trencher_tx240";
+    assert(world.activate_vehicle_pack(id));
+    const int32_t bp = world.find_blueprint_index(id);
+    assert(bp >= 0 && world.blueprint_shows_in_trailer_vehicles(0, bp));
+
+    StationGround ground{query};
+    const auto height = +[](double x, double z, float y, void* ctx) {
+        return dt_sample_terrain_height(static_cast<StationGround*>(ctx)->query, ctx,
+                                        static_cast<float>(x), static_cast<float>(z), y);
+    };
+    const auto water = +[](double, double, float, void* ctx) {
+        return static_cast<StationGround*>(ctx)->water;
+    };
+    const auto deploy = [&]() {
+        return world.spawn_vehicle_at_safe_pad(0, id, {0, 10, 0}, 0, height, water, &ground, true);
+    };
+    ground.water = 11.0f;
+    assert(deploy() == 0u && ground.probes > 0u && world.count_active_vehicles() == 0u);
+    ground.water = -1.0f;
+    ground.probes = 0u;
+    const auto uid = deploy();
+    assert(uid != 0u && ground.probes >= 5u);
+    const int32_t slot = world.find_player_active_vehicle_for_blueprint(0, bp);
+    assert(slot >= 0 && world.vehicles[slot].instance_uid == uid);
+    const auto recall = [&]() {
+        return world.respawn_vehicle_at_safe_pad(uid, 0, {80, 10, 0}, 0, height, water, &ground, true);
+    };
+    assert(world.enter_seat_ex(uid, 0, 0, false) == 0);
+    assert(!recall() && !world.stow_vehicle(uid, 0));
+    assert(world.exit_seat(uid, 0, false));
+    ground.probes = 0u;
+    assert(recall() && ground.probes >= 5u);
+    assert(world.find_vehicle_slot_by_uid(uid) == slot && world.vehicles[slot].pos.x > 40.0);
+
+    static dt_vf::VfSaveSnapshot before{}, after{};
+    static uint8_t bytes[dt_vf::kVfSaveIoBufCap]{};
+    const uint32_t site = dt_vf::fnv1a_str("quarry_valley");
+    world.export_save_snapshot(site, before);
+    const size_t len = dt_vf::serialize_vf_save(before, bytes, sizeof(bytes));
+    assert(len && dt_vf::deserialize_vf_save(bytes, len, site, after));
+    world.init_defaults();
+    assert(world.activate_vehicle_pack(id));
+    assert(world.import_save_snapshot(after, height, &ground) == 1u);
+    assert(world.find_vehicle_slot_by_uid(uid) >= 0);
+    assert(world.stow_vehicle(uid, 0));
+    assert(world.count_active_vehicles() == 0u);
+    std::printf("[PASS] TX240 station deploy, recall, save/reload and stow (%s)\n",
+                query.writes_normal ? "Staging" : "Public");
+}
+
 #undef STOCK_TERRAIN_CALL
 
 // Live in-process DtEngineSoundsApi backed by our real EngineVoicePool
@@ -586,6 +659,8 @@ int main() {
     test_active_terrain_material_rows();
     test_cut_matching_terrain_layers();
     test_occupied_vehicle_stow();
+    test_tx240_station({reinterpret_cast<void*>(station_ground), 0});
+    test_tx240_station({reinterpret_cast<void*>(station_ground_normal), 1});
     {
         const float surface = 12.0f;
         const DtTerrainQuery public_query{reinterpret_cast<void*>(mock_stock_terrain_height), 0};

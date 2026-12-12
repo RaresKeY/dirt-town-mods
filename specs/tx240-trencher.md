@@ -60,6 +60,13 @@ call passes four arguments. The Framework DLL in v0.6.6 and v0.6.9 supplies
 the writable terrain normal buffer as the fifth argument. The player's
 loaded DLL hashes and crash stack remain unknown.
 
+The Vehicle Framework host regression test selects the unlocked TX240,
+rejects a flooded pad, deploys on dry ground, blocks recall and stow while
+occupied, then checks relocation, serialized save reload and stow. It passes
+under ASan and UBSan with both the four-argument Public terrain callback and
+the five-argument Staging callback writing an aligned normal on every probe.
+The test uses simulated terrain and does not exercise the live UI or Jolt.
+
 - [ ] **Reproduce the card click and verify the later Staging fixes.** On a
   copied `27290801` profile, compare the reported TX240 revision with a matched
   `0.6.4` runtime and Vehicle Framework set, then with a matched newer set.
