@@ -1,6 +1,6 @@
 # Dirt Town Vehicle Framework (`vehicle-framework`)
 
-Freestanding Win64 modular vehicle runtime (`vehicle_framework.dll`, ABI v1 service `"dt.vehicle_framework"`) for Dirt Town (Steam Builds `27184849` & `27140130`).
+Freestanding Win64 modular vehicle runtime (`vehicle_framework.dll`, ABI v1 service `"dt.vehicle_framework"`) for Dirt Town (Steam Builds `27314317`, `27290801`, `27267753`, `27184849` and `27140130`).
 
 ## Capabilities
 - **Hierarchical Arrangement (`vf_arrangement.h`)**: 64-part acyclic DAG forward kinematics, modular attachment visibility groups, seats (honoring per-seat `hide_avatar_in_cab`), cameras, lights, and moving-part anchors.

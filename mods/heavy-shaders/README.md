@@ -1,6 +1,6 @@
 # Dirt Town Heavy Shaders & Materials (`mods/heavy-shaders/`)
 
-Standalone clean-room Win64 runtime plugin (`heavy_shaders.dll`, priority `38`, conflicts with `materials`) for **Dirt Town** (Steam App `5275590`, Builds `27184849` & `27140130`).
+Standalone clean-room Win64 runtime plugin (`heavy_shaders.dll`, priority `38`, conflicts with `materials`) for **Dirt Town** (Steam App `5275590`, Builds `27314317`, `27290801`, `27267753`, `27184849` and `27140130`).
 
 ## Features
 

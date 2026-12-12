@@ -1,6 +1,6 @@
 # Dirt Town Multiplayer Optimizations & 16-Player Co-op (`multiplayer_optimizations.dll`)
 
-Standalone networking rework and 16-player co-op expansion plugin for Dirt Town. The Dirt Town Native Mod Loader (`version.dll`) selects the profile for Staging `27290801` or `27267753`, Public `27184849`, or Legacy `27140130`.
+Standalone networking rework and 16-player co-op expansion plugin for Dirt Town. The Dirt Town Native Mod Loader (`version.dll`) selects the profile for Staging `27314317`, `27290801` or `27267753`, Public `27184849`, or Legacy `27140130`.
 
 - **Requires**: `core-optimizations` (enforced by both the loader and `version.dll`)
 - Core Optimizations includes the optional tow-chain solver. Use the same tow solver on peers that share chains.

@@ -1,6 +1,6 @@
 # Dirt Town Stock Vehicle Optimization (`vehicle_optimization.dll`)
 
-Clean-room native runtime plugin (priority `55`) for **Dirt Town** (Steam App `5275590`, Builds `27184849` & `27140130`) that delivers 16-player adaptive LOD scaling on stock `.coarse` meshes out of the box, plus optional multi-LOD `.mesh`/`.coarse`/`.dtuv` streaming and BC7/RGBA8 baked bevel/AO shading when local asset packs are installed.
+Clean-room native runtime plugin (priority `55`) for **Dirt Town** (Steam App `5275590`, Builds `27314317`, `27290801`, `27267753`, `27184849` and `27140130`) that delivers 16-player adaptive LOD scaling on stock `.coarse` meshes out of the box, plus optional multi-LOD `.mesh`/`.coarse`/`.dtuv` streaming and BC7/RGBA8 baked bevel/AO shading when local asset packs are installed.
 
 ## Out-of-the-Box vs Optional Local Assets
 

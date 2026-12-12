@@ -1114,6 +1114,21 @@ def verify_disassembly_struct_contracts(
             ],
         )
 
+    if build_id == "27314317":
+        for mod in ("materials", "heavy-shaders", "visual-overhaul"):
+            profile = profiles[f"{mod}:kBuild{build_id}"]
+            delta = int(profile["renderer_look_delta"])  # type: ignore[arg-type]
+            clods = int(profile["off_renderer_clods_reach"])  # type: ignore[arg-type]
+            expect_dis(
+                f"{mod} grass near and radius", 0xC00721, 0x24,
+                [(name, rf"0x{base + delta:x}\(") for name, base in
+                 (("quality", 0x870), ("near", 0x598), ("radius", 0x5B8))],
+            )
+            expect_dis(f"{mod} terrain LOD", 0xC005BA, 0x34,
+                       [("LOD scale", rf"0x{0x780 + delta:x}\(")])
+            expect_dis(f"{mod} clod distance", 0xBE2BDD, 0x50,
+                       [("clods", rf"0x{clods:x}\(")])
+
     # 21. Rideable mods stock World::step fixed-tick & live engine render_interp_alpha contracts
     r10_prof = profiles.get(f"ridge10-glider:kBuild{build_id}")
     rideable_profs = (

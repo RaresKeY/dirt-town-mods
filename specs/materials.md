@@ -1,5 +1,11 @@
 # Unified Materials & Shaders Spec (`mods/materials/`)
 
+Staging `27314317` uses renderer offsets `0x5A0` and `0x5C0` for grass
+distances, `0x788` for terrain LOD, `0x878` for the quality preset and
+`0x93C` for clod reach. The grass vertex shader and three terrain fragment
+shaders require matching patches for this depot. A matching stock digest
+is required for each enabled shader variant.
+
 ## Scope
 
 Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `materials.dll` + 30 PBR `.dxilpatch` deltas + 7 pure-HLSL procedural ground `.dxilpatch` deltas + single shared 20-layer 1K `materials.dtmat`) targeting Dirt Town on Staging builds `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`.

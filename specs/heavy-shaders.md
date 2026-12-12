@@ -1,5 +1,11 @@
 # Heavy Shaders & Materials Spec (`mods/heavy-shaders/`)
 
+Staging `27314317` uses renderer offsets `0x5A0` and `0x5C0` for grass
+distances, `0x788` for terrain LOD, `0x878` for the quality preset and
+`0x93C` for clod reach. The grass vertex shader and three terrain fragment
+shaders require matching patches for this depot. A matching stock digest
+is required for each enabled shader variant.
+
 ## 1. Scope & Clean-Room Ownership
 
 Standalone freestanding Win64 runtime plugin + shader pack (`mods/heavy-shaders/` → `heavy_shaders.dll`, schema v2, plugin priority `38`, shader-pack priority `105`, conflicts with `materials`, recommends `vehicle-optimization`) targeting **Dirt Town** Steam App `5275590` on Staging builds `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`. Uses proper UTF-8 ↔ UTF-16 (`CreateFileW` / `GetModuleFileNameW`) for Windows/Steam paths and includes `"dt_vehicle_opt_api.h"` directly.

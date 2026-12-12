@@ -1,6 +1,6 @@
 # Dirt Town Mods — Specs Index
 
-Committed project specifications for `dirt-town-mods` targeting **Dirt Town** Steam App `5275590`. Supported builds include Staging `27290801` and `27267753`, Public `27184849`, and Legacy `27140130`.
+Committed project specifications for `dirt-town-mods` targeting **Dirt Town** Steam App `5275590`. Supported builds include Staging `27314317`, `27290801` and `27267753`, Public `27184849`, and Legacy `27140130`.
 
 | Spec | Owning Sources | Read When |
 |---|---|---|

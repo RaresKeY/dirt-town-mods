@@ -2,8 +2,9 @@
 
 ## Status & Scope
 
-- **Version**: `0.6.10-rc4`
+- **Version**: `0.6.10-rc5`
 - **Target game**: Dirt Town Steam App `5275590`, Build `27184849` (`dirttown.exe` SHA-256 `7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140`), with full Staging `0.2.0` Build `27267753` (`dirttown.exe` SHA-256 `bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f`, official `format = 2` mods & maps), backwards compatibility for Legacy Build `27140130` (`dirttown.exe` SHA-256 `2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`), and update-safe survival support for newer unrecognized Steam builds (`verify.format_build_label()` renders clean labels such as `Public 27184849`, `Legacy 27140130`, and `Staging 27267753`).
+- Staging [27314317](../loader/stock-files-27314317.sha256) corresponds to game commit `4b79ec0bbdee`. The loader checks all 139 stock file hashes during full verification. Native plugins need an explicit executable pin. Shader packs select a matching input digest for each shader and lane.
 - **Staging depot recognition**. The loader verifies Build `27290801` against the Windows depot (`dirttown.exe` SHA-256 `669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1`). Native package compatibility is checked separately against the executable digest. [Stock checksums](../loader/stock-files-27290801.sha256)
 - **Owning sources**: [loader/core.py](../loader/core.py), [loader/saves.py](../loader/saves.py), [loader/packs.py](../loader/packs.py), [loader/win_dnd.py](../loader/win_dnd.py), [loader/verify.py](../loader/verify.py), [loader/steam.py](../loader/steam.py), [loader/main.py](../loader/main.py), [loader/diagnostics.py](../loader/diagnostics.py), [loader/ui.py](../loader/ui.py), [loader/ui_pack_qt.py](../loader/ui_pack_qt.py), [loader/ui_tk.py](../loader/ui_tk.py), [loader/ui_pack_tk.py](../loader/ui_pack_tk.py), [loader/theme.py](../loader/theme.py), [loader/media/media.json](../loader/media/media.json), [loader/stock-files.sha256](../loader/stock-files.sha256), [loader/stock-files-27140130.sha256](../loader/stock-files-27140130.sha256), [loader/stock-files-27267753.sha256](../loader/stock-files-27267753.sha256), plus bundled `runtime/version.dll` ([specs/runtime-host.md](runtime-host.md)).
 
@@ -292,7 +293,7 @@ the shared preferences module in the portable loader.
 
 Use the first-party ports as references for what the loader can reuse. The
 loader and host know Legacy `27140130`, Public `27184849`, and Staging
-`27267753` and `27290801` by executable SHA-256. First-party native mods still
+`27267753`, `27290801` and `27314317` by executable SHA-256. First-party native mods still
 select their own build profiles, and shader deltas bind to exact stock shader
 hashes. On a recognized build, Apply currently rejects a selected native mod
 whose manifest excludes that executable. On an unrecognized build, survival
@@ -314,7 +315,7 @@ and the declared official format on recognized builds. It identifies excluded
 mods, unverified packages, and dependencies blocked by exclusions or missing
 selections. Apply separately validates files, providers, and conflicts.
 
-On executables 27267753 and 27290801, **Plugin update required** flags
+On executables 27267753, 27290801 and 27314317, **Plugin update required** flags
 specific QH-400 and Vehicle Framework DLLs from 0.6.2 through 0.6.9,
  the affected Vehicle Framework 0.2.2 build, and RIDGE 10 DLLs from
 0.6.2 through 0.6.5. Their manifests can list
@@ -323,7 +324,7 @@ The check uses DLL bytes so changing the manifest version cannot bypass
 it. Update the affected package or deselect it and its hard dependents.
 The [runtime](runtime-host.md#avatar-crash-checks) checks manual installs too.
 
-On both expanded-avatar builds, Health checks the standard first-party
+On all three expanded-avatar builds, Health checks the standard first-party
 DLL locations under `mods/` and `dt_mods/` even for manual installs.
 It reports matching crash-prone files and recommends updates for older
 multiplayer, glider and engine audio builds. Installed files can be
@@ -597,7 +598,7 @@ includes coverage per component and each intersecting half-open RVA range.
 
 The catalog is part of the loader and matches the exact SHA-256 of the
 selected executable and each audited DLL, including the bundled host used
-for Apply. The v0.6.10-rc4 catalog covers the four supported executable hashes
+for Apply. The v0.6.10-rc5 catalog covers the five supported executable hashes
 and 21 DLLs from the release, including the host. Changed, missing, and unaudited
 DLLs have unverified coverage. The report never reads a catalog from a mod
 package or loads its DLL.

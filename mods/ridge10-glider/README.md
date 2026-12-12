@@ -1,6 +1,6 @@
 # RIDGE 10 Hang Glider (`ridge10-glider`)
 
-Standalone 16-player co-op player-deployed hang glider ability mod for **Dirt Town** (Steam App `5275590`, Builds `27184849` and `27140130`).
+Standalone 16-player co-op player-deployed hang glider ability mod for **Dirt Town** (Steam App `5275590`, Builds `27314317`, `27290801`, `27267753`, `27184849` and `27140130`).
 
 ## Features
 

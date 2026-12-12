@@ -2,7 +2,7 @@
 
 ## 1. Purpose & Clean-Room Ownership
 
-Standalone freestanding Win64 runtime plugin (`vehicle_optimization.dll`, schema v2, priority `55`) for Dirt Town Steam App `5275590` on Staging builds `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`, plus public C ABI header [dt_vehicle_opt_api.h](../sdk/dt_vehicle_opt_api.h) (`"dt.vehicle_opt"` v2, strictly backwards-compatible with v1).
+Standalone freestanding Win64 runtime plugin (`vehicle_optimization.dll`, schema v2, priority `55`) for Dirt Town Steam App `5275590` on Staging builds `27314317`, `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`, plus public C ABI header [dt_vehicle_opt_api.h](../sdk/dt_vehicle_opt_api.h) (`"dt.vehicle_opt"` v2, strictly backwards-compatible with v1).
 
 Provides 16-player density-adaptive LOD scaling on stock `.coarse` meshes and cab-mirror Stock-LOD0 safeguards out of the box, plus optional local Multi-LOD `.mesh`/`.coarse`/`.dtuv` streaming and baked tangent-space bevel normals/AO delivered through an auto-growing companion GPU vertex stream and a BC7/RGBA8 `Texture2DArray` (`vehicles_baked.dtbak`) when local assets are installed.
 
@@ -55,6 +55,11 @@ Provides 16-player density-adaptive LOD scaling on stock `.coarse` meshes and ca
 - **Configuration & UI**: `MOD SETTINGS → VEHICLE OPTIMIZATION` exposes `Enabled`, `LOD Mode`, `Baked Bevels & AO`, and a compact single-line telemetry status row (`Vehicles: N | T<tier> | L1: Xm L2: Ym | BC7/RGBA8/Off`, `< 44` chars, non-wrapping). Saved atomically via UTF-16 Win32 `*W` APIs to `<game_dir>/dt_vehicle_opt.toml` (backwards-compatible with v1 `enabled`-only files); overrideable via `DT_VEHICLE_OPT=on|off` and `DT_VEHICLE_LOD_MODE=auto|balanced|performance|stock`.
 
 ## 5. Hook Footprint (Zero `hook_jump` / Zero `patch_bytes`)
+
+Staging `27314317` reads the draw vector at `World+0x16C20`. The near,
+far and shadow arrays begin at renderer offsets `0x61C`, `0x62C` and
+`0x63C`. The quality preset sits at `0x878`. Both the adaptive override
+and its restoration use the selected build profile.
 
 Staging `27290801` uses a separate executable profile for the same hook paths. MeshDraw reads `World::draws` at `+0x16C00` and uses the existing mirror-pass and debug flag layout. The earlier Public and Legacy sites are listed below.
 

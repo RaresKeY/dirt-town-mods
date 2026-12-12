@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.6.10-rc4` (`DT_HOST_API_VERSION = 1`)
+- **Version**: `0.6.10-rc5` (`DT_HOST_API_VERSION = 1`)
 - **Owning sources**: [sdk/dt_mod_api.h](../sdk/dt_mod_api.h), [host/host_core.h](../host/host_core.h), [host/host_mods_menu.h](../host/host_mods_menu.h), [host/host.cpp](../host/host.cpp), [host/version_proxy.S](../host/version_proxy.S), [host/sha256.h](../host/sha256.h), [host/version.def](../host/version.def), [host/kernel32.def](../host/kernel32.def), [host/build.py](../host/build.py), [host/tests/test_host_core.cpp](../host/tests/test_host_core.cpp).
 - **Purpose**: Provide a single lightweight DLL-proxy runtime host owned by Dirt Town Native Mod Loader so stock `dirttown.exe` is never modified on disk, any number of independent native plugins (`dt_mods/<id>/*.dll` or `mods/<id>/*.dll`) can load and compose cleanly at startup, and chainloaded third-party `version.dll` loaders retain full compatibility.
 
@@ -30,7 +30,7 @@
 
 ### Avatar crash checks
 
-On 27267753 and 27290801 the host checks for known QH-400, Vehicle
+On 27267753, 27290801 and 27314317 the host checks for known QH-400, Vehicle
 Framework and RIDGE 10 DLLs with incompatible avatar or terrain access
 before loading a native plugin. File size only selects a possible match.
 An exact SHA-256 match skips the plugin and records an update message.
@@ -113,7 +113,7 @@ uses **Universal Mods** for the loader button alongside the game's built-in
 Mods button.
 
 Paper buttons pass a zero extra-width adjustment on Staging builds
-`27267753` and `27290801`. Public `27184849` and Legacy `27140130` use
+`27267753`, `27290801` and `27314317`. Public `27184849` and Legacy `27140130` use
 the five-argument call.
 
 - [ ] Verify the controls and footer at small game window sizes from both the

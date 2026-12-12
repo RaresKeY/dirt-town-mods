@@ -1,6 +1,6 @@
 # Vehicle Framework Mod (`mods/vehicle-framework/`)
 
-Vehicle Framework and the Baja Buggy, S70 Skidsteer, TX240 Trencher, and QH-400 Helicopter packs support Staging builds `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`. The latest Staging build uses a separate native profile for the relocated hooks and World fields. The Baja, S70, and TX240 packs continue to register through the shared vehicle service.
+Vehicle Framework and the Baja Buggy, S70 Skidsteer, TX240 Trencher, and QH-400 Helicopter packs support Staging builds `27314317`, `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`. The latest Staging build uses a separate native profile for the relocated hooks and World fields. The Baja, S70, and TX240 packs continue to register through the shared vehicle service.
 
 ## 1. Purpose & Modular Architecture
 Standalone freestanding Win64 runtime plugin (`vehicle_framework.dll`, priority `35`, ABI service `"dt.vehicle_framework"` v1.4 in [sdk/dt_vehicle_framework_api.h](../sdk/dt_vehicle_framework_api.h) adding `DtVfDynamicLight` & `submit_external_dynamic_lights`, plus shared native rebinding coordinator `"dt.controls_ui"` v1 in [sdk/dt_controls_ui_api.h](../sdk/dt_controls_ui_api.h)) enabling full custom and hybrid vehicles plus data-driven purchasable attachments in Dirt Town (Builds `27184849` & `27140130`) while preserving strict compatibility with vanilla saves, `multiplayer-optimizations` (16-player co-op), `engine-sounds`, `dlss`/`fsr` (`dt.temporal_mv` v1), `vehicle-optimization` (`dt.vehicle_opt` v2), and `qh400-helicopter`.
@@ -87,16 +87,23 @@ on solid terrain and loose soil, in both S70 undercarriage configurations.
 
 ## Seated and gliding tool visibility
 
+Staging 27314317 uses a `0x71E0` walker stride and a seat pose slot at
+`+0x128`. The cutter reads the grid descriptor from `Ground+0xB4`. Earlier
+builds use `+0x9C`. The stock cell callbacks receive the original Ground
+address on every build. The offline verifier compares all six grid reads
+with the water sampler and checks both cell callbacks against Core.
+
 The QH-400, Vehicle Framework and RIDGE 10 use
 [`dt_hide_avatar_tools`](../sdk/dt_avatar_tools.h) after stock tool draw
 preparation. Each build selects the riding field as the anchor. The tool
 visibility fields start at `0x1178` on 27140130, `0x1198` on 27184849
-and `0x13B8` on 27267753 and 27290801. On the two newer builds
+and `0x13B8` on 27267753 and 27290801. Staging 27314317 uses `0x13D8` and a
+riding field at `0x1180`. On 27267753 and 27290801
 `0x1198` holds a callable pointer. Clearing five bytes there can crash the
 next stock interaction after boarding. Unknown layouts skip suppression.
 
 [The host test](../tests/test_avatar_tools.cpp) checks every byte after
-two frames on all three layouts. For live verification, board both seats
+two frames on all four layouts. For live verification, board both seats
 of a QH-400 with a tool selected, switch cameras, dismount and use the tool
 again. Check the same transition in a framework vehicle and after gliding.
 
