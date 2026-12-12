@@ -117,6 +117,70 @@ class SaveSetTests(unittest.TestCase):
         self.assertEqual(self.read(marker), "never touch")
         self.assertEqual(self.read(unrelated), "separate site")
 
+    def test_case_only_slot_changes_survive_interrupted_switch_and_round_trip(self):
+        stock, modded = "saves/Flower_Hill.SAVE", "saves/flower_hill.save"
+        write(self.profile, stock, "stock")
+        save_sets.finish_save_switch(self.prepare("vanilla", "mods"))
+        write(self.profile, modded, "modded")
+        transition = self.prepare("mods", "vanilla")
+        replace = os.replace
+
+        def fail_after_restore(source, target):
+            replace(source, target)
+            if Path(target).as_posix() == (self.profile.resolve() / stock).as_posix():
+                raise OSError("interrupted after changing the slot's spelling")
+
+        with patch.object(save_sets.os, "replace", side_effect=fail_after_restore):
+            with self.assertRaisesRegex(ValueError, "rolled back"):
+                save_sets.finish_save_switch(transition)
+
+        def slots():
+            return {p.name: p.read_bytes() for p in (self.profile / "saves").iterdir()}
+
+        self.assertEqual(slots(), {"flower_hill.save": b"modded"})
+        save_sets.finish_save_switch(self.prepare(None, "vanilla"))
+        self.assertEqual(slots(), {"Flower_Hill.SAVE": b"stock"})
+        save_sets.finish_save_switch(self.prepare("vanilla", "mods"))
+        self.assertEqual(slots(), {"flower_hill.save": b"modded"})
+
+    def test_same_set_still_rejects_case_collisions(self):
+        record = save_sets._File("0" * 64, 0, 0)
+        with self.assertRaisesRegex(ValueError, "collide by case"):
+            save_sets._validate_inventory({"saves/A.save": record, "saves/a.SAVE": record}, ())
+
+    def test_partial_inventory_cannot_hide_a_saved_slot(self):
+        save = "saves/main.save"
+        write(self.profile, save, "stock")
+        save_sets.finish_save_switch(self.prepare("vanilla", "mods"))
+        write(self.profile, save, "modded")
+        storage = self.profile / "dt_save_backups/save-sets"
+        snapshot = storage / save_sets._read_state(storage)["sets"]["vanilla"] / "snapshot.json"
+        metadata = json.loads(snapshot.read_text(encoding="utf-8"))
+        del metadata["files"][save]
+        snapshot.write_text(json.dumps(metadata), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "snapshot failed verification"):
+            self.prepare("mods", "vanilla")
+        self.assertFalse(save_sets.has_pending_save_switch(self.profile))
+        self.assertEqual(self.read(save), "modded")
+
+    def test_lost_pending_target_cannot_turn_a_resume_into_a_fresh_loadout(self):
+        save = "saves/main.save"
+        write(self.profile, save, "vanilla")
+        save_sets.finish_save_switch(self.prepare("vanilla", "mods"))
+        write(self.profile, save, "modded")
+        transition = self.prepare("mods", "vanilla")
+        journal = self.profile / "dt_save_backups/save-sets/state.json"
+        valid = journal.read_bytes()
+        state = json.loads(valid)
+        state["pending"]["target_snapshot"] = None
+        journal.write_text(json.dumps(state), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "pending save switch"):
+            save_sets.finish_save_switch(transition)
+        self.assertEqual(self.read(save), "modded")
+        journal.write_bytes(valid)
+        save_sets.finish_save_switch(self.prepare(None, "vanilla"))
+        self.assertEqual(self.read(save), "vanilla")
+
     def test_upgrade_finishes_legacy_pending_switch_and_preserves_uncaptured_sidecars(self):
         save = "saves/flower_hill.save"
         recovery = "dt_qh400_abcd1234.qhsave.bak"

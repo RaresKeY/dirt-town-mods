@@ -172,6 +172,39 @@ class OfflineProfileDeploymentTests(unittest.TestCase):
         self.assertEqual(marker.read_bytes(), b"cloud metadata")
         self.assertEqual(sibling.read_bytes(), b"sibling sidecar")
 
+    def test_other_profile_cannot_discard_pending_deployment_receipt(self) -> None:
+        owner, other = self.root / "owner", self.root / "other"
+        package = self._official()
+        _write(owner, _SAVE, b"vanilla")
+        _write(other, _SAVE, b"other profile")
+
+        def apply():
+            return self._apply(package, profile=owner, switch_saves=True)
+
+        def uninstall():
+            return core.uninstall_from_steam(self.game, self.data, profile_dir=owner, switch_saves=True)
+
+        for switch, current in ((apply, b"vanilla"), (uninstall, b"modded")):
+            with patch.object(save_sets, "finish_save_switch", side_effect=OSError("interrupted")):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    switch()
+            self.assertTrue(save_sets.has_pending_save_switch(owner))
+            before = _files(self.game), _files(owner), _files(other)
+            with self.assertRaisesRegex(ValueError, "pending save-set switch"):
+                self._apply(package, profile=other)
+            with self.assertRaisesRegex(ValueError, "pending save-set switch"):
+                core.uninstall_from_steam(self.game, self.data, profile_dir=other, backup_saves=False)
+            self.assertEqual((_files(self.game), _files(owner), _files(other)), before)
+            self.assertEqual((owner / _SAVE).read_bytes(), current)
+            self.assertTrue(switch()["save_switch"]["switched"])
+            self.assertFalse(save_sets.has_pending_save_switch(owner))
+            if switch is apply:
+                _write(owner, _SAVE, b"modded")
+        self.assertEqual((owner / _SAVE).read_bytes(), b"vanilla")
+        self.assertEqual((other / _SAVE).read_bytes(), b"other profile")
+        self.assertEqual(apply()["save_switch"]["save_set_status"], "resumed")
+        self.assertEqual((owner / _SAVE).read_bytes(), b"modded")
+
     def test_unsupported_nested_profiles_fail_before_saving_pending_state(self) -> None:
         package = self._official()
         for relative in (_OFFLINE_PROFILE.parent / "other", _OFFLINE_PROFILE / "child", Path("out", "alternate")):
@@ -220,6 +253,59 @@ class OfflineProfileDeploymentTests(unittest.TestCase):
         self.assertEqual((self.profile / notes).read_bytes(), b"player map edits")
         self.assertFalse((self.profile / generated).exists())
         self.assertFalse(save_sets.has_pending_save_switch(self.profile))
+
+    def test_external_profile_map_removal_preserves_nested_cloud_marker(self) -> None:
+        profile = self.root / "external"
+        _write(profile, _SAVE, b"vanilla")
+        package = self._import("quarry", {"sites/quarry/quarry.toml": b'[site]\nname = "Quarry"\n'})
+        self._apply(package, profile=profile, switch_saves=True)
+        _write(profile, "sites/quarry/notes/steam_autocloud.vdf", b"cloud metadata")
+        before = _files(self.game), _files(profile)
+        with self.assertRaisesRegex(ValueError, "Steam Cloud marker"):
+            core.uninstall_from_steam(self.game, self.data, profile_dir=profile, switch_saves=True)
+        self.assertEqual((_files(self.game), _files(profile)), before)
+
+    def test_switching_map_revisions_does_not_mix_edits_between_save_sets(self) -> None:
+        descriptor = "sites/quarry/quarry.toml"
+        notes = "sites/quarry/notes.txt"
+        packaged = b'[site]\nname = "Quarry"\n'
+        edited = b'[site]\nname = "Quarry edits"\n'
+        revised = b'[site]\nname = "New quarry"\n'
+        _write(self.profile, _SAVE, b"stock progress")
+
+        def switch(contents):
+            package = self._import("quarry", {descriptor: contents})
+            return self._apply(package, profile=self.profile, switch_saves=True)["save_switch"]
+
+        self.assertEqual(switch(packaged)["save_set_status"], "kept")
+        _write(self.profile, descriptor, edited)
+        _write(self.profile, notes, b"notes for first revision")
+        _write(self.profile, _SAVE, b"first revision progress")
+        receipt = self.game / core.STATE_FILENAME
+        before = receipt.read_bytes()
+        with patch.object(core.saves, "preserve_modified_site_files", side_effect=OSError("backup failed")):
+            with self.assertRaisesRegex(OSError, "backup failed"):
+                switch(revised)
+        self.assertTrue(save_sets.has_pending_save_switch(self.profile))
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertEqual((self.profile / descriptor).read_bytes(), edited)
+        self.assertEqual((self.profile / notes).read_bytes(), b"notes for first revision")
+        self.assertEqual((self.profile / _SAVE).read_bytes(), b"first revision progress")
+
+        self.assertEqual(switch(revised)["save_set_status"], "parked")
+        self.assertEqual((self.profile / descriptor).read_bytes(), revised)
+        self.assertFalse((self.profile / notes).exists())
+        self.assertFalse((self.profile / _SAVE).exists())
+        _write(self.profile, _SAVE, b"second revision progress")
+
+        self.assertEqual(switch(packaged)["save_set_status"], "resumed")
+        self.assertEqual((self.profile / descriptor).read_bytes(), edited)
+        self.assertEqual((self.profile / notes).read_bytes(), b"notes for first revision")
+        self.assertEqual((self.profile / _SAVE).read_bytes(), b"first revision progress")
+        self.assertEqual(switch(revised)["save_set_status"], "resumed")
+        self.assertEqual((self.profile / descriptor).read_bytes(), revised)
+        self.assertFalse((self.profile / notes).exists())
+        self.assertEqual((self.profile / _SAVE).read_bytes(), b"second revision progress")
 
     def test_offline_profile_rejects_each_symlinked_component(self) -> None:
         package = self._official()

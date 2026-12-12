@@ -841,13 +841,24 @@ whether a previous save set can be resumed. The switch requires the same
 profile and game installation and defers when stock files have changed, a
 foreign loader is present, or pending in-game choices would change the loadout.
 
-Retry the same action after a failed switch. The pending journal retains the
-departing snapshot and records any unfinished save replacement. Standard
-Apply, Uninstall, and manual backup recovery retain their existing behavior
-outside a pending switch. Isolated tests cover two round trips, changed
-package bytes, edited map additions and deletions, exact sidecars, and recovery
-after interrupted Apply and Uninstall. In-game behavior and live Steam Cloud
-sync still need verification.
+When two loadouts use different revisions of the same map, the loader backs
+up departing edits before installing the next revision. The first visit uses
+the packaged map. Returning to a set restores its edits, additions, and
+deletions. A Steam Cloud marker inside a managed map blocks replacement or
+removal in both external and offline profiles. Separate sets can use different
+capitalization for a slot filename.
+A single set must have unambiguous filenames and directory names.
+
+Retry the same action with the original profile after a failed switch. Apply
+and Uninstall check both the selected profile and the deployment owner so
+changing profiles cannot discard a receipt needed for recovery. The loader
+checks the pending destination against the saved set index and verifies the
+archived file list and contents before replacing live saves.
+
+Isolated tests cover round trips, changed package bytes, edited map revisions,
+exact sidecars, incomplete snapshot records, and recovery after interrupted
+Apply and Uninstall. In-game behavior and live Steam Cloud sync still need
+verification.
 
 ### Review after a game update
 

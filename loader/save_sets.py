@@ -232,7 +232,9 @@ def _file(path: Path) -> _File | None:
     return _File(digest, info.st_size, info.st_mtime_ns)
 
 
-def _validate_inventory(files: dict[str, _File], sites: tuple[str, ...]) -> None:
+def _validate_inventory(
+    files: dict[str, _File], sites: tuple[str, ...], *, between_sets: bool = False,
+) -> None:
     if len(files) > _MAX_FILES or sum(record.size for record in files.values()) > _MAX_TOTAL_BYTES:
         raise ValueError("Save set exceeds its file or size limit")
     # Check directory spelling too. Cross-platform restores cannot distinguish these aliases.
@@ -241,7 +243,10 @@ def _validate_inventory(files: dict[str, _File], sites: tuple[str, ...]) -> None
         relative = _relative_path(value, sites)
         for path in (*relative.parents, relative):
             name = path.as_posix()
-            if folded.setdefault(name.casefold(), name) != name:
+            previous = folded.setdefault(name.casefold(), name)
+            # Each set is checked separately. During a switch the outgoing file
+            # is parked before its differently cased replacement arrives.
+            if previous != name and not (between_sets and previous in files and name in files):
                 raise ValueError(f"Save-set paths collide by case: {name}")
     for value in files:
         if any(parent.as_posix() in files for parent in PurePosixPath(value).parents):
@@ -332,9 +337,11 @@ def _read_snapshot(storage: Path, identifier: str, sites: tuple[str, ...]) -> _S
     _validate_inventory(files, sites)
     if not tracks_all_sidecars and any(_extended_sidecar(name) for name in files):
         raise ValueError(f"Save-set snapshot contains sidecars outside its recorded scope: {identifier}")
+    current = _collect(path / "files", sites, tracks_all_sidecars=tracks_all_sidecars)
+    if current.keys() != files.keys():
+        raise ValueError(f"Save-set snapshot failed verification: file list differs for {identifier}")
     for name, record in files.items():
-        current = _file(_location(path / "files", PurePosixPath(name)))
-        if not record.content_matches(current):
+        if not record.content_matches(current[name]):
             raise ValueError(f"Save-set snapshot failed verification: {name}")
     return _Snapshot(identifier, path, sites, files, _deployment(meta.get("deployment")), tracks_all_sidecars)
 
@@ -373,10 +380,16 @@ def _read_switch(state: dict, profile: Path, game: Path) -> SaveSwitch:
     pending = state.get("pending")
     if pending is None:
         raise ValueError("No save switch is pending")
-    if type(pending.get("keep_if_new")) is not bool:
+    source_key = _key(pending.get("source_key"))
+    target_key = _key(pending.get("target_key"))
+    if (
+        type(pending.get("keep_if_new")) is not bool
+        or source_key == target_key or state.get("active") not in (None, source_key)
+        or "target_snapshot" not in pending or pending["target_snapshot"] != state["sets"].get(target_key)
+    ):
         raise ValueError("Invalid pending save switch")
     return SaveSwitch(
-        profile, game, _key(pending.get("source_key")), _key(pending.get("target_key")),
+        profile, game, source_key, target_key,
         _site_names(pending.get("source_sites")), _site_names(pending.get("target_sites")),
         _snapshot_id(pending.get("id")),
     )
@@ -588,7 +601,7 @@ def finish_save_switch(transition: SaveSwitch, *, target_deployment: str | None 
         destination = _Snapshot(original.id, original.path, sites, retained, original.deployment, tracks_all_sidecars)
         status = "parked"
 
-    _validate_inventory(original.files | destination.files, sites)
+    _validate_inventory(original.files | destination.files, sites, between_sets=True)
     _check_live(live, original.files, destination.files)
     try:
         _replace(profile, storage, live, destination, sites, restoring_original=False)

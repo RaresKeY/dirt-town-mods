@@ -6236,7 +6236,7 @@ def _preflight_profile_payloads(
             if not SAFE_DIRNAME_RE.fullmatch(name) or ".." in name:
                 continue
             relative = PurePosixPath(folder, name)
-            if not _install_directory_exists(root, relative) or not offline:
+            if not _install_directory_exists(root, relative) or (not offline and folder != "sites"):
                 continue
             pending = [root / relative]
             while pending:
@@ -6245,13 +6245,13 @@ def _preflight_profile_payloads(
                 info = path.lstat()
                 if (stat.S_ISLNK(info.st_mode)
                         or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                    raise ValueError(f"The offline profile deployment contains a link: {path}")
+                    raise ValueError(f"The profile deployment contains a link: {path}")
                 if stat.S_ISDIR(info.st_mode):
                     pending.extend(path.iterdir())
                 elif not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
-                    raise ValueError(f"Expected an unlinked regular file in the offline profile: {path}")
+                    raise ValueError(f"Expected an unlinked regular file in the profile: {path}")
                 if path.name.casefold() in saves.STEAM_CLOUD_IGNORED:
-                    raise ValueError(f"The offline profile deployment contains a Steam Cloud marker: {path}")
+                    raise ValueError(f"The profile deployment contains a Steam Cloud marker: {path}")
 
 
 def _winmm_companion_path(value: str) -> PurePosixPath:
@@ -7107,6 +7107,21 @@ def require_steam_launch_ready(
         raise ValueError("Retry the pending save-set switch through the interrupted Apply or Uninstall before launching.")
 
 
+def _check_profile_recovery(
+    selected: Path | None, owner: Path | None, *, switch_saves: bool, action: str,
+) -> None:
+    from save_sets import has_pending_save_switch
+
+    # Changing the selected profile can still remove the owner's deployed
+    # maps and the receipt needed to complete an interrupted switch.
+    for profile in (selected, owner if owner != selected else None):
+        if profile is None:
+            continue
+        saves.require_no_pending_loader_restore(profile)
+        if not (switch_saves and profile == selected) and has_pending_save_switch(profile):
+            raise ValueError(f"Retry the pending save-set switch before {action}.")
+
+
 def _receipt_deployment_profile(game: Path, value: Any, selected: Path | None) -> Path | None:
     if not isinstance(value, str) or not value:
         return None
@@ -7920,8 +7935,9 @@ def deploy_to_steam(
         save_switch = None
         save_set_key = None
         vanilla_key = None
-        if effective_profile_dir is not None:
-            saves.require_no_pending_loader_restore(effective_profile_dir)
+        _check_profile_recovery(
+            effective_profile_dir, cleanup_profile, switch_saves=switch_saves, action="applying another loadout",
+        )
         if switch_saves:
             import save_sets
             from packs import compute_mod_content_sha256
@@ -7973,14 +7989,11 @@ def deploy_to_steam(
                 save_deployment = vanilla_key if save_set_key == vanilla_key else deployed
                 old["save_switch"] = save_sets.finish_save_switch(save_switch, target_deployment=save_deployment)
                 return old
-        elif effective_profile_dir is not None:
-            from save_sets import has_pending_save_switch
-
-            if has_pending_save_switch(effective_profile_dir):
-                raise ValueError("Retry the pending save-set switch before applying another loadout.")
 
         if cleanup_profile is not None:
-            for name in sorted(stale_maps):
+            # Two loadouts can deploy different revisions to the same map folder.
+            # Preserve departing edits separately before installing the new base.
+            for name in sorted(prev_maps if save_switch is not None else stale_maps):
                 if not SAFE_DIRNAME_RE.fullmatch(name) or ".." in name:
                     continue
                 kept = saves.preserve_modified_site_files(
@@ -8450,7 +8463,7 @@ def deploy_to_steam(
                         site_src = mmod.root_dir
                     site_dst = prof_sites_root / sname
                     player_edits: frozenset[str] = frozenset()
-                    if site_dst.exists():
+                    if site_dst.exists() and save_switch is None:
                         player_edits = frozenset(saves.modified_site_files(
                             effective_profile_dir, sname, site_dst, prev_deployed_fps,
                         ))
@@ -8805,8 +8818,9 @@ def uninstall_from_steam(
 
         save_switch = None
         stock_manifest: dict[str, str] = {}
-        if target_profile is not None:
-            saves.require_no_pending_loader_restore(target_profile)
+        _check_profile_recovery(
+            target_profile, saved_profile_dir, switch_saves=switch_saves, action="uninstalling",
+        )
         if switch_saves:
             import save_sets
 
@@ -8842,11 +8856,6 @@ def uninstall_from_steam(
                 target_profile, game_dir, source_key, vanilla_key,
                 source_sites=tuple(sorted(managed_maps)), source_deployment=source_deployment,
             )
-        elif target_profile is not None:
-            from save_sets import has_pending_save_switch
-
-            if has_pending_save_switch(target_profile):
-                raise ValueError("Retry the pending save-set switch before uninstalling.")
 
         save_plan = saves.inspect_uninstall_save_plan(target_profile, saved_meta)
         vf_sidecar_count = save_plan.vf_sidecar_count
