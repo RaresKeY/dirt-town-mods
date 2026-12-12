@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "release": "v0.6.10-rc5",
+  "release": "v0.6.10-rc6",
   "builds": {
     "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee": {
       "build_id": "27140130",
       "mods": {
         "<host>": {
-          "dll_sha256": "4338bdbbf162788db1092bb39aa3224225fbdc46f5a8f33c28f3fdb92d89632c",
+          "dll_sha256": "30047b7fc39e4999a0e6e461b78e15ce27eb122f5111f8bf80a362160e0d4dc5",
           "sites": [
             [
               7923954,
@@ -1960,7 +1960,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "a4587f4b224a788564e7d4d84b75710c5d8ad813770678d09d91bcf0d3d40149",
+          "dll_sha256": "2dab49a309f85b718dcb0cbf0a8b3071b52e6815841c1a32c94e8d057c3d3eca",
           "sites": [
             [
               3393374,
@@ -2963,7 +2963,7 @@
       "build_id": "27290801",
       "mods": {
         "<host>": {
-          "dll_sha256": "4338bdbbf162788db1092bb39aa3224225fbdc46f5a8f33c28f3fdb92d89632c",
+          "dll_sha256": "30047b7fc39e4999a0e6e461b78e15ce27eb122f5111f8bf80a362160e0d4dc5",
           "sites": [
             [
               8952553,
@@ -4851,7 +4851,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "a4587f4b224a788564e7d4d84b75710c5d8ad813770678d09d91bcf0d3d40149",
+          "dll_sha256": "2dab49a309f85b718dcb0cbf0a8b3071b52e6815841c1a32c94e8d057c3d3eca",
           "sites": [
             [
               4530814,
@@ -5842,7 +5842,7 @@
       "build_id": "27184849",
       "mods": {
         "<host>": {
-          "dll_sha256": "4338bdbbf162788db1092bb39aa3224225fbdc46f5a8f33c28f3fdb92d89632c",
+          "dll_sha256": "30047b7fc39e4999a0e6e461b78e15ce27eb122f5111f8bf80a362160e0d4dc5",
           "sites": [
             [
               8123922,
@@ -7838,7 +7838,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "a4587f4b224a788564e7d4d84b75710c5d8ad813770678d09d91bcf0d3d40149",
+          "dll_sha256": "2dab49a309f85b718dcb0cbf0a8b3071b52e6815841c1a32c94e8d057c3d3eca",
           "sites": [
             [
               3514590,
@@ -8853,7 +8853,7 @@
       "build_id": "27314317",
       "mods": {
         "<host>": {
-          "dll_sha256": "4338bdbbf162788db1092bb39aa3224225fbdc46f5a8f33c28f3fdb92d89632c",
+          "dll_sha256": "30047b7fc39e4999a0e6e461b78e15ce27eb122f5111f8bf80a362160e0d4dc5",
           "sites": [
             [
               9050345,
@@ -10741,7 +10741,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "a4587f4b224a788564e7d4d84b75710c5d8ad813770678d09d91bcf0d3d40149",
+          "dll_sha256": "2dab49a309f85b718dcb0cbf0a8b3071b52e6815841c1a32c94e8d057c3d3eca",
           "sites": [
             [
               4590974,
@@ -11732,7 +11732,7 @@
       "build_id": "27267753",
       "mods": {
         "<host>": {
-          "dll_sha256": "4338bdbbf162788db1092bb39aa3224225fbdc46f5a8f33c28f3fdb92d89632c",
+          "dll_sha256": "30047b7fc39e4999a0e6e461b78e15ce27eb122f5111f8bf80a362160e0d4dc5",
           "sites": [
             [
               8718761,
@@ -13626,7 +13626,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "a4587f4b224a788564e7d4d84b75710c5d8ad813770678d09d91bcf0d3d40149",
+          "dll_sha256": "2dab49a309f85b718dcb0cbf0a8b3071b52e6815841c1a32c94e8d057c3d3eca",
           "sites": [
             [
               4304766,
