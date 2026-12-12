@@ -264,6 +264,68 @@ void stock_mach05_oracle(
     }
 }
 
+void test_fifth_peer_transitions() {
+    struct Peer { uint64_t unused; int32_t slot; };
+    Peer a{0, 1}, b{0, 2}, c{0, 3}, d{0, -1}, host{0, 0};
+    uint8_t* peers[] = {reinterpret_cast<uint8_t*>(&a), nullptr, reinterpret_cast<uint8_t*>(&b),
+                        reinterpret_cast<uint8_t*>(&c), reinterpret_cast<uint8_t*>(&d)};
+    JoinTrace trace{};
+    char line[128]{};
+    unsigned logged = 0;
+    auto log = [&](const char* msg) {
+        assert(std::strlen(msg) < sizeof(line));
+        std::strcpy(line, msg);
+        ++logged;
+    };
+    auto observe = [&](unsigned count) { trace.observe(join_snapshot(true, 0, peers, peers + count), log); };
+    observe(4);
+    observe(4);
+    assert(logged == 1 && std::strcmp(line, "join role=H local=0 peers=-123------------ pending=0 duplicate=0 invalid=0") == 0);
+    observe(5);
+    assert(logged == 2 && std::strstr(line, "pending=1"));
+    observe(4); // Attempt ended without an assigned slot.
+    assert(logged == 3 && std::strstr(line, "pending=0"));
+
+    MpSharedState state{};
+    state.peer_p2p_mask16[2] = 0x0Au;
+    state.peer_ext_p2p_capable[3] = 1;
+    state.peer_f2_synced[3] = 1;
+    state.peer_queued_bytes[3] = 42;
+    clear_shared_state_for_slot(state, 3);
+    assert(state.peer_p2p_mask16[2] == 2 && !state.peer_ext_p2p_capable[3]);
+    assert(!state.peer_f2_synced[3] && !state.peer_queued_bytes[3]);
+    observe(3);
+    assert(std::strstr(line, "peers=-12-------------"));
+    d.slot = 3;
+    peers[3] = reinterpret_cast<uint8_t*>(&d);
+    observe(4);
+    assert(std::strstr(line, "peers=-123------------"));
+    c.slot = 4;
+    peers[4] = reinterpret_cast<uint8_t*>(&c);
+    observe(5);
+    assert(logged == 6 && std::strstr(line, "peers=-1234-----------"));
+    assert(route_slot(4).kind == BankKind::Base && route_slot(4).index == 4);
+    state.peer_p2p_mask16[3] = 0x12;
+    state.peer_f2_synced[4] = 1;
+    clear_shared_state_for_slot(state, 4);
+    assert(state.peer_p2p_mask16[3] == 2 && !state.peer_f2_synced[4]);
+
+    peers[4] = reinterpret_cast<uint8_t*>(&host);
+    trace.observe(join_snapshot(false, 4, peers, peers + 5), log);
+    assert(std::strcmp(line, "join role=C local=4 peers=0123------------ pending=0 duplicate=0 invalid=0") == 0);
+    a.slot = 15;
+    b.slot = 15;
+    d.slot = 16;
+    trace.observe(join_snapshot(false, UINT32_MAX, peers, peers + 5), log);
+    assert(std::strcmp(line, "join role=C local=? peers=0--------------F pending=0 duplicate=1 invalid=1") == 0);
+    for (unsigned i = 0; i < 2 * JoinTrace::limit; ++i)
+        observe(i % 2);
+    assert(logged == JoinTrace::limit + 1);
+    trace = {};
+    observe(0);
+    assert(logged == JoinTrace::limit + 2);
+}
+
 void test_16p_tables_and_routing() {
     for (uint32_t s = 0; s < 8u; ++s) {
         const BankRoute r = route_slot(s);
@@ -1093,6 +1155,7 @@ void run_microbenchmarks() {
 } // namespace
 
 int main() {
+    test_fifth_peer_transitions();
     test_16p_tables_and_routing();
     test_16p_hold_pairs_and_steam_ids_readers();
     test_ext_opcodes_stock_safety();

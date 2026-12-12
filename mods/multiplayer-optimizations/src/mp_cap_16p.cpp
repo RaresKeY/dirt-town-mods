@@ -2467,6 +2467,21 @@ void DT_WIN_ABI hook_rebuild_roster_trees(uint8_t* world, const void* roster_vec
     rebuild_roster_trees_impl(g_stock_rebuild_roster[Site], world, roster_vec_ptr);
 }
 
+dt_mp_opt::JoinTrace g_join_trace{};
+
+// Sample before stock dispatch, which can remove the sender or replace the peer vector.
+void trace_join_slots(const uint8_t* net, const void* world) {
+    if (!dt_mp_opt::g_mp_ctx.verbose || !net || g_join_trace.lines >= dt_mp_opt::JoinTrace::limit)
+        return;
+    const auto& no = dt_mp_opt::g_mp_ctx.net_off;
+    const auto begin = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_begin);
+    const auto end = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_end);
+    const uint32_t local = world
+        ? *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(world) + g_off_world_local_slot)
+        : UINT32_MAX;
+    g_join_trace.observe(dt_mp_opt::join_snapshot(net[no.is_host] != 0u, local, begin, end), dt_mp_opt::mp_log);
+}
+
 // Clear side tables & shared extension state alongside stock ClearPlayerHoldPairs(world, slot_or_neg1).
 void clear_player_hold_pairs_impl(ClearHoldPairsFn orig, void* world, int32_t slot) {
     if (orig) orig(world, slot);
@@ -2483,6 +2498,7 @@ void clear_player_hold_pairs_impl(ClearHoldPairsFn orig, void* world, int32_t sl
             dt_cap_ext_grain_mass[i] = 0.0f;
         dt_cap_ext_grain_any = 0u;
         clear_ext_roster_trees();
+        g_join_trace = {};
         dt_mp_opt::reset_mp_terrain_session_caches();
         dt_mp_opt::reset_mp_ghost_session_caches();
         dt_mp_opt::reset_mp_chain_net_session_caches();
@@ -2621,6 +2637,7 @@ void DT_WIN_ABI hook_send_status_pkt6(
     uint8_t throttle_flag
 ) {
     const auto& no = dt_mp_opt::g_mp_ctx.net_off;
+    trace_join_slots(net, world);
     const int32_t prev_sent_tick = net ? *reinterpret_cast<const int32_t*>(net + no.last_status_tick) : -1;
     g_in_send_status_pkt6 = true;
     dt_cap_send_status_pkt6_orig(net, world, tick, target_peer, throttle_flag);
@@ -2644,6 +2661,7 @@ void DT_WIN_ABI hook_net_recv_dispatch(
     uint8_t* peer,
     const StdVecU8* pkt
 ) {
+    trace_join_slots(net, world);
     if (peer && pkt && pkt->begin && pkt->end > pkt->begin) {
         const uint8_t* data = pkt->begin;
         const size_t len = static_cast<size_t>(pkt->end - pkt->begin);

@@ -42,6 +42,25 @@ and the guards around fixed eight-slot storage.
 - Set `DT_MP_OPT=off` to bypass all hooks cleanly for A/B testing or troubleshooting; set `DT_MP_OPT_LOG=1` for verbose init/runtime diagnostics.
 - Host sanitizer suites and offline multi-peer simulations cover the networking helpers. The Staging recipient patches passed exact stock byte checks and slot-boundary tests. Live verification still needs the fifth-player join and a full lobby with upper-slot disconnect and reuse.
 
+### Diagnosing a fifth-player join
+
+Use the same game build, runtime, Core and Multiplayer packages on all five
+machines. Check that both plugins loaded. Enable `DT_MP_OPT_LOG=1` on the host
+and joining clients before starting the game. Try the fifth join, have a guest
+leave, let the same joiner take the fourth place, then have the departing guest
+rejoin. Compare the host and joiner logs for each attempt, including any game
+messages about the assigned player number or a mod mismatch.
+
+The plugin logs changed slot snapshots on receive and status calls, up to
+128 per session. For example, a host might see
+`join role=H local=0 peers=-1234----------- pending=0 duplicate=0 invalid=0`.
+Slots use hexadecimal digits 0–F. A dash marks an absent peer slot and
+`local=?` means no valid local slot was observed. A client with `role=C local=4`
+has observed the fifth slot locally. The flags identify an unassigned peer,
+a repeated slot or a slot above 15. These lines omit names, account IDs,
+addresses and packet data. Short attempts may fall between samples. A missing
+slot alone cannot identify a rejection cause or confirm a mod mismatch.
+
 ## Build & Verify
 ```bash
 python3 mods/multiplayer-optimizations/build.py

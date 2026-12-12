@@ -28,6 +28,74 @@ constexpr uint8_t kMinStockSafeExtOpcode = 0xE0u;
 constexpr size_t kStatusPkt6WireBytes = 0x40u;
 constexpr size_t kStatusPkt6P2pMaskOffset = 0x3Fu;
 
+// Observe only slot numbers. Pending peers can disappear before the next status tick.
+struct JoinSnapshot {
+    uint16_t remote_slots = 0;
+    char local = '?';
+    bool host = false;
+    bool pending = false;
+    bool duplicate = false;
+    bool invalid = false;
+
+    bool operator==(const JoinSnapshot&) const = default;
+};
+
+inline JoinSnapshot join_snapshot(bool host, uint32_t local, uint8_t* const* begin, uint8_t* const* end) {
+    JoinSnapshot snapshot{};
+    snapshot.host = host;
+    if (local < kMaxPlayers)
+        snapshot.local = "0123456789ABCDEF"[local];
+    for (auto it = begin; it != end; ++it) {
+        if (!*it)
+            continue;
+        const int32_t slot = *reinterpret_cast<const int32_t*>(*it + 0x08u);
+        if (slot < 0) {
+            snapshot.pending = true;
+        } else if (static_cast<uint32_t>(slot) >= kMaxPlayers) {
+            snapshot.invalid = true;
+        } else {
+            const uint16_t bit = static_cast<uint16_t>(1u << slot);
+            snapshot.duplicate |= (snapshot.remote_slots & bit) != 0u;
+            snapshot.remote_slots |= bit;
+        }
+    }
+    return snapshot;
+}
+
+struct JoinTrace {
+    JoinSnapshot last{};
+    uint32_t lines = 0;
+    static constexpr uint32_t limit = 128;
+
+    template <typename Log>
+    void observe(JoinSnapshot snapshot, Log log) {
+        if (lines >= limit || (lines && snapshot == last))
+            return;
+        last = snapshot;
+        ++lines;
+        char message[96]{};
+        char* out = message;
+        auto append = [&](const char* text) {
+            while (*text && out < message + sizeof(message) - 1)
+                *out++ = *text++;
+        };
+        append(snapshot.host ? "join role=H local=" : "join role=C local=");
+        const char local[] = {snapshot.local, 0};
+        append(local);
+        append(" peers=");
+        char slots[kMaxPlayers + 1]{};
+        for (uint32_t i = 0; i < kMaxPlayers; ++i)
+            slots[i] = (snapshot.remote_slots & (1u << i)) ? "0123456789ABCDEF"[i] : '-';
+        append(slots);
+        append(snapshot.pending ? " pending=1" : " pending=0");
+        append(snapshot.duplicate ? " duplicate=1" : " duplicate=0");
+        append(snapshot.invalid ? " invalid=1" : " invalid=0");
+        log(message);
+        if (lines == limit)
+            log("join trace limit reached for this session");
+    }
+};
+
 // Matches stock 0x88-byte sliding sequence deduplication window layout.
 struct ReplayWindow {
     uint8_t active;
