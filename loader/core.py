@@ -7335,9 +7335,26 @@ def deploy_to_steam(
                         f"Skipped '{mod.id}' because it requires {', '.join(blocked[mod.id])}."
                     )
         else:
+            if detected_build is None:
+                # Steam's build number is useful for diagnostics, never for choosing a checksum list.
+                if steam_manifest_build and re.fullmatch(r"[0-9]{1,16}", steam_manifest_build):
+                    if steam_manifest_build in {bid for bid, _ in KNOWN_STOCK_BUILDS.values()}:
+                        raise ValueError(
+                            f"Steam reports build {steam_manifest_build}, but dirttown.exe does not match. "
+                            "Verify the game files in Steam before applying mods."
+                        )
+                    raise ValueError(
+                        f"Steam reports build {steam_manifest_build}. This loader does not recognize "
+                        "dirttown.exe. Use a supported game build or update the loader and mods."
+                    )
+                raise ValueError(
+                    "Expected untouched stock files. Build verification failed for dirttown.exe. "
+                    "Check the game folder and the supported builds."
+                )
             if verify_depot:
-                manifest_to_use = manifest_name or STOCK_MANIFEST
-                stock_manifest = load_stock_manifest(loader_dir, manifest_to_use)
+                if manifest_name is None:
+                    raise ValueError(f"Missing stock file checksum manifest for build {detected_build}")
+                stock_manifest = load_stock_manifest(loader_dir, manifest_name)
                 bad = _check_stock_files(
                     game_dir,
                     stock_manifest,
@@ -7353,7 +7370,7 @@ def deploy_to_steam(
                 if hard_bad:
                     preview = ", ".join(hard_bad[:5]) + (" ..." if len(hard_bad) > 5 else "")
                     raise ValueError(
-                        f"Stock build {detected_build or BUILD_ID} verification failed for {len(hard_bad)} file(s): {preview}"
+                        f"Stock build {detected_build} verification failed for {len(hard_bad)} file(s): {preview}"
                     )
                 if soft_bad:
                     data_pack_modified = "data.pack" in soft_bad
@@ -7361,11 +7378,7 @@ def deploy_to_steam(
                         "Modified data.pack detected (compatible — likely from another mod manager). "
                         "Stock dirttown.exe verified."
                     )
-                active_build = detected_build or BUILD_ID
-            elif detected_build is None:
-                raise ValueError(f"Expected untouched stock Dirt Town Steam build {BUILD_ID} dirttown.exe")
-            else:
-                active_build = detected_build
+            active_build = detected_build
 
             for mod in enabled_mods:
                 if not mod.manifest_supports_exe(exe_hash):

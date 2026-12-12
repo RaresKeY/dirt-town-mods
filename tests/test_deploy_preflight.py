@@ -137,6 +137,24 @@ class TestDeployPreflight(unittest.TestCase):
             profile_dir=self.profile, verify_depot=False, backup_saves=False, **options,
         )
 
+    def test_new_steam_build_does_not_compare_against_an_unrelated_depot(self):
+        mod = self._native("station")
+        library = self.root / "steamapps"
+        (library / "common").mkdir(parents=True)
+        self.game = self.game.rename(library / "common/Dirt Town")
+        _write(self.game, "dirttown.exe", b"new staging executable")
+        _write(library, "appmanifest_5275590.acf", b'"AppState" { "appid" "5275590" '
+               b'"buildid" "27314317" "UserConfig" { "BetaKey" "staging2" } }')
+        before = _image(self.game), _image(self.profile)
+        for verify in (True, False):
+            with self.subTest(verify=verify), patch.object(core, "load_stock_manifest") as stock:
+                with self.assertRaisesRegex(ValueError, r"Steam reports build 27314317") as caught:
+                    core.deploy_to_steam(self.game, [mod], self.kit, self.data, LOADER_DIR,
+                                         profile_dir=self.profile, verify_depot=verify)
+                stock.assert_not_called()
+                self.assertNotIn("27184849", str(caught.exception))
+                self.assertEqual((_image(self.game), _image(self.profile)), before)
+
     def _inspect_game(self) -> core.GameStatus:
         return core.inspect_game(
             self.game, self.kit, LOADER_DIR, profile_dir=self.profile, data_dir=self.data, full_verify=True,

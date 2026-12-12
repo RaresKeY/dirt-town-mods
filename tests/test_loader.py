@@ -330,8 +330,9 @@ class TestLoader(unittest.TestCase):
             (game_dir / shader).write_bytes(b"synthetic updated shader")
             data_dir = root / "loader-data"
 
-            with self.assertRaisesRegex(ValueError, "verification failed.*terrain_culvert_fs"):
-                core.deploy_to_steam(game_dir, [], kit_dir, data_dir, kit_dir)
+            with patch.object(core, "STOCK_EXE_SHA256", sha256_bytes(stock["dirttown.exe"])):
+                with self.assertRaisesRegex(ValueError, "verification failed.*terrain_culvert_fs"):
+                    core.deploy_to_steam(game_dir, [], kit_dir, data_dir, kit_dir)
             self.assertFalse((game_dir / core.HOST_DLL_NAME).exists())
             self.assertFalse((game_dir / core.STATE_FILENAME).exists())
             self.assertEqual((game_dir / "dirttown.exe").read_bytes(), stock["dirttown.exe"])

@@ -94,6 +94,11 @@ before writing.
 ### 4. Install Health & Migration Report (`inspect_game()`)
 `inspect_game()` extends `GameStatus` with `steam_branch`, `steam_manifest_build`, `profile_dir`, `foreign_host_kind` (`"modloader-api"`, `"componentopierce-sideloader"`, `"jewaldt-mod-menu"`, or `"foreign-version-dll"`), `active_non_native`, standalone `dt_chainload_*.dll` auto-discovery awareness, and structured `GameHealthIssue(severity, code, title, detail, action)` records covering:
 - Disk-modified `dirttown.exe` (manifest reports a known stock build whose SHA-256 no longer matches — recommends Steam file verification).
+- Apply only compares a game against the stock file list for its recognized
+  executable hash. If the hash is unknown and no update-safe selection
+  applies, the loader reports the build Steam supplied, when available.
+  A Steam build number alone cannot enable pinned native plugins. A known
+  build number with an unexpected executable prompts Steam verification.
 - Unrecognized Steam builds display update-safe survival guidance. Staging `27267753` and later builds are expected to read `format = 2` official packs.
 - Non-blocking Official `0.2.0` format guidance (`official_format_guidance`): inspects `<profile>/mods/*/mod.toml` against `expected_official_format_for_build()` and surfaces clear informational notes when `format = 1/2` packs sit in a Public `0.1.0` install (`27184849`/`27140130`), when `format = 1` packs sit in a Staging `27267753+` install, or when `format = 2` packs target an earlier Staging build.
 - Modified `data.pack` (non-fatal info notice).
