@@ -33,7 +33,7 @@ Customize every Keyboard, Mouse button, Gamepad button, Trigger, or Stick direct
 - **`R`** (`LB + A` hold on pad): Refuel on ground when turbine is off or at idle *(also available in **MOD SETTINGS → QH-400 HELICOPTER**)*
 - **`Space` (hold) / `J` (toggle)** (`A` hold / `LS` click on pad): **Hold Grade / Hover Lock** (holds altitude and damps horizontal drift)
 - **`N`** (`B` on pad): Toggle **SAS Auto-Level ↔ Float (Raw Manual)**
-- **`C`** (`RB` on pad): Switch **Chase Camera ↔ Pilot Cab Cockpit**
+- **`C`** (`RB` on pad): Switch **Chase Camera ↔ Pilot Cab Cockpit**. The cab hides the tow-chain preview. Your tool stays selected when you switch back or leave the helicopter.
 - **`V`** (`RS` click on pad): Snap camera behind tail
 - **`L`** (`X` on pad): Toggle twin chin searchlights & volumetric beams
 - **`O`** (`LB + Y` on pad): Open / close crew doors *(works both seated and on foot beside the helicopter)*

@@ -99,7 +99,28 @@ static void test_summon_clearance() {
           "Failed search leaves the existing helicopter and output untouched");
 }
 
+static void test_cab_tow_preview() {
+    for (int32_t tool = -1; tool <= 10; ++tool) {
+        struct Selection { uint32_t before; int32_t current; uint32_t after; };
+        Selection selection{0x12345678u, tool, 0xabcdef01u};
+        unsigned calls = 0;
+        for (bool cab : {false, true, true, false, true, false}) {
+            qh_pose::prepare_crew_pose(cab, &selection.current, [&] {
+                ++calls;
+                check(selection.current == (cab && tool == 3 ? 0 : tool), "only cab chain preview hidden");
+            });
+            check(selection.current == tool, "tool restored before next simulation or exit");
+            check(selection.before == 0x12345678u && selection.after == 0xabcdef01u, "adjacent fields preserved");
+        }
+        check(calls == 6, "stock pose preparation runs once per frame");
+    }
+    bool prepared = false;
+    qh_pose::prepare_crew_pose(true, nullptr, [&] { prepared = true; });
+    check(prepared, "missing selection leaves stock pose preparation active");
+}
+
 int main() {
+    test_cab_tow_preview();
     test_summon_clearance();
     // 1) Freestanding math accuracy checks
     for (int i = -180; i <= 180; i += 15) {

@@ -17,6 +17,21 @@
 
 namespace qh_pose {
 
+// The local tow preview reads the world selection during pose preparation,
+// independently of the Walker tool flags. Never change the simulation's selection.
+template <typename Prepare>
+inline void prepare_crew_pose(bool local_cab, int32_t* selected_tool, Prepare prepare) {
+    constexpr int32_t tow_chain = 3;
+    constexpr int32_t empty_hand = 0;
+    if (!local_cab || !selected_tool || *selected_tool != tow_chain) {
+        prepare();
+        return;
+    }
+    *selected_tool = empty_hand;
+    prepare();
+    *selected_tool = tow_chain;
+}
+
 // Exact 0xE0-byte Dirt Town DtIkTarget struct consumed by PoseSeatedAvatar (seat-local floats).
 struct alignas(16) DtIkTarget {
     float rest_anchor[4];         // +0x00: seat-local rest reference (used by foot IK & non-direct mode)
