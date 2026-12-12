@@ -3815,7 +3815,6 @@ void poll_local_vehicle_controls(void* world, float dt) {
 
     // Baja LB+D-Left winch reset when winch is attached (otherwise falls through to cycle_layout on excavation rigs)
     const bool pad_dl_edge = pad.connected && pad.dpad_left && !prev_pad.dpad_left;
-    const bool pad_dr_edge = pad.connected && pad.dpad_right && !prev_pad.dpad_right;
     if (!is_skid && !is_trencher && v.chain.winch_attached != 0u && pad.connected && pad.lb && pad_dl_edge) {
         v.chain.detach_winch();
         set_toast("Winch detached");
@@ -3928,10 +3927,8 @@ void poll_local_vehicle_controls(void* world, float dt) {
     }
     // Blueprint / Laser Grade-Grid elevation offset nudge (, / . or S70 LB+D-Left/Right)
     if (is_skid || is_trencher) {
-        const bool pad_grade_up = is_skid && pad.connected && pad.lb && pad_dr_edge;
-        const bool pad_grade_dn = is_skid && pad.connected && pad.lb && pad_dl_edge;
-        const bool g_up = act_pressed(dt_vf::GradeNudgeUp, pad_grade_up);
-        const bool g_dn = act_pressed(dt_vf::GradeNudgeDown, pad_grade_dn);
+        const bool g_up = act_pressed(dt_vf::GradeNudgeUp, pad_act.grade_nudge_up);
+        const bool g_dn = act_pressed(dt_vf::GradeNudgeDown, pad_act.grade_nudge_down);
         if (g_up != g_dn) {
             const float step_m = dt_vf::safe_read_grade_step_m(world, make_grade_lookup_offsets());
             g_vf_grade_offset_m = dt_vf::nudge_grade_offset_m(g_vf_grade_offset_m, g_up ? +1 : -1, step_m);
@@ -3992,8 +3989,6 @@ void poll_local_vehicle_controls(void* world, float dt) {
     kb.z = sc_down(29 /* Z */);
     kb.x = sc_down(27 /* X */);
     kb.u = sc_down(24 /* U */);
-    kb.comma = sc_down(54 /* Comma */);
-    kb.period = sc_down(55 /* Period */);
     kb.space = vf_eval_kb_down(dt_vf::Handbrake, kbd, kcount, cur_mouse);
     kb.lmb = g_mouse_lmb_down;
     kb.rmb = g_mouse_rmb_down;

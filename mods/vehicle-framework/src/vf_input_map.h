@@ -40,7 +40,6 @@ struct VehicleKbMouseRaw {
     bool kp8 = false, kp2 = false;
     bool r = false, e = false, t = false, g = false;
     bool z = false, x = false, u = false;
-    bool comma = false, period = false;
     bool space = false;
     bool lmb = false, rmb = false;
     bool ui_wants_mouse = false;
@@ -57,7 +56,6 @@ struct MappedVehicleInputs {
     float cam_stick_x = 0.0f;  // Shaped right-stick camera look X (+ right)
     float cam_stick_y = 0.0f;  // Shaped right-stick camera look Y (+ down)
     float winch_reel  = 0.0f;  // [-1..+1] -1 = reel in (LB+D-Up), +1 = pay out (LB+D-Down)
-    float grade_nudge = 0.0f;  // [-1..+1] S70 bucket grade nudge (LB+D-Left/Right or ,/.)
 };
 
 /* Complete non-conflicting gamepad rising-edge & held chord outputs across all VF vehicles.
@@ -98,7 +96,7 @@ struct VfPadActions {
     bool auto_level = false;        // A (!LB) on S70
     bool grade_follow = false;      // LB + LS Click on S70
     bool quick_attach = false;      // X (!LB) on S70
-    float grade_nudge = 0.0f;       // [-1..+1] LB + D-Right (+1) / LB + D-Left (-1) on S70
+    bool grade_nudge_up = false, grade_nudge_down = false;
 
     // TX240 Trencher specific
     bool chain_clutch = false;      // RB (!LB) on TX240
@@ -158,9 +156,8 @@ inline VfPadActions map_gamepad_actions(
         a.auto_level        = !lb && a_edge;
         a.grade_follow      =  lb && ls_edge;
         a.quick_attach      = !lb && x_edge;
-        if (lb) {
-            a.grade_nudge = (pad.dpad_right ? 1.0f : 0.0f) - (pad.dpad_left ? 1.0f : 0.0f);
-        }
+        a.grade_nudge_up    = lb && dr_edge;
+        a.grade_nudge_down  = lb && dl_edge;
     } else if (is_trencher) {
         a.lights            = !lb && x_edge;
         a.wiper             =  lb && rb_edge;
@@ -340,14 +337,6 @@ inline MappedVehicleInputs map_vehicle_controls(
             }
             break;
         }
-
-        float grade_nudge = (kb.comma ? 1.0f : 0.0f) - (kb.period ? 1.0f : 0.0f);
-        if (pad.connected && pad.lb) {
-            grade_nudge += (pad.dpad_right ? 1.0f : 0.0f) - (pad.dpad_left ? 1.0f : 0.0f);
-        }
-        grade_nudge = clampf(grade_nudge, -1.0f, 1.0f);
-        bkt_cmd += grade_nudge * 0.45f;
-        out.grade_nudge = grade_nudge;
 
         // Vanilla Dozer brake: Space on KB, D-Pad Left (!LB) on Gamepad (B toggles Boom Float; LB+D-Left nudges grade!)
         out.handbrake = (kb.space || (pad.connected && !pad.lb && pad.dpad_left)) ? 1.0f : 0.0f;

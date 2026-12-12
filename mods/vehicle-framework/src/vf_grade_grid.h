@@ -538,6 +538,10 @@ inline float nudge_grade_offset_m(float cur_offset_m, int dir, float step_m = kD
     return next;
 }
 
+inline bool s70_manual_boom_override(float input) {
+    return input > 0.01f || input <= -0.05f;
+}
+
 /* S70 skid-steer boom auto-grade controller:
  *   - Returns boom-rate command in [-0.85, +0.85] driving cut_fill_m -> 0
  *     (cut_fill_m > 0 => edge too high => lower boom < 0; cut_fill_m < 0 => edge too low => raise > 0).
@@ -555,7 +559,7 @@ inline float compute_s70_grade_follow_boom_cmd(
     if (!grade.valid || !isfinite_f(grade.cut_fill_m)) return 0.0f;
     if (!isfinite_f(cur_boom_rad) || !isfinite_f(min_boom_rad) || !isfinite_f(max_boom_rad)) return 0.0f;
     if (max_boom_rad <= min_boom_rad) return 0.0f;
-    if (!isfinite_f(manual_boom_input) || manual_boom_input > 0.01f || manual_boom_input <= -0.05f) return 0.0f;
+    if (!isfinite_f(manual_boom_input) || s70_manual_boom_override(manual_boom_input)) return 0.0f;
 
     const float gain = (isfinite_f(kp) && kp > 0.0f) ? kp : 2.6f;
     const float db   = (isfinite_f(deadband_m) && deadband_m >= 0.0f) ? deadband_m : 0.012f;

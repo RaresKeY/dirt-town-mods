@@ -6021,6 +6021,85 @@ int main() {
             assert(std::fabs(sv.anim.actuator_val[0] - locked_boom) < 1e-4f);
         }
 
+        // Commands crossing the BICS threshold must use the new interlock state.
+        {
+            auto w = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            w->init_defaults();
+            const uint32_t uid = w->spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.12, 0.0}, 0.0f, false, false);
+            assert(w->enter_seat(uid, 0, false));
+            auto& sv = w->vehicles[w->find_vehicle_slot_by_uid(uid)];
+            auto tick = [&] { w->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr); };
+            auto effective = [&] {
+                dt_vf::DriveControls ctrl{};
+                dt_vf::UndercarriageSpec uc{};
+                float mass = 0.0f;
+                dt_vf::Vec3 com{};
+                w->build_ground_substep_params(sv, w->blueprints[sv.blueprint_idx], true, ctrl, uc, mass, com);
+                return ctrl;
+            };
+            for (bool use_float : {true, false}) {
+                for (float manual : {0.25f, -0.05f}) {
+                    sv.op.lap_bar_rad = 0.20f;
+                    sv.op.lap_bar_up_target = 0u;
+                    sv.op.hydraulics_interlocked = 1u;
+                    sv.op.boom_float = use_float;
+                    sv.op.grade_follow = !use_float;
+                    sv.anim.actuator_val[0] = 0.55f;
+                    sv.controls.actuator_cmd[0] = manual;
+                    sv.controls.grade_follow_boom_cmd = -0.80f;
+                    tick();
+                    assert(!sv.op.hydraulics_interlocked);
+                    assert(!sv.op.boom_float && !sv.op.grade_follow);
+                    assert(sv.controls.grade_follow_boom_cmd == 0.0f);
+                    assert(effective().actuator_cmd[0] == manual);
+                    const float held = sv.anim.actuator_val[0];
+                    assert((held - 0.55f) * manual > 0.0f);
+                    sv.controls.actuator_cmd[0] = 0.0f;
+                    for (int f = 0; f < 60; ++f) tick();
+                    assert(std::fabs(sv.anim.actuator_val[0] - held) < 1e-4f);
+                }
+            }
+            sv.controls.throttle = 1.0f;
+            sv.controls.steer = 0.65f;
+            for (int f = 0; f < 25; ++f) tick();
+            assert(effective().throttle > 0.5f && effective().steer > 0.3f);
+            sv.op.lap_bar_rad = 0.17f;
+            sv.op.lap_bar_up_target = 1u;
+            tick();
+            assert(sv.op.hydraulics_interlocked);
+            const auto locked = effective();
+            assert(locked.throttle == 0.0f && locked.signed_drive == 0.0f);
+            assert(locked.steer == 0.0f && locked.brake == 1.0f);
+            sv.controls.throttle = sv.controls.steer = 0.0f;
+            sv.op.lap_bar_up_target = 0u;
+            tick();
+            assert(!sv.op.hydraulics_interlocked);
+            assert(effective().signed_drive == 0.0f && effective().steer == 0.0f);
+        }
+
+        // A grade step is a discrete action, independent of continuous bucket tilt.
+        for (bool up : {true, false}) {
+            dt_vf::GamepadRawState prev{};
+            prev.connected = prev.lb = true;
+            auto pad = prev;
+            pad.dpad_right = up;
+            pad.dpad_left = !up;
+            const auto edge = dt_vf::map_gamepad_actions(pad, prev, true, false);
+            assert(edge.grade_nudge_up == up && edge.grade_nudge_down == !up);
+            const auto held = dt_vf::map_gamepad_actions(pad, pad, true, false);
+            assert(!held.grade_nudge_up && !held.grade_nudge_down);
+            const auto tx = dt_vf::map_gamepad_actions(pad, prev, false, true);
+            assert(!tx.grade_nudge_up && !tx.grade_nudge_down && tx.horn_pressed == up && tx.cycle_layout == !up);
+            using Layout = dt_vf::SkidControlLayout;
+            for (auto layout : {Layout::ClassicKb, Layout::PadHoldLb, Layout::FarmSimMouse,
+                                Layout::TrackLevers, Layout::DualStickIso}) {
+                dt_vf::VehicleKbMouseRaw kb{};
+                assert(dt_vf::map_vehicle_controls(true, layout, kb, pad).bucket_cmd == 0.0f);
+                kb.right = true;
+                assert(dt_vf::map_vehicle_controls(true, layout, kb, pad).bucket_cmd == 1.0f);
+            }
+        }
+
         // 42f. Vanilla Dirt Town Camera Parity: Chase camera holds chosen yaw & elevation for 5.0 s across
         //      ALL speeds (0, Creep 1.26, Work 2.45, Travel 3.60, Reverse 3.00/-3.00, Baja 25.0 m/s);
         //      Cab holds chosen look stopped & driving; Cutting-Edge/Rear hold authored angles;

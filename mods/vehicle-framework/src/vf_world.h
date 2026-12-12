@@ -17,6 +17,7 @@
 #include "vf_catalog_spawn.h"
 #include "vf_chain_hooks.h"
 #include "vf_collision.h"
+#include "vf_grade_grid.h"
 #include "vf_grain_tools.h"
 #include "vf_locomotion.h"
 #include "vf_math.h"
@@ -2462,6 +2463,11 @@ struct VehicleFrameworkWorld {
                 eff_ctrl.actuator_cmd[3] = (absf(conv_err) > 0.015f) ? clampf(conv_err * 3.5f, -1.0f, 1.0f) : 0.0f;
             }
 
+            eff_ctrl.throttle = v.smooth_throttle;
+            eff_ctrl.signed_drive = v.smooth_drive_signed;
+            eff_ctrl.use_signed_drive = 1u;
+            eff_ctrl.brake = v.smooth_brake;
+            eff_ctrl.steer = v.smooth_steer;
             const bool interlocked = bp.meta.has_cap(kCapBicsInterlock) && (v.op.hydraulics_interlocked != 0u);
             if (interlocked) {
                 eff_ctrl.throttle = 0.0f;
@@ -2521,12 +2527,12 @@ struct VehicleFrameworkWorld {
                 } else {
                     // Canonical boom priority (aligned with official Dirt Town crawler_dozer.luau):
                     //   1) BICS interlock already forced actuator_cmd[0] = 0 above.
-                    //   2) Deliberate manual Raise (> +0.01) or Lower (< -0.05) ALWAYS wins (never replaced by -0.35 Float).
+                    //   2) Deliberate manual Raise (> +0.01) or Lower (<= -0.05) ALWAYS wins (never replaced by -0.35 Float).
                     //   3) Seated & engine healthy: mutually exclusive Boom Float or Grade Follow, else hold manual.
                     //   4) Unoccupied or flooded: hold 0.0f (never drop boom unattended).
                     const float manual_boom = isfinite_f(v.controls.actuator_cmd[0])
                         ? clampf(v.controls.actuator_cmd[0], -1.0f, 1.0f) : 0.0f;
-                    if (manual_boom > 0.01f || manual_boom < -0.05f) {
+                    if (s70_manual_boom_override(manual_boom)) {
                         eff_ctrl.actuator_cmd[0] = manual_boom;
                     } else if (v.auth.driver_slot >= 0 && !v.engine_flooded) {
                         if (bp.meta.has_cap(kCapBoomFloat) && v.op.boom_float != 0u) {
@@ -2551,11 +2557,6 @@ struct VehicleFrameworkWorld {
                     }
                 }
             }
-            eff_ctrl.throttle = v.smooth_throttle;
-            eff_ctrl.signed_drive = v.smooth_drive_signed;
-            eff_ctrl.use_signed_drive = 1u;
-            eff_ctrl.brake = v.smooth_brake;
-            eff_ctrl.steer = v.smooth_steer;
         }
         out_payload_kg = 0.0f;
         Vec3 payload_pos_local{};
@@ -3206,22 +3207,6 @@ struct VehicleFrameworkWorld {
             if (v.gear_shift_sfx_cooldown_s > 0.0f) v.gear_shift_sfx_cooldown_s = maxf(0.0f, v.gear_shift_sfx_cooldown_s - dt);
             frame_prev_dig[i] = v.last_tool_dig_load;
 
-            // Phase A: Canonical manual boom disarm (aligned with Dirt Town crawler_dozer.luau).
-            // Any deliberate Raise (> +0.01) or Lower (< -0.05) while seated & unlocked immediately
-            // releases Boom Float and Grade Follow so releasing Raise holds height instead of dropping.
-            if (local_auth && v.auth.driver_slot >= 0 && v.op.hydraulics_interlocked == 0u) {
-                const float manual_boom = isfinite_f(v.controls.actuator_cmd[0]) ? v.controls.actuator_cmd[0] : 0.0f;
-                if (manual_boom > 0.01f || manual_boom < -0.05f) {
-                    v.op.boom_float = 0u;
-                    v.op.grade_follow = 0u;
-                    v.controls.grade_follow_boom_cmd = 0.0f;
-                }
-            }
-            if (bp.meta.has_cap(kCapDepthHold) && local_auth && v.op.hydraulics_interlocked == 0u
-                && v.trencher.depth_hold_enabled != 0u && absf(v.controls.actuator_cmd[0]) > 0.12f) {
-                v.trencher.depth_hold_enabled = 0u;
-            }
-
             if (bp.meta.has_cap(kCapAutoGearSfx) && local_auth) {
                 bool shifted = false;
                 if (v.controls.reverse_gear != v.prev_rev_gear || v.controls.low_range != v.prev_low_range) {
@@ -3278,19 +3263,27 @@ struct VehicleFrameworkWorld {
 
             if (local_auth) {
                 const bool hyd_locked = bp.meta.has_cap(kCapBicsInterlock) && (v.op.hydraulics_interlocked != 0u);
-                const float d_tgt = hyd_locked
-                    ? 0.0f
-                    : (v.controls.reverse_gear ? -v.controls.throttle : v.controls.throttle);
-                const float b_tgt = hyd_locked ? 1.0f : v.controls.brake;
-                const float s_tgt = hyd_locked ? 0.0f : v.controls.steer;
+                // Use this tick's lap-bar state, including the first tick that accepts a manual command.
+                const float manual_boom = v.controls.actuator_cmd[0];
+                if (!hyd_locked && v.auth.driver_slot >= 0 && isfinite_f(manual_boom)
+                    && s70_manual_boom_override(manual_boom)) {
+                    v.op.boom_float = 0u;
+                    v.op.grade_follow = 0u;
+                    v.controls.grade_follow_boom_cmd = 0.0f;
+                }
+                if (!hyd_locked && bp.meta.has_cap(kCapDepthHold) && v.trencher.depth_hold_enabled != 0u
+                    && absf(manual_boom) > 0.12f) {
+                    v.trencher.depth_hold_enabled = 0u;
+                }
+                const float d_tgt = v.controls.reverse_gear ? -v.controls.throttle : v.controls.throttle;
                 auto ramp_axis = [&](float cur, float tgt, float rise_s) -> float {
                     if (rise_s <= 0.01f) return tgt;
                     return exp_smooth(cur, tgt, (1.0f / rise_s) * 2.4f, dt);
                 };
-                v.smooth_drive_signed = ramp_axis(v.smooth_drive_signed, clampf(d_tgt, -1.0f, 1.0f), v.undercarriage.throttle_rise_s);
+                v.smooth_drive_signed = hyd_locked ? 0.0f : ramp_axis(v.smooth_drive_signed, clampf(d_tgt, -1.0f, 1.0f), v.undercarriage.throttle_rise_s);
                 v.smooth_throttle     = absf(v.smooth_drive_signed);
-                v.smooth_brake        = ramp_axis(v.smooth_brake,    b_tgt, v.undercarriage.brake_rise_s);
-                v.smooth_steer        = ramp_axis(v.smooth_steer,    s_tgt, v.undercarriage.steer_rise_s);
+                v.smooth_brake        = hyd_locked ? 1.0f : ramp_axis(v.smooth_brake, v.controls.brake, v.undercarriage.brake_rise_s);
+                v.smooth_steer        = hyd_locked ? 0.0f : ramp_axis(v.smooth_steer, v.controls.steer, v.undercarriage.steer_rise_s);
 
                 if (is_trencher) {
                     const float raw_boom = hyd_locked ? 0.0f : clampf(v.controls.actuator_cmd[0], -1.0f, 1.0f);

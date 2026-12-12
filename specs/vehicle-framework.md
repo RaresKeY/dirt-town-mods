@@ -46,9 +46,13 @@ equipment row to three buttons so tyre pressure and the winch remain visible.
 ## S70 controls and vehicle clearance verification
 
 On the S70, deliberate boom input takes priority over Boom Float and Grade
-Follow and disarms both assists until the operator re-enables one. Bucket
-Auto-Level still compensates tilt. Boarding clears persisted boom assists, and
-the BICS interlock inhibits boom movement. Check raised-bucket hold on and off
+Follow and disarms both assists until the operator re-enables one. This applies
+from the first unlocked tick for raise above 1% or lower at 5% or more.
+Bucket Auto-Level still compensates tilt. Grade nudge (comma or period,
+LB + D-pad left or right) changes the grade once per press without tilting
+the bucket. Boarding clears persisted boom assists. When the BICS interlock
+engages, it inhibits boom movement, clears drive and steering commands and
+applies full braking on that tick. Check raised-bucket hold on and off
 a grade with keyboard and gamepad, including light stick input with Float
 active, custom boom bindings, and a save with assists enabled. Verify Float,
 Grade Follow, and Auto-Level separately.

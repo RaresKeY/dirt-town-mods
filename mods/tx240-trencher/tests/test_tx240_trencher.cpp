@@ -1930,6 +1930,25 @@ int main() {
     {
         auto flat_ground = [](double, double, float, void*) -> float { return 0.0f; };
         auto dry_water   = [](double, double, float, void*) -> float { return -50.0f; };
+        // A blocked manual command must cancel Depth Hold only once the lap bar permits motion.
+        {
+            VehicleFrameworkWorld w{};
+            w.init_defaults();
+            const uint32_t uid = w.spawn_vehicle(0, "dt_trencher_tx240", {0.0, 0.0, 0.0}, 0.0f, false, false);
+            assert(uid != 0u && w.enter_seat(uid, 0, false));
+            auto& tv = w.vehicles[w.find_vehicle_slot_by_uid(uid)];
+            tv.op.lap_bar_rad = 0.20f;
+            tv.op.lap_bar_up_target = 1u;
+            tv.trencher.depth_hold_enabled = 1u;
+            tv.controls.actuator_cmd[0] = 0.25f;
+            auto tick = [&] { w.step_fixed_tick(1.0f / 60.0f, flat_ground, dry_water, nullptr); };
+            tick();
+            assert(tv.op.hydraulics_interlocked && tv.trencher.depth_hold_enabled);
+            tv.op.lap_bar_up_target = 0u;
+            for (int i = 0; i < 10 && tv.op.hydraulics_interlocked; ++i) tick();
+            assert(!tv.op.hydraulics_interlocked && !tv.trencher.depth_hold_enabled);
+            assert(tv.trencher.smooth_boom_cmd > 0.0f);
+        }
         for (int elevated = 0; elevated < 2; ++elevated) {
             VehicleFrameworkWorld w{};
             w.init_defaults();
