@@ -36,7 +36,7 @@ constexpr size_t kConfigCapacity = 65536;
 constexpr size_t kMaxTxWrites = 256;
 constexpr size_t kMaxTxChainUpdates = 128;
 
-#define DT_HOST_VERSION "0.6.10-rc5"
+#define DT_HOST_VERSION "0.6.10-rc6"
 constexpr char kHostVersion[] = DT_HOST_VERSION;
 constexpr char kIngameChoiceHeader[] = "# Base SHA-256: ";
 constexpr int32_t kVkF6 = 0x75;
