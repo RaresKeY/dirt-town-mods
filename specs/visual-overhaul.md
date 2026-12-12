@@ -110,6 +110,16 @@ A prior offscreen Proton run on Staging `27290801` initialized the plugin
 with Full Heavy. Atlas GPU upload, GTAO execution and rendered parity on a
 loaded site still require in-game verification.
 
+### Startup and profile selection
+
+Visual Overhaul, Heavy Shaders and Materials use the same graphics-quality
+reader. Before the renderer exists, plugin initialization uses the default
+quality and look distances. Reading stock settings during bootstrap can
+select the offline data directory before Steam identifies the active account.
+From the first rendered frame onward, settings take precedence over the
+renderer preset. Check that saves and game-format mods remain visible on
+a copied Steam profile after enabling each plugin and restarting.
+
 ## 7. Open work
 
 - [ ] **Investigate incorrect rendering with Full Heavy.** The issue was

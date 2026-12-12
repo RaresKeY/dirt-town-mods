@@ -23,6 +23,7 @@
  */
 
 #include "dt_mod_api.h"
+#include "dt_graphics_quality.h"
 #include "dt_vehicle_opt_api.h"
 #include "geo_bake.h"
 #include "vo_core.h"
@@ -686,8 +687,7 @@ uint32_t g_off_settings_graphics = 0x28u;
 uint32_t g_off_renderer_clods_reach = 0x934u;
 uint32_t g_renderer_look_delta = 0u;
 
-using GetSettingsFn = void* (WIN_ABI *)();
-GetSettingsFn g_get_settings = nullptr;
+DtGraphicsSettingsFn g_get_settings = nullptr;
 
 void (*g_host_log)(uint32_t, const char*, const char*) = nullptr;
 bool (*g_host_read_mod_choice)(size_t, DtModChoice*) = nullptr;
@@ -1173,19 +1173,9 @@ bool save_visual_config_now(const VisualConfig& cfg, const char* external_pack_i
 // ---------- Live Quality & LookConfig Reader + Lock-Free Seqlock Snapshot ----------
 
 uint32_t read_live_quality_and_look(const VisualConfig& cfg, void* renderer, LookDistances& out_look) {
-    int32_t raw_q = 3;
-    bool got_q = false;
-    if (g_get_settings) {
-        if (const void* settings = g_get_settings()) {
-            const auto* sbytes = static_cast<const unsigned char*>(settings);
-            raw_q = *reinterpret_cast<const int32_t*>(sbytes + g_off_settings_graphics);
-            got_q = true;
-        }
-    }
-    if (!got_q && renderer) {
-        const auto* rbytes = static_cast<const unsigned char*>(renderer);
-        raw_q = *reinterpret_cast<const int32_t*>(rbytes + g_renderer_look_delta + kOffRendererQualityPreset);
-    }
+    const int32_t raw_q = dt_read_graphics_quality(
+        renderer, g_renderer_look_delta + kOffRendererQualityPreset,
+        g_get_settings, g_off_settings_graphics);
     const uint32_t live_q = clamp_quality_preset(raw_q);
     const uint32_t eff_q = effective_quality_tier(cfg, live_q);
     if (renderer) {
@@ -4140,7 +4130,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     const uint32_t sd = tbl->sdl_slot_delta;
 
     // Resolve unhooked game, SDL3 GPU, and UI entry points.
-    g_get_settings = reinterpret_cast<GetSettingsFn>(api->resolve_rva(tbl->get_settings_rva));
+    g_get_settings = reinterpret_cast<DtGraphicsSettingsFn>(api->resolve_rva(tbl->get_settings_rva));
     g_reload_scene_shaders = reinterpret_cast<ReloadShadersFn>(api->resolve_rva(tbl->reload_scene_shaders));
     g_sdl_create_buffer = reinterpret_cast<CreateBufferFn>(api->resolve_rva(0x135C170u + td));
     g_sdl_create_compute_pipe = reinterpret_cast<CreateComputePipeFn>(api->resolve_rva(0x135C180u + td));

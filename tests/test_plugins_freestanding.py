@@ -336,6 +336,12 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 [f"-I{ROOT / 'sdk'}"],
             ),
             (
+                "graphics_quality",
+                ROOT / "sdk",
+                ROOT / "tests/test_graphics_quality.cpp",
+                [],
+            ),
+            (
                 "avatar_tools",
                 ROOT / "sdk",
                 ROOT / "tests/test_avatar_tools.cpp",

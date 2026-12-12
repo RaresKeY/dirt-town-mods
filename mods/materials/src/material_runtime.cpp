@@ -10,6 +10,7 @@
  */
 
 #include "dt_mod_api.h"
+#include "dt_graphics_quality.h"
 #include "dt_vehicle_opt_api.h"
 #include "material_core.h"
 
@@ -387,7 +388,6 @@ char g_host_mod_dir[kMaxPathLen]{};
 
 using ReadShaderFn = void (WIN_ABI *)(void* out_bytes, const StockStdString* path);
 using ReloadShadersFn = uint8_t (WIN_ABI *)(void* renderer);
-using GetSettingsFn = void* (WIN_ABI *)();
 using ScenePostFn = void (WIN_ABI *)(void* renderer, void* cmd, const float* view_cb);
 using ImGuiRenderFn = void (WIN_ABI *)();
 using CreateShaderFn = void* (WIN_ABI *)(void* device, const SdlGpuShaderCreateInfo* info);
@@ -445,7 +445,7 @@ BeginRenderPassFn g_orig_begin_render_pass = nullptr;
 BindPipelineFn g_orig_bind_pipeline = nullptr;
 DestroyDeviceFn g_orig_destroy_device = nullptr;
 
-GetSettingsFn g_get_settings = nullptr;
+DtGraphicsSettingsFn g_get_settings = nullptr;
 ReloadShadersFn g_reload_scene_shaders = nullptr;
 PushFragUniformFn g_sdl_push_fragment_uniform = nullptr;
 AcquireCmdBufFn g_sdl_acquire_cmdbuf = nullptr;
@@ -530,19 +530,9 @@ void win_free(void* ptr) {
 // ---------- Live Quality & LookConfig Reader + Lock-Free Seqlock Snapshot ----------
 
 uint32_t read_live_quality_and_look(QualityScalingMode qs, void* renderer, LookDistances& out_look) {
-    int32_t raw_q = 3;
-    bool got_q = false;
-    if (g_get_settings) {
-        if (const void* settings = g_get_settings()) {
-            const auto* sbytes = static_cast<const unsigned char*>(settings);
-            raw_q = *reinterpret_cast<const int32_t*>(sbytes + g_off_settings_graphics);
-            got_q = true;
-        }
-    }
-    if (!got_q && renderer) {
-        const auto* rbytes = static_cast<const unsigned char*>(renderer);
-        raw_q = *reinterpret_cast<const int32_t*>(rbytes + g_renderer_look_delta + kOffRendererQualityPreset);
-    }
+    const int32_t raw_q = dt_read_graphics_quality(
+        renderer, g_renderer_look_delta + kOffRendererQualityPreset,
+        g_get_settings, g_off_settings_graphics);
     const uint32_t live_q = clamp_quality_preset(raw_q);
     const uint32_t eff_q = effective_quality_tier(qs, live_q);
     if (renderer) {
@@ -1999,7 +1989,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     const uint32_t td = tbl->sdl_thunk_delta;
     const uint32_t sd = tbl->sdl_slot_delta;
-    g_get_settings = reinterpret_cast<GetSettingsFn>(api->resolve_rva(tbl->get_settings_rva));
+    g_get_settings = reinterpret_cast<DtGraphicsSettingsFn>(api->resolve_rva(tbl->get_settings_rva));
     g_reload_scene_shaders = reinterpret_cast<ReloadShadersFn>(api->resolve_rva(tbl->reload_scene_shaders));
     g_sdl_acquire_cmdbuf = reinterpret_cast<AcquireCmdBufFn>(api->resolve_rva(0x135BC80u + td));
     g_slot_sdl_submit = static_cast<void* const*>(api->resolve_rva(0x1AE6C28u + sd));
