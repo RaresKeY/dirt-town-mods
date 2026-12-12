@@ -144,11 +144,11 @@ class TestDeployPreflight(unittest.TestCase):
         self.game = self.game.rename(library / "common/Dirt Town")
         _write(self.game, "dirttown.exe", b"new staging executable")
         _write(library, "appmanifest_5275590.acf", b'"AppState" { "appid" "5275590" '
-               b'"buildid" "27314317" "UserConfig" { "BetaKey" "staging2" } }')
+               b'"buildid" "29999999" "UserConfig" { "BetaKey" "staging2" } }')
         before = _image(self.game), _image(self.profile)
         for verify in (True, False):
             with self.subTest(verify=verify), patch.object(core, "load_stock_manifest") as stock:
-                with self.assertRaisesRegex(ValueError, r"Steam reports build 27314317") as caught:
+                with self.assertRaisesRegex(ValueError, r"Steam reports build 29999999") as caught:
                     core.deploy_to_steam(self.game, [mod], self.kit, self.data, LOADER_DIR,
                                          profile_dir=self.profile, verify_depot=verify)
                 stock.assert_not_called()
