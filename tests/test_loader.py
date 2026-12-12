@@ -732,7 +732,21 @@ class TestLoader(unittest.TestCase):
                     "providers": providers,
                 }
                 zpath = root / f"{mid}.zip"
+                images = {}
+                if mid == "core-opt":
+                    m["media"] = {
+                        "cover": "media/cover.png",
+                        "gallery": [{"path": "media/shot.png", "caption": "Original capture"}],
+                        "comparisons": [
+                            {"before": "media/before.png", "after": "media/copy.png"},
+                            {"before": "media/before.png", "after": "media/different.png"},
+                            {"before": "media/before.png", "after": "media/cover.png"},
+                        ],
+                    }
+                    for image, value in (("before", 0), ("shot", 1), ("copy", 1), ("cover", 1), ("different", 2)):
+                        images[f"media/{image}.png"] = (b"\x89PNG\r\n\x1a\n" + bytes([value]) * 20, 0o644)
                 br.write_zip(zpath, {
+                    **images,
                     "mod.json": (json.dumps(m).encode("utf-8"), 0o644),
                     dll_name: (make_synthetic_win64_dll(mid.encode("ascii")), 0o644),
                 })
@@ -773,6 +787,15 @@ class TestLoader(unittest.TestCase):
 
             discovered = core.discover_mods(extracted, root / "empty-data")
             self.assertEqual({m.id for m in discovered}, {"core-opt", "dlss", "fsr"})
+            media = next(m for m in discovered if m.id == "core-opt").media
+            self.assertEqual(len(media.comparisons), 3)
+            self.assertIn("mods/core-opt/media/cover.png", names)
+            self.assertEqual(media.comparisons[0].after_path, media.gallery[0].path)
+            self.assertEqual(media.comparisons[1].after_rel, "media/different.png")
+            self.assertNotIn("mods/core-opt/media/copy.png", names)
+            with zipfile.ZipFile(z_core) as standalone:
+                self.assertIn("media/copy.png", standalone.namelist())
+                self.assertEqual(media.gallery[0].path.read_bytes(), standalone.read("media/copy.png"))
             defaults = {m.id: core.default_enabled_for_mod(m, extracted) for m in discovered}
             self.assertEqual(defaults, {"core-opt": True, "dlss": False, "fsr": False})
 

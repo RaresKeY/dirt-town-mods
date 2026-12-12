@@ -874,6 +874,28 @@ def copy_verified_prebuilt_shader_pack(
     return dest
 
 
+def _share_bundle_gallery_images(manifest: dict, sums: dict[str, str]) -> set[str]:
+    """Point comparisons at identical, verified gallery PNGs in the same bundle directory."""
+    media = manifest.get("media") or {}
+    shots = {}
+    for entry in media.get("gallery") or []:
+        name = entry if isinstance(entry, str) else entry.get("path")
+        if name in sums and name.startswith("media/") and name.lower().endswith(".png"):
+            shots.setdefault(sums[name], name)
+    replaced = set()
+    for pair in media.get("comparisons") or []:
+        name = pair.get("after")
+        if name not in sums or not name.startswith("media/") or not name.lower().endswith(".png"):
+            continue
+        shot = shots.get(sums[name])
+        if shot and shot != name:
+            pair["after"] = shot
+            replaced.add(name)
+    # A cover, runtime asset or another comparison may still refer to the old path.
+    remaining = json.dumps(manifest)
+    return {name for name in replaced if json.dumps(name) not in remaining}
+
+
 def stage_mod_zips_for_bundle(
     mod_zips: list[Path],
     stage_root: Path,
@@ -935,6 +957,7 @@ def stage_mod_zips_for_bundle(
                     dst.write(first)
                     shutil.copyfileobj(src, dst, length=4 * 1024 * 1024)
 
+            sums = {}
             if (mod_stage / "SHA256SUMS").is_file():
                 sums = read_checksums(mod_stage / "SHA256SUMS")
                 for rel_name, expected in sums.items():
@@ -944,16 +967,21 @@ def stage_mod_zips_for_bundle(
 
             # Validate manifest, Win64 DLL / assets / shader pack structure via the real loader.
             load_mod_manifest(mod_stage)
+            manifest = parse_native_manifest_json((mod_stage / "mod.json").read_text(encoding="utf-8"), zip_path)
+            shared_images = _share_bundle_gallery_images(manifest, sums)
 
             for path in sorted(mod_stage.rglob("*")):
                 if not path.is_file():
                     continue
                 rel = PurePosixPath(path.relative_to(mod_stage).as_posix())
-                if rel.parts[0] in BUNDLE_SKIP_TOP_LEVEL:
+                if rel.parts[0] in BUNDLE_SKIP_TOP_LEVEL or str(rel) in shared_images:
                     continue
                 bundle_name = f"mods/{mod_id}/{rel.as_posix()}"
                 mode = 0o644
-                if path.stat().st_size > 4 * 1024 * 1024:
+                if shared_images and str(rel) == "mod.json":
+                    data = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+                    mem_entries[bundle_name] = (data, mode)
+                elif path.stat().st_size > 4 * 1024 * 1024:
                     file_entries[bundle_name] = (path, mode)
                 else:
                     mem_entries[bundle_name] = (path.read_bytes(), mode)
