@@ -176,7 +176,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION)
         return DT_MOD_ERR_INVALID_ARG;
     dt_mp_opt::MpGameBuild build = dt_mp_opt::MpGameBuild::Build27184849;
-    if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27290801Sha)) {
+    if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27314317Sha)) {
+        build = dt_mp_opt::MpGameBuild::Build27314317;
+    } else if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27290801Sha)) {
         build = dt_mp_opt::MpGameBuild::Build27290801;
     } else if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27267753Sha)) {
         build = dt_mp_opt::MpGameBuild::Build27267753;
@@ -195,6 +197,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_mp_opt::g_mp_ctx.image_size = api->exe_image_size;
     dt_mp_opt::g_mp_ctx.build = build;
     switch (build) {
+        case dt_mp_opt::MpGameBuild::Build27314317:
         case dt_mp_opt::MpGameBuild::Build27290801:
         case dt_mp_opt::MpGameBuild::Build27267753:
             dt_mp_opt::g_mp_ctx.net_off =

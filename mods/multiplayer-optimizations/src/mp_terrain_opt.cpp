@@ -142,6 +142,23 @@ constexpr MpTerrainProfile kMpTerrain27267753 = {
     17u, 0x18u, 0x30u, 0x48u, 0x60u,
 };
 
+constexpr MpTerrainProfile kMpTerrain27314317 = {
+    0x1BA5B40u, 0x1BA5AC0u,
+    0x1826310u, 0x18264C0u, 0x1826670u, 0x1826700u, 0x18269A0u,
+    0x8044C0u, 0x813000u,
+    0x1ADA800u, 0x1ADA3E0u, 0x1B5C820u,
+    0xB44EDAu, 0xB454BAu, 0xB4D648u,
+    0x838A57u,
+    0x8471D0u, 0xB4EF1Fu, 0xB6FF26u, 0xB91CD5u,
+    0x838F10u, 0xB56ECBu, 0x83A57Au, 0xB892ECu,
+    0x838AB0u, 0xB571E6u, 0x83A4EAu,
+    0xB4E5CEu, 0xB4E667u, 0xB4EC9Fu, 0xB4ECC2u,
+    0xB501F0u, 0xB509D3u, 0xB50B2Cu,
+    0xB56913u, 0xB569FFu,
+    0x10600u, 0x10604u,
+    17u, 0x18u, 0x30u, 0x48u, 0x60u,
+};
+
 constexpr MpTerrainProfile kMpTerrain27290801 = {
     0x1B95D40u, 0x1B95CC0u,
     0x1817A10u, 0x1817BC0u, 0x1817D70u, 0x1817E00u, 0x18180A0u,
@@ -1034,7 +1051,8 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
     if (!api || !api->patch_bytes || !api->hook_call || !api->hook_jump)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const MpTerrainProfile& p = (g_mp_ctx.build == MpGameBuild::Build27290801) ? kMpTerrain27290801
+    const MpTerrainProfile& p = (g_mp_ctx.build == MpGameBuild::Build27314317) ? kMpTerrain27314317
+                              : (g_mp_ctx.build == MpGameBuild::Build27290801) ? kMpTerrain27290801
                               : (g_mp_ctx.build == MpGameBuild::Build27267753) ? kMpTerrain27267753
                               : (g_mp_ctx.build == MpGameBuild::Build27184849) ? kMpTerrain27184849
                                                                                : kMpTerrain27140130;

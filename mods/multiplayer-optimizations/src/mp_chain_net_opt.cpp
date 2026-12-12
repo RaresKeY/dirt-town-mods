@@ -50,6 +50,21 @@ constexpr MpChainNetProfile kMpChainNet27267753 = {
     8u,
 };
 
+constexpr MpChainNetProfile kMpChainNet27314317 = {
+    0xB661B8u, 0xB661D8u,
+    0xD693B1u, 0xD69420u, 0xD693C0u,
+    0x173C4u, 0x11110u, 0xFE4u,
+    0x420u, 0x28Cu, 0x294u,
+    {
+        0x85u, 0xC0u, 0xB9u, 0x01u, 0x00u, 0x00u, 0x00u, 0x0Fu,
+        0x4Eu, 0xC1u, 0x41u, 0x8Bu, 0x8Eu, 0xC4u, 0x73u, 0x01u,
+        0x00u, 0x29u, 0xD1u, 0x39u, 0xC8u, 0xB8u, 0x00u, 0x00u,
+        0x00u, 0xC0u, 0x0Fu, 0x4Eu, 0xD0u, 0x0Fu, 0x9Fu, 0xC1u,
+    },
+    {0x39u, 0x8Bu, 0x8Cu, 0x02u, 0x00u, 0x00u, 0x74u, 0x67u, 0x00u},
+    8u,
+};
+
 constexpr MpChainNetProfile kMpChainNet27290801 = {
     0xB4E378u, 0xB4E398u,
     0xD5C231u, 0xD5C2A0u, 0xD5C240u,
@@ -360,9 +375,11 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
 
     g_chain_owner_history.reset();
 
-    const bool uses_staging_abi = g_mp_ctx.build == MpGameBuild::Build27290801
+    const bool uses_staging_abi = g_mp_ctx.build == MpGameBuild::Build27314317
+                               || g_mp_ctx.build == MpGameBuild::Build27290801
                                || g_mp_ctx.build == MpGameBuild::Build27267753;
-    const MpChainNetProfile& p = (g_mp_ctx.build == MpGameBuild::Build27290801) ? kMpChainNet27290801
+    const MpChainNetProfile& p = (g_mp_ctx.build == MpGameBuild::Build27314317) ? kMpChainNet27314317
+                               : (g_mp_ctx.build == MpGameBuild::Build27290801) ? kMpChainNet27290801
                                : uses_staging_abi ? kMpChainNet27267753
                                : (g_mp_ctx.build == MpGameBuild::Build27184849) ? kMpChainNet27184849
                                                                               : kMpChainNet27140130;

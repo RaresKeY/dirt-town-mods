@@ -85,6 +85,25 @@ constexpr MpGhostProfile kMpGhost27267753 = {
     {0xFFu, 0x15u, 0x6Du, 0x8Au, 0x59u, 0x01u},
 };
 
+constexpr MpGhostProfile kMpGhost27314317 = {
+    0x1BA5B40u, 0x1BA5AE0u, 0x11CE430u, 0x1BCF4A0u, 0x1CA04A0u, 0x1A6A620u,
+    0x2145E38u, 0x2145E50u, 0x2145E10u,
+    0x838A00u, 0x83D430u,
+    0x83DDD0u, 0xB34A64u, 0xBA1319u,
+    0x839F10u, 0xB495D2u, 0xB8E673u,
+    0x83A670u, 0xB37669u,
+    0x83C860u, 0xB5D58Cu,
+    0x83B450u, 0xB55901u,
+    0x83A780u, 0xB4A48Bu,
+    0x8403C0u, 0xB64721u,
+    0xB3ADB0u, 0xB65E31u,
+    0xB49FD0u, 0xB67628u, 0xB4A0E2u, 0xB4A0A3u,
+    0xBA4EE0u, 0xB34640u, 0xB7FB73u,
+    0xBA70FDu,
+    0xB36C90u, 0xB37240u,
+    {0xFFu, 0x15u, 0x0Du, 0xEDu, 0x59u, 0x01u},
+};
+
 constexpr MpGhostProfile kMpGhost27290801 = {
     0x1B95D40u, 0x1B95CE0u, 0x11BFBD0u, 0x1BBF4E0u, 0x1C8D340u, 0x1A59A80u,
     0x2134E18u, 0x2134E30u, 0x2134DF0u,
@@ -420,7 +439,8 @@ void DT_WIN_ABI hook_serialize_mach_05(const uint8_t* msg, StdVecU8* out, int32_
     // Staging build 27267753 extended MachineStateMsg trailing wire fields (+0x2FC..+0x3AC);
     // pre-reserve the output vector and delegate to stock serializer for bit-exact wire framing.
     if (dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27267753
-        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27290801) {
+        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27290801
+        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27314317) {
         ensure_vec_append_capacity(out, dt_mp_opt::kMachPkt05ReserveBytes, dt_mp_opt::kMachPkt05ReserveBytes);
         if (g_stock_serialize_mach05)
             g_stock_serialize_mach05(msg, out, full_precision);
@@ -865,7 +885,8 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     if (!api)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27290801) ? kMpGhost27290801
+    const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27314317) ? kMpGhost27314317
+                            : (g_mp_ctx.build == MpGameBuild::Build27290801) ? kMpGhost27290801
                             : (g_mp_ctx.build == MpGameBuild::Build27267753) ? kMpGhost27267753
                             : (g_mp_ctx.build == MpGameBuild::Build27184849) ? kMpGhost27184849
                                                                              : kMpGhost27140130;
