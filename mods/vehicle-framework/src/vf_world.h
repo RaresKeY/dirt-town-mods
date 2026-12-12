@@ -977,6 +977,10 @@ struct VehicleFrameworkWorld {
         return v.ext_state_valid != 0u;
     }
 
+    static DtVfColorRgb paint_request_color(const VfEconomyReqPacket& pkt) {
+        return {u8_to_float_color(pkt.rgb8[0]), u8_to_float_color(pkt.rgb8[1]), u8_to_float_color(pkt.rgb8[2])};
+    }
+
     /* MP-safe paid paint request: Host/SP applies immediately; non-host sends 0xF8 request to Host! */
     bool request_buy_paint(uint32_t uid, uint32_t area_idx, DtVfColorRgb rgb, bool is_custom_color,
                            int32_t requester_slot, double& io_credits, bool* out_sent_to_host = nullptr) {
@@ -985,7 +989,8 @@ struct VehicleFrameworkWorld {
         const int32_t slot = find_vehicle_slot_by_uid(uid);
         if (slot < 0) return false;
         if (requester_slot != 0 && requester_slot != vehicles[slot].auth.owner_slot) return false;
-        if (local_player_slot != 0 && net_send_fn) {
+        if (local_player_slot != 0) {
+            if (!net_send_fn) return false;
             VfEconomyReqPacket pkt{};
             pkt.hdr = {kVfOpEconomyReq, kVfProtoVer, kVfProtoMagic};
             pkt.action = kVfEconBuyPaint;
@@ -993,6 +998,8 @@ struct VehicleFrameworkWorld {
             pkt.rgb8[0] = float_to_u8_color(rgb.r);
             pkt.rgb8[1] = float_to_u8_color(rgb.g);
             pkt.rgb8[2] = float_to_u8_color(rgb.b);
+            if (!vehicles[slot].paint.quote_paint_cost(area_idx, paint_request_color(pkt), is_custom_color))
+                return false;
             pkt.is_custom_color = is_custom_color ? 1u : 0u;
             pkt.player_slot = requester_slot;
             pkt.target_id = uid;
@@ -2284,8 +2291,10 @@ struct VehicleFrameworkWorld {
             if (set_vehicle_paint(pkt.instance_uid, pkt.area_idx, {
                     u8_to_float_color(pkt.r8), u8_to_float_color(pkt.g8), u8_to_float_color(pkt.b8)
                 }, sender_slot, false)) {
-                if (local_player_slot == 0 && sender_slot != 0 && net_send_fn) {
-                    net_send_fn(-1, sender_slot, true, data, len, net_send_ctx);
+                if (local_player_slot == 0 && sender_slot != 0) {
+                    // A peer's free Reset Stock takes the paint route, outside the paid shop.
+                    economy_dirty_for_save = true;
+                    if (net_send_fn) net_send_fn(-1, sender_slot, true, data, len, net_send_ctx);
                 }
             }
             return true;
@@ -2363,17 +2372,12 @@ struct VehicleFrameworkWorld {
                 if (slot < 0 || pkt.area_idx >= kMaxPaintAreas) return true;
                 auto& v = vehicles[slot];
                 if (actor != 0 && actor != v.auth.owner_slot) return true;
-                const double cost = pkt.is_custom_color
-                    ? static_cast<double>(kDefaultPaintColorPrice)
-                    : static_cast<double>(kDefaultPaintPanelPrice);
-                if (host_economy_fn && !host_economy_fn(actor, cost, host_economy_ctx)) {
+                // A queued purchase may be stale by the time it reaches the host.
+                const auto rgb = paint_request_color(pkt);
+                const auto cost = v.paint.quote_paint_cost(pkt.area_idx, rgb, pkt.is_custom_color != 0u);
+                if (!cost || !host_economy_fn || !host_economy_fn(actor, cost, host_economy_ctx)) {
                     return true;
                 }
-                const DtVfColorRgb rgb{
-                    u8_to_float_color(pkt.rgb8[0]),
-                    u8_to_float_color(pkt.rgb8[1]),
-                    u8_to_float_color(pkt.rgb8[2]),
-                };
                 if (set_vehicle_paint(pkt.target_id, pkt.area_idx, rgb, 0 /* Host auth */, true)) {
                     economy_dirty_for_save = true;
                 }

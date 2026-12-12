@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "vehicle-framework",
   "name": "Dirt Town Vehicle Framework",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "summary": "Vehicle Framework 2.0 modular runtime with Jolt Dynamic rigid bodies, 64-part hierarchical DAG kinematics, closed-spline track/chain/conveyor loops, procedural/hydraulic animations, multi-shape collisions, chain/winch hooks, built-in 48 kHz stereo 3D engine & spatial SFX synthesizer (with shared wheeled/tracked undercarriage loops), buy/spawn/paint, 16-player co-op sync, exit-crash fix, and vanilla-safe sidecar persistence. Ready for Quartz QH-400 Helicopter, S70 Skid-Steer, STRATA TX240 Trencher, and Sport Buggy.",
   "multiplayer": {
     "scope": "all_players",

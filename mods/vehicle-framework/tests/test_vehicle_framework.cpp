@@ -1818,6 +1818,83 @@ int main() {
             assert(std::fabs(host_bank - (60000.0 - 38500.0 - 200.0)) < 1e-6);
             assert(std::fabs(ec_h.vehicles[ec_h.find_vehicle_slot_by_uid(ec_uid)].paint.colors[0].b - 0.85f) < 0.01f);
 
+            // Queued client changes can reach the host after the same paint is already applied.
+            const auto paid_bank = host_bank;
+            auto& host_skid = ec_h.vehicles[ec_h.find_vehicle_slot_by_uid(ec_uid)];
+            auto& peer_skid = ec_p3.vehicles[ec_p3.find_vehicle_slot_by_uid(ec_uid)];
+            assert(std::fabs(peer_skid.paint.colors[0].b - 0.85f) < 0.01f);
+            dt_vf::VfEconomyReqPacket paint_req{};
+            paint_req.hdr = {dt_vf::kVfOpEconomyReq, dt_vf::kVfProtoVer, dt_vf::kVfProtoMagic};
+            paint_req.action = dt_vf::kVfEconBuyPaint;
+            paint_req.target_id = ec_uid;
+            paint_req.player_slot = 3;
+            paint_req.is_custom_color = 1u;
+            paint_req.rgb8[0] = dt_vf::float_to_u8_color(0.2f);
+            paint_req.rgb8[1] = dt_vf::float_to_u8_color(0.5f);
+            paint_req.rgb8[2] = dt_vf::float_to_u8_color(0.85f);
+            auto deliver_paint = [&]() {
+                assert(ec_h.handle_net_packet(3, reinterpret_cast<const uint8_t*>(&paint_req), sizeof(paint_req)));
+            };
+            ec_h.economy_dirty_for_save = false;
+            ec_hub.log.clear();
+            deliver_paint();
+            const double after_repeat = host_bank;
+            paint_req.area_idx = static_cast<uint8_t>(host_skid.paint.area_count);
+            assert(paint_req.area_idx < dt_vf::kMaxPaintAreas);
+            deliver_paint();
+            std::printf("Paint balance before, repeated, invalid zone = %.0f %.0f %.0f\n", paid_bank, after_repeat, host_bank);
+            std::fflush(stdout);
+            assert(after_repeat == paid_bank && host_bank == paid_bank);
+            assert(!ec_h.economy_dirty_for_save && ec_hub.log.empty());
+            assert(!ec_p3.request_buy_paint(ec_uid, paint_req.area_idx, {}, false, 3, p3_local_credits, &sent_to_host));
+            assert(!sent_to_host && ec_hub.log.empty());
+            assert(!ec_p3.request_buy_paint(ec_uid, 0u, {0.2f, 0.5f, 0.85f}, true, 3, p3_local_credits, &sent_to_host));
+            assert(!sent_to_host && ec_hub.log.empty());
+
+            const auto red = dt_vf::kStockSwatches[2].rgb;
+            const auto sender = ec_p3.net_send_fn;
+            ec_p3.net_send_fn = nullptr;
+            p3_local_credits = 500.0;
+            assert(!ec_p3.request_buy_paint(ec_uid, 0u, red, false, 3, p3_local_credits, &sent_to_host));
+            assert(!sent_to_host && p3_local_credits == 500.0);
+            assert(std::fabs(peer_skid.paint.colors[0].b - 0.85f) < 0.01f);
+            ec_p3.net_send_fn = sender;
+            p3_local_credits = 100.0;
+            const auto charge = ec_h.host_economy_fn;
+            ec_h.host_economy_fn = nullptr;
+            assert(ec_p3.request_buy_paint(ec_uid, 0u, red, false, 3, p3_local_credits, &sent_to_host));
+            assert(sent_to_host && host_bank == paid_bank && !ec_h.economy_dirty_for_save);
+            assert(std::fabs(host_skid.paint.colors[0].b - 0.85f) < 0.01f);
+            ec_h.host_economy_fn = charge;
+            host_bank = 299.0;
+            assert(ec_p3.request_buy_paint(ec_uid, 0u, red, false, 3, p3_local_credits, &sent_to_host));
+            assert(host_bank == 299.0 && !ec_h.economy_dirty_for_save);
+            assert(std::fabs(host_skid.paint.colors[0].b - 0.85f) < 0.01f);
+            host_bank = 300.0;
+            assert(ec_p3.request_buy_paint(ec_uid, 0u, red, false, 3, p3_local_credits, &sent_to_host));
+            assert(host_bank == 0.0 && ec_h.economy_dirty_for_save && p3_local_credits == 100.0);
+            assert(std::fabs(peer_skid.paint.colors[0].b - red.b) < 0.01f);
+
+            auto check_saved_color = [&](DtVfColorRgb expected) {
+                ec_h.export_save_snapshot(0xCAFEBABEu, op_snap_out);
+                const size_t size = dt_vf::serialize_vf_save(op_snap_out, op_blob, sizeof(op_blob));
+                assert(size > 0u && dt_vf::deserialize_vf_save(op_blob, size, 0xCAFEBABEu, op_snap_in));
+                assert(w_ld.import_save_snapshot(op_snap_in, mock_terrain_fn, &flat3) == 1u);
+                const int32_t restored = w_ld.find_vehicle_slot_by_uid(ec_uid);
+                assert(restored >= 0);
+                const auto color = w_ld.vehicles[restored].paint.colors[0];
+                assert(std::fabs(color.r - expected.r) < 0.002f);
+                assert(std::fabs(color.g - expected.g) < 0.002f);
+                assert(std::fabs(color.b - expected.b) < 0.002f);
+            };
+            check_saved_color(red);
+            ec_h.economy_dirty_for_save = false;
+            const auto original = ec_p3.blueprints[peer_skid.blueprint_idx].paint.areas[0].default_rgb;
+            assert(ec_p3.set_vehicle_paint(ec_uid, 0u, original, 3, true));
+            assert(host_bank == 0.0 && ec_h.economy_dirty_for_save);
+            check_saved_color(original);
+            std::printf("[PASS] Co-op paint charges only for accepted changes and persists stock resets\n");
+
             // 13h. Generic third-party pack dir table, runtime *_audio.toml parser & 2-ch stereo 3D SFX panning!
             w_sv.set_blueprint_pack_dir(0u, "C:\\Mods\\third_party_crawler");
             assert(dt_vf::cstr_eq(w_sv.get_blueprint_pack_dir(0u), "C:\\Mods\\third_party_crawler"));

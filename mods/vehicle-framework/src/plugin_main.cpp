@@ -6726,7 +6726,13 @@ void try_buy_vehicle_paint(uint32_t uid, uint32_t area, DtVfColorRgb rgb, bool i
         }
     } else {
         const int32_t vslot = g_vf.find_vehicle_slot_by_uid(uid);
-        if (vslot >= 0 && g_vf.vehicles[vslot].paint.quote_paint_cost(area, rgb, is_custom) == 0u) {
+        if (vslot < 0 || area >= g_vf.vehicles[vslot].paint.area_count) {
+            set_toast("Select an available paint zone");
+        } else if (pslot != 0 && pslot != g_vf.vehicles[vslot].auth.owner_slot) {
+            set_toast("Only the owner or host can paint this vehicle");
+        } else if (pslot != 0 && !g_vf.net_send_fn) {
+            set_toast("Host connection unavailable");
+        } else if (pslot != 0 || g_vf.vehicles[vslot].paint.quote_paint_cost(area, rgb, is_custom) == 0u) {
             set_toast("Zone is already that color");
         } else {
             set_toast(is_custom ? "Insufficient credits ($200 required)" : "Insufficient credits ($300 required)");
