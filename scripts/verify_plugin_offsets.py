@@ -1051,7 +1051,8 @@ def verify_disassembly_struct_contracts(
             "27314317": (0xAEA8AD, 0x68),
             "27290801": (0xAD2A6D, 0x68),
             "27267753": (0xA993BD, 0x68),
-            "27184849": (0xA5A2D8, 0x48),
+            # The preceding JNE spans 0xA5A2D5..0xA5A2DA; decode from VMOVSS.
+            "27184849": (0xA5A2DB, 0x38),
         }[build_id]
         voice_checks = [
             (f"cur_L +0x{aim_l - 4:x}", rf"0x{aim_l - 4:x}\("),
