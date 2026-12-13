@@ -23,6 +23,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "loader"))
 sys.path.insert(0, str(ROOT / "scripts"))
+from release_policy import HELD_RELEASE_MOD_IDS
 
 from build_windows_portable import linux_launcher  # noqa: E402
 from core import (  # noqa: E402
@@ -120,6 +121,8 @@ def discover_release_specs(root: Path = ROOT) -> tuple[tuple[PluginReleaseSpec, 
         if not child.is_dir() or child.is_symlink() or not manifest_path.is_file():
             continue
         raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if raw.get("id") in HELD_RELEASE_MOD_IDS:
+            continue
         slug = child.name
         zip_stem = KNOWN_ZIP_STEMS.get(slug, f"dirt-town-{slug}")
         if raw.get("shader_pack") is not None:
@@ -490,6 +493,8 @@ def build_plugin_zip(
 ) -> Path:
     mod_dir = ROOT / "mods" / spec.slug
     manifest, manifest_entry = read_release_manifest(mod_dir / "mod.json")
+    if manifest.get("id") in HELD_RELEASE_MOD_IDS:
+        raise ValueError(f"Release packaging is held for {manifest['id']}")
     dll_name = manifest["plugin"]["dll"]
     builder = _load_module(f"dt_build_{spec.slug.replace('-', '_')}", mod_dir / "build.py")
 
@@ -936,7 +941,7 @@ def stage_mod_zips_for_bundle(
 
     for zip_path, mod_id, mod_name in candidates:
         # Nexus file 630 is on hold. Never include it in either distribution bundle.
-        if mod_id == "resolution-picker" or mod_id in effective_excludes:
+        if mod_id in HELD_RELEASE_MOD_IDS or mod_id in effective_excludes:
             continue
         with zipfile.ZipFile(zip_path, "r") as zf:
             mod_stage = stage_root / mod_id

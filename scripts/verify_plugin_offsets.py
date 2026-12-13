@@ -32,6 +32,8 @@ from typing import BinaryIO
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from release_policy import HELD_RELEASE_MOD_IDS
 
 BUILD_SHAS: dict[str, str] = {
     "27314317": "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd",
@@ -1969,6 +1971,8 @@ def _release_dlls(dist: Path, release_tag: str, revision: str) -> dict[str, str]
             if not isinstance(manifest, dict):
                 raise ValueError(f"Invalid standalone release manifest in {name}")
             mod_id = manifest.get("id")
+            if mod_id in HELD_RELEASE_MOD_IDS:
+                raise ValueError(f"Release packaging is held for {mod_id}: {name}")
             if mod_id not in AUDITED_MODS:
                 continue
             if mod_id in mod_dlls:
@@ -1997,8 +2001,9 @@ def _release_dlls(dist: Path, release_tag: str, revision: str) -> dict[str, str]
                 raise ValueError(f"Packaged native sources differ from audited sources: {mod_id}")
             mod_dlls[mod_id] = dll_name, members[dll_name]
 
-    if set(mod_dlls) != set(AUDITED_MODS):
-        raise ValueError("Missing standalone release ZIPs for: " + ", ".join(sorted(set(AUDITED_MODS) - mod_dlls.keys())))
+    required_mods = set(AUDITED_MODS) - HELD_RELEASE_MOD_IDS
+    if set(mod_dlls) != required_mods:
+        raise ValueError("Missing standalone release ZIPs for: " + ", ".join(sorted(required_mods - mod_dlls.keys())))
     if (not verified_runtime or len(set(host_hashes.values())) != 1
             or {name.endswith("-windows-x64.zip") for name in bundles} != {False, True}):
         raise ValueError("Expected matching release host bytes in Runtime Only and both All-in-One bundles")
@@ -2065,6 +2070,8 @@ def write_hook_catalog(output: Path, release_tag: str, release_dist: Path, execu
             raise ValueError(f"Native profile collection failed for {build_id}")
         sites: dict[str, set[tuple[int, int, str, str | None]]] = {mod_id: set() for mod_id in dlls}
         for op in (*ops, *host_hook_ops(build_id)):
+            if op.mod in HELD_RELEASE_MOD_IDS:
+                continue
             if op.kind not in _NON_CODE_OP_KINDS:
                 sites[op.mod].add((op.rva, op.length, op.kind, _hook_signature(op)))
         builds[digest] = {
