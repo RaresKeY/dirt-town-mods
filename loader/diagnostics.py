@@ -669,7 +669,10 @@ def _collect_game_and_mods(
         "data_dir_access": _check_writable(data_dir),
     }
     try:
-        st = inspect_game(game_dir, kit_dir, loader_dir, check_all_files=True, profile_dir=profile_dir)
+        st = inspect_game(
+            game_dir, kit_dir, loader_dir, check_all_files=True,
+            profile_dir=profile_dir, data_dir=data_dir,
+        )
         result["inspection"] = {
             "build_id": st.build_id,
             "steam_branch": st.steam_branch,

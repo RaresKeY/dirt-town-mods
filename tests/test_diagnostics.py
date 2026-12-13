@@ -163,6 +163,36 @@ class TestOfflineDiagnostics(unittest.TestCase):
                 if sys.platform.startswith("linux"):
                     self.assertIn("missing \"version\"=\"native,builtin\"", summary)
 
+    def test_export_uses_selected_data_dir_for_apply_recovery(self):
+        from unittest.mock import patch
+        import core
+        from deployment_journal import DeploymentJournal
+
+        with tempfile.TemporaryDirectory(prefix="dt-diag-recovery-") as td:
+            root = Path(td)
+            game, kit, selected, default = (
+                root / name for name in ("game", "kit", "selected-data", "other-data")
+            )
+            for folder in (game, kit, selected, default):
+                folder.mkdir()
+            (game / "dirttown.exe").write_bytes(b"MZ" + b"\x00" * 64)
+            with patch.object(core, "default_data_dir", return_value=default):
+                for pending_data, expected in ((selected, True), (default, False)):
+                    with self.subTest(selected_has_recovery=expected):
+                        with DeploymentJournal(pending_data, game) as journal:
+                            out = root / ("selected.zip" if expected else "other.zip")
+                            result = diagnostics.export_diagnostics_bundle(
+                                game, kit, selected, LOADER_DIR, out,
+                            )
+                            self.assertTrue(result.self_audit_passed)
+                            with zipfile.ZipFile(out) as bundle:
+                                info = json.loads(bundle.read("game_and_mods.json"))
+                                codes = {issue["code"] for issue in info["inspection"]["health_issues"]}
+                                self.assertEqual("pending_apply_recovery" in codes, expected)
+                                summary = bundle.read("SUMMARY.txt").decode("utf-8")
+                                self.assertEqual("(pending_apply_recovery)" in summary, expected)
+                            journal.commit()
+
     def test_cli_export_diagnostics_subcommand(self):
         with tempfile.TemporaryDirectory(prefix="dt-diag-cli-") as td:
             root = Path(td)
