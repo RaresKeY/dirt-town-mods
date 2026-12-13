@@ -16,6 +16,7 @@ The loader makes zero network requests, performs no auto-updates, and never down
 ### 2. Cross-Platform Steam, Branch & Profile Discovery & Launch
 - **Windows**: Reads `HKCU\Software\Valve\Steam` (`SteamPath`), `HKLM\SOFTWARE\WOW6432Node\Valve\Steam` / `HKLM\SOFTWARE\Valve\Steam` (`InstallPath`), default `Program Files` paths, and `steamapps/libraryfolders.vdf` to locate `appmanifest_5275590.acf`.
 - **Linux**: Checks `~/.steam/steam`, `~/.local/share/Steam`, `$XDG_DATA_HOME/Steam`, and Flatpak `~/.var/app/com.valvesoftware.Steam/.local/share/Steam`.
+- Steam library and app manifest keys are matched case-insensitively for game and profile discovery. A secondary library still selects only the Steam installation that owns it for Proton overrides; differently capitalized keys must not hide the game or its saves.
 - **Branch & build detection (`steam.detect_steam_branch`)**: Reads sibling `../../appmanifest_5275590.acf` (`UserConfig.BetaKey` / `MountedConfig.BetaKey` and `buildid`) to return `(branch_name, steam_build_id)` (defaulting branch to `"public"` when `BetaKey` is empty/absent, or `(None, None)` when the manifest is missing).
 - **User profile discovery (`steam.discover_profile_dirs`)**: Locates existing Dirt Town numeric Steam account profile folders cleanly without failing if missing:
   - Windows: `%APPDATA%\Dirt Town\<account_id>`

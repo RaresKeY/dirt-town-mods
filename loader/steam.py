@@ -112,18 +112,19 @@ def discover(roots: list[Path] | None = None) -> list[Path]:
     for root in steam_roots() if roots is None else roots:
         libraries = {Path(root)}
         try:
-            table = read_vdf(Path(root) / "steamapps/libraryfolders.vdf").get("libraryfolders", {})
+            table = _ci_get(read_vdf(Path(root) / "steamapps/libraryfolders.vdf"), "libraryfolders", {})
             for value in table.values():
-                path = value.get("path") if isinstance(value, dict) else value
+                path = _ci_get(value, "path") if isinstance(value, dict) else value
                 if isinstance(path, str) and Path(path).is_absolute():
                     libraries.add(Path(path))
         except (OSError, ValueError, AttributeError):
             pass
         for library in sorted(libraries):
             try:
-                app = read_vdf(library / f"steamapps/appmanifest_{APP_ID}.acf")["AppState"]
-                name = app["installdir"]
-                if app.get("appid") != APP_ID or not name or name in (".", "..") or "/" in name or "\\" in name:
+                app = _ci_get(read_vdf(library / f"steamapps/appmanifest_{APP_ID}.acf"), "AppState")
+                name = _ci_get(app, "installdir")
+                if (_ci_get(app, "appid") != APP_ID or not isinstance(name, str) or not name
+                        or name in (".", "..") or "/" in name or "\\" in name):
                     continue
                 game = library / "steamapps/common" / name
                 if (game / "dirttown.exe").is_file():
@@ -297,9 +298,9 @@ def _settings_dir_candidates(game_dir: Path | None) -> list[Path]:
     for root in steam_roots():
         libraries.add(Path(root))
         try:
-            table = read_vdf(Path(root) / "steamapps/libraryfolders.vdf").get("libraryfolders", {})
+            table = _ci_get(read_vdf(Path(root) / "steamapps/libraryfolders.vdf"), "libraryfolders", {})
             for value in table.values():
-                path = value.get("path") if isinstance(value, dict) else value
+                path = _ci_get(value, "path") if isinstance(value, dict) else value
                 if isinstance(path, str) and Path(path).is_absolute():
                     libraries.add(Path(path))
         except (OSError, ValueError, AttributeError):

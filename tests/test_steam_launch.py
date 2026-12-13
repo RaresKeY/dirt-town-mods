@@ -57,6 +57,30 @@ class SteamLaunchTests(unittest.TestCase):
         sibling = self.registry(self.secondary)
         self.assertEqual(core.find_proton_user_reg(self.game), sibling)
 
+    def test_case_insensitive_steam_manifests_keep_library_and_profile_detection(self):
+        (self.flatpak / "steamapps/libraryfolders.vdf").write_text(
+            f'"LibraryFolders" {{ "1" {{ "Path" "{self.secondary.as_posix()}" }} }}'
+        )
+        (self.secondary / "steamapps/appmanifest_5275590.acf").write_text(
+            '"appstate" { "AppID" "5275590" "InstallDir" "Dirt Town" }'
+        )
+        roaming = self.pfx / "drive_c/users/steamuser/AppData/Roaming/Dirt Town"
+        profile = self.flatpak / roaming / "42"
+        profile.mkdir(parents=True)
+        self.assertEqual(steam.discover([self.flatpak]), [self.game])
+        self.assertEqual(steam.discover_profile_dirs(self.game), [profile])
+        self.assertEqual(steam.discover_profile_dirs(), [profile])
+        self.assertEqual(core.ensure_proton_dll_override(self.game), self.flatpak_reg)
+        self.assertEqual(self.native_reg.read_text(), "WINE REGISTRY Version 2\n")
+
+    def test_mixed_case_library_keys_find_unscoped_secondary_profiles(self):
+        (self.flatpak / "steamapps/libraryfolders.vdf").write_text(
+            f'"LIBRARYFOLDERS" {{ "1" {{ "PATH" "{self.secondary.as_posix()}" }} }}'
+        )
+        profile = self.secondary / self.pfx / "drive_c/users/steamuser/AppData/Roaming/Dirt Town/42"
+        profile.mkdir(parents=True)
+        self.assertEqual(steam.discover_profile_dirs(), [profile])
+
     def test_uri_dispatch_failure_reports_recovery_without_relaunch(self):
         queue = []
         failed = Mock()
