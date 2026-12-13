@@ -169,7 +169,7 @@ class TestHostAndVerify(unittest.TestCase):
             else:
                 link_flags.append("-Wl,--stack,8388608")
         else:
-            platform_flags.extend(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
+            platform_flags.extend(["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"])
         with tempfile.TemporaryDirectory(prefix="dt-host-core-test-") as td:
             exe = Path(td) / ("test_host_core.exe" if is_win else "test_host_core")
             comp = subprocess.run(

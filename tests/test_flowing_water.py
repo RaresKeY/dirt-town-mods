@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -53,8 +54,14 @@ class TestFlowingWater(unittest.TestCase):
         self.assertFalse((fw_dir / "mod.toml").exists())
 
     def test_cpp_core_and_texture_asan(self) -> None:
-        cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
+        cxx_override = os.environ.get("CXX")
+        if cxx_override:
+            cxx = shutil.which(cxx_override)
+        else:
+            cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
         if cxx is None:
+            if cxx_override:
+                self.fail(f"Requested CXX compiler is unavailable: {cxx_override}")
             self.skipTest("Host C++20 compiler required for flowing-water C++ unit tests")
         is_win = sys.platform == "win32"
         is_clang = "clang" in Path(cxx).name.lower()
@@ -70,7 +77,7 @@ class TestFlowingWater(unittest.TestCase):
             else:
                 link_flags.append("-Wl,--stack,8388608")
         else:
-            platform_flags.extend(["-g", "-fsanitize=address,undefined"])
+            platform_flags.extend(["-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
             link_flags.append("-lm")
         fw_dir = ROOT / "mods" / "flowing-water"
         with tempfile.TemporaryDirectory(prefix="dt-fw-asan-") as td:

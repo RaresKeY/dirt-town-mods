@@ -5,18 +5,27 @@ Start with the smallest layer that covers the changed behavior. Use a new output
 ```sh
 python3 scripts/run_checks.py --profile quick --out ../dirt-town-checks/quick-001 --require-no-skips
 python3 scripts/run_checks.py --profile loader --out ../dirt-town-checks/loader-001 --require-no-skips
-CXX=g++ python3 scripts/run_checks.py --profile native --out ../dirt-town-checks/native-001 --timeout 1800 --require-no-skips
+CXX=clang++ python3 scripts/run_checks.py --profile native --out ../dirt-town-checks/native-001 --timeout 1800 --require-no-skips
 ```
 
 | Profile | Purpose | Requirements |
 |---|---|---|
 | `quick` | Steam/profile discovery, Apply input validation and recovery journal, installed-mod status, save-set round trips, dependency rules, native-hook audit, Workshop discovery, mod library, diagnostics and release holds | Python standard library; no game, display or compiler |
 | `loader` | Quick checks plus broader import, deployment, rollback, saves, backups, package, update, provider and compatibility workflows | Python standard library |
-| `native` | Existing host/plugin Win64 builds and C++ behavior suites | Clang/LLD/LLVM cross-tools; a native C++20 compiler with ASan/UBSan on Linux |
+| `native` | Existing host/plugin Win64 builds and C++ behavior suites | Clang/LLD/LLVM cross-tools; native Clang C++20 with matching ASan/UBSan runtimes on Linux |
 | `desktop` | Both frontend flows, dialogs and recovery actions | PySide6, Tk and a private display |
 | `full` | Existing complete unittest discovery, including packaging and asset checks | All dependencies above plus the requirements reported by individual tests |
 
-`--list` shows exactly which modules a profile selects. The quick and loader profiles are deliberate subsets, not a replacement for complete discovery. `CXX` selects the compiler for the host-core and combined native optimization suites; it does not replace the Win64 cross-compiler. Keep sanitizers enabled. If Clang is installed without its sanitizer runtimes, an installed GCC with ASan/UBSan can be selected explicitly.
+`--list` shows exactly which modules a profile selects. The quick and loader profiles are deliberate subsets, not a replacement for complete discovery. `CXX` selects the compiler for the host-core, individual native plugin suites and Flowing Water tests; it does not replace the Win64 cross-compiler. An explicit unavailable compiler fails the affected test.
+
+Use Clang with its matching sanitizer runtimes for the full native profile: some production headers use Clang-specific builtins. GCC can run selected portable suites, but it cannot qualify the complete native profile. Missing ASan/UBSan libraries are a toolchain failure; keep sanitizers and warnings-as-errors enabled.
+
+The 27 native plugin suites have separate unittest methods, so a reported failure can be rerun without compiling every other suite. For example:
+
+```sh
+PYTHONPATH=tests:loader CXX=clang++ python3 -m unittest \
+  test_plugins_freestanding.TestAllPluginsFreestanding.test_host_mp_terrain_opt -v
+```
 
 Receipts contain the commit, a digest of local changes, platform/Python, test IDs, timings, skips, failures, command and exit status. Failure and error tracebacks are flushed to the log immediately, including failed subcases, so a later compile cannot hide the diagnosis until the suite ends. A changed source tree during a run makes its qualification incomplete. A successful process with no collected tests cannot pass. `--require-no-skips` makes missing-toolkit and other skipped cases a failed qualification gate. Exit124 means timeout; the runner stops its child process tree and removes its own temporary directory. Existing output directories are never overwritten.
 

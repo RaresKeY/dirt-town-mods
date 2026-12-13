@@ -236,7 +236,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             res = subprocess.run([str(exe)], cwd=str(ROOT / "mods/qh400-helicopter"), check=True, capture_output=True, text=True)
             self.assertIn("ALL QH-400 SIM, CONTROLS & AUDIO UNIT TESTS PASSED!", res.stdout)
 
-    def test_core_and_multiplayer_optimizations_host_suites(self):
+    def _run_host_suite(self, suite_name: str) -> None:
         cxx_override = os.environ.get("CXX")
         if cxx_override:
             cxx = shutil.which(cxx_override)
@@ -261,7 +261,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 platform_flags.append("-pthread")
                 link_flags.extend(["-pthread", "-Wl,--stack,8388608"])
         else:
-            platform_flags.append("-fsanitize=address,undefined")
+            platform_flags.extend(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
             link_flags.extend(["-lpthread", "-lm"])
         suites = (
             (
@@ -427,31 +427,140 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 [f"-I{ROOT / 'sdk'}"],
             ),
         )
-        with tempfile.TemporaryDirectory(prefix="dt-opt-host-tests-") as td:
-            for name, inc_dir, src, extra in suites:
-                with self.subTest(suite=name):
-                    exe = Path(td) / (f"test_{name}.exe" if is_win else f"test_{name}")
-                    comp = subprocess.run(
-                        [
-                            cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-                            *platform_flags, *extra,
-                            f"-I{inc_dir}", str(src), *link_flags, "-o", str(exe),
-                        ],
-                        capture_output=True,
-                        text=True,
-                    )
-                    self.assertEqual(
-                        comp.returncode,
-                        0,
-                        f"{name} compile failed ({comp.returncode}):\n{comp.stdout}\n{comp.stderr}",
-                    )
-                    run_cwd = str(src.parent.parent) if name in ("engine_sounds", "vehicle_framework", "ridge10_glider", "tx240_trencher") else None
-                    run_res = subprocess.run([str(exe)], cwd=run_cwd, capture_output=True, text=True)
-                    self.assertEqual(
-                        run_res.returncode,
-                        0,
-                        f"{name} test failed ({run_res.returncode}):\n{run_res.stdout}\n{run_res.stderr}",
-                    )
+        selected = next((suite for suite in suites if suite[0] == suite_name), None)
+        self.assertIsNotNone(selected, f"Unknown native host suite: {suite_name}")
+        name, inc_dir, src, extra = selected
+        with tempfile.TemporaryDirectory(prefix=f"dt-host-{name}-") as td:
+            exe = Path(td) / (f"test_{name}.exe" if is_win else f"test_{name}")
+            comp = subprocess.run(
+                [
+                    cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                    *platform_flags, *extra,
+                    f"-I{inc_dir}", str(src), *link_flags, "-o", str(exe),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                comp.returncode,
+                0,
+                f"{name} compile failed ({comp.returncode}):\n{comp.stdout}\n{comp.stderr}",
+            )
+            run_cwd = str(src.parent.parent) if name in ("engine_sounds", "vehicle_framework", "ridge10_glider", "tx240_trencher") else None
+            run_res = subprocess.run([str(exe)], cwd=run_cwd, capture_output=True, text=True)
+            self.assertEqual(
+                run_res.returncode,
+                0,
+                f"{name} test failed ({run_res.returncode}):\n{run_res.stdout}\n{run_res.stderr}",
+            )
+
+    # Separate unittest methods keep native failures and targeted reruns independent.
+    def test_host_asset_overlay(self):
+        self._run_host_suite("asset_overlay")
+
+    def test_host_grain_gpu_opt(self):
+        self._run_host_suite("grain_gpu_opt")
+
+    def test_host_cpu_sim_opt(self):
+        self._run_host_suite("cpu_sim_opt")
+
+    def test_host_shader_compile_opt(self):
+        self._run_host_suite("shader_compile_opt")
+
+    def test_host_mp_terrain_opt(self):
+        self._run_host_suite("mp_terrain_opt")
+
+    def test_host_mp_cap_and_ghost(self):
+        self._run_host_suite("mp_cap_and_ghost")
+
+    def test_host_mp_chain_net_opt(self):
+        self._run_host_suite("mp_chain_net_opt")
+
+    def test_host_tow_pipeline(self):
+        self._run_host_suite("tow_pipeline")
+
+    def test_host_tow_gen2(self):
+        self._run_host_suite("tow_gen2")
+
+    def test_host_core_tow_partial_skip(self):
+        self._run_host_suite("core_tow_partial_skip")
+
+    def test_host_outline_opt(self):
+        self._run_host_suite("outline_opt")
+
+    def test_host_engine_sounds(self):
+        self._run_host_suite("engine_sounds")
+
+    def test_host_vehicle_framework(self):
+        self._run_host_suite("vehicle_framework")
+
+    def test_host_graphics_quality(self):
+        self._run_host_suite("graphics_quality")
+
+    def test_host_avatar_tools(self):
+        self._run_host_suite("avatar_tools")
+
+    def test_host_control_settings_file(self):
+        self._run_host_suite("control_settings_file")
+
+    def test_host_vehicle_optimization(self):
+        self._run_host_suite("vehicle_optimization")
+
+    def test_host_dlss_preset_policy(self):
+        self._run_host_suite("dlss_preset_policy")
+
+    def test_host_dlss_math_and_opt(self):
+        self._run_host_suite("dlss_math_and_opt")
+
+    def test_host_fsr_controls_and_mv(self):
+        self._run_host_suite("fsr_controls_and_mv")
+
+    def test_host_resolution_picker(self):
+        self._run_host_suite("resolution_picker")
+
+    def test_host_materials_core(self):
+        self._run_host_suite("materials_core")
+
+    def test_host_heavy_shaders(self):
+        self._run_host_suite("heavy_shaders")
+
+    def test_host_visual_overhaul(self):
+        self._run_host_suite("visual_overhaul")
+
+    def test_host_flowing_water(self):
+        self._run_host_suite("flowing_water")
+
+    def test_host_ridge10_glider(self):
+        self._run_host_suite("ridge10_glider")
+
+    def test_host_tx240_trencher(self):
+        self._run_host_suite("tx240_trencher")
+
+    def test_undefined_behavior_fails_host_suite(self):
+        if sys.platform == "win32":
+            self.skipTest("ASan/UBSan are enabled for the Linux host suites")
+        with tempfile.TemporaryDirectory(prefix="dt-sanitizer-contract-") as td:
+            fixture_root = Path(td)
+            (fixture_root / "tests").mkdir()
+            (fixture_root / "sdk").mkdir()
+            source = fixture_root / "tests/test_graphics_quality.cpp"
+            with patch(f"{__name__}.ROOT", fixture_root):
+                source.write_text("int main() { return 0; }\n", encoding="utf-8")
+                self._run_host_suite("graphics_quality")
+                source.write_text(
+                    "#include <limits>\n"
+                    "int main() {\n"
+                    "  volatile int value = std::numeric_limits<int>::max();\n"
+                    "  volatile int result = value + 1;\n"
+                    "  (void)result;\n"
+                    "  return 0;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(AssertionError, "graphics_quality test failed") as failure:
+                    self._run_host_suite("graphics_quality")
+                self.assertIn("runtime error:", str(failure.exception))
+                self.assertIn("signed integer overflow", str(failure.exception))
 
     def test_optimization_cpu_kernel_pe_seh_and_isa_invariants(self):
         tools = ("clang", "clang++", "lld-link", "llvm-dlltool", "llvm-objdump", "llvm-readobj")
