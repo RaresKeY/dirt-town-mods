@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "visual-overhaul",
   "name": "Dirt Town Visual Overhaul",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "summary": "Unified Dirt Town visual overhaul combining Heavy PBR + Wear vehicles (on-the-fly CPU GeoVert8 geometry analysis), 1K Clean PBR vehicles, hex anti-tiled 1K PBR terrain/foliage/particles, pure-HLSL procedural ground & particles, v5 3D grass blades / Tileable 1K / Disabled (Hidden / +FPS) grass draw-skip, embedded SM 6.2 GTAO + contact shadows + colored bounce, user-editable TOML presets, and true dynamic VRAM unloading.",
   "multiplayer": {
     "scope": "client_only",
