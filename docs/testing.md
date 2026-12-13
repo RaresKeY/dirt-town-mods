@@ -38,16 +38,6 @@ DT_TEST_PRIVATE_DISPLAY=1 DISPLAY=:YOUR_PRIVATE_DISPLAY \
   python3 scripts/run_checks.py --profile desktop --out ../dirt-town-checks/desktop-001 --require-no-skips
 ```
 
-## Lean and Bend laws
-
-Run the production bridge after changes to compatibility reporting:
-
-```sh
-python3 -I laws/check_laws.py --phase production --output /absolute/private/law-results
-```
-
-The [compatibility law suite](../laws/README.md) documents the optional formal phase, its pinned Lean/Bend requirements, and its 76 shared cases against the real Python implementation. Preserve the source hashes in its receipts. Formal checks cover the stated translation-preview contracts; they do not establish live-game behavior.
-
 ## Relating checks to gameplay
 
 | Automated evidence | Follow-up in the game |
