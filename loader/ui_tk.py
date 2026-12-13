@@ -1460,14 +1460,7 @@ class TkMapEditBackupsDialog:
 class TkSavesBackupsDialog:
     """Dark-themed Dirt Town saves, automatic backups, and refused-save recovery dialog (tkinter)."""
 
-    _KIND_LABELS = {
-        "auto-vanilla-baseline": "Vanilla Baseline",
-        "manual": "Manual",
-        "auto-pre-apply": "Before Apply",
-        "auto-pre-uninstall": "Before Uninstall",
-        "auto-pre-restore": "Before Restore",
-        "modded-before-vanilla-swap": "Modded Snapshot",
-    }
+    _KIND_LABELS = saves.BACKUP_KIND_LABELS
 
     def __init__(
         self,
@@ -1560,7 +1553,7 @@ class TkSavesBackupsDialog:
         self.include_vehicle_sidecars_chk.pack(fill="x", pady=(6, 2))
 
         self.status_var = tk.StringVar(
-            value="Restoring backs up your active saves first and updates timestamps for Steam Cloud. Close Dirt Town before restoring."
+            value="Restoring brings back this backup's saves and player settings, including key bindings. Your current files are backed up first. Close Dirt Town before restoring."
         )
         self.status_lbl = tk.Label(
             body, textvariable=self.status_var, bg=BG, fg=MUTED, font=(UI_FONT, 8), anchor="w", justify="left", wraplength=640,
@@ -1634,13 +1627,10 @@ class TkSavesBackupsDialog:
         self.listbox.delete(0, "end")
         if self._mode == "loader":
             for rec in self._loader_records:
-                kind_lbl = self._KIND_LABELS.get(rec.kind, rec.kind)
-                pin = " ★" if rec.pinned else ""
                 sidecars = rec.vehicle_sidecar_count
-                side = f" + {sidecars} sidecar{'s' if sidecars != 1 else ''}" if sidecars else ""
                 self.listbox.insert(
                     "end",
-                    f"[{kind_lbl}{pin}]  {rec.backup_id}  —  {rec.save_count} save(s){side} ({format_bytes(rec.total_bytes)})",
+                    f"{saves.loader_backup_display_label(rec)} ({format_bytes(rec.total_bytes)})",
                 )
             if not self._loader_records:
                 self.listbox.insert("end", "No loader backups yet — click 'Back Up Now' or apply mods to create one.")

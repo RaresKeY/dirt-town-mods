@@ -1912,14 +1912,7 @@ class MapEditBackupsDialog(QDialog):
 class SavesBackupsDialog(QDialog):
     """Dark-themed Dirt Town save-safety, automatic backup, and refused-save recovery dialog."""
 
-    _KIND_LABELS = {
-        "auto-vanilla-baseline": "Vanilla Baseline",
-        "manual": "Manual",
-        "auto-pre-apply": "Before Apply",
-        "auto-pre-uninstall": "Before Uninstall",
-        "auto-pre-restore": "Before Restore",
-        "modded-before-vanilla-swap": "Modded Snapshot",
-    }
+    _KIND_LABELS = saves.BACKUP_KIND_LABELS
 
     def __init__(
         self,
@@ -2001,7 +1994,7 @@ class SavesBackupsDialog(QDialog):
         root.addLayout(opt_row)
 
         self.status_lbl = QLabel(
-            "Restoring backs up your active saves first and updates timestamps for Steam Cloud. Close Dirt Town before restoring.",
+            "Restoring brings back this backup's saves and player settings, including key bindings. Your current files are backed up first. Close Dirt Town before restoring.",
             objectName="dialogStatus",
         )
         self.status_lbl.setWordWrap(True)
@@ -2079,12 +2072,9 @@ class SavesBackupsDialog(QDialog):
         self.list_widget.clear()
         if self._mode == "loader":
             for rec in self._loader_records:
-                kind_lbl = self._KIND_LABELS.get(rec.kind, rec.kind)
-                pin = " ★" if rec.pinned else ""
                 sidecars = rec.vehicle_sidecar_count
-                side = f" + {sidecars} sidecar{'s' if sidecars != 1 else ''}" if sidecars else ""
                 item = QListWidgetItem(
-                    f"[{kind_lbl}{pin}]  {rec.backup_id}  —  {rec.save_count} save(s){side} ({format_bytes(rec.total_bytes)})"
+                    f"{saves.loader_backup_display_label(rec)} ({format_bytes(rec.total_bytes)})"
                 )
                 item.setToolTip(
                     f"Backup ID: {rec.backup_id}\nCreated: {rec.created_at}\n"

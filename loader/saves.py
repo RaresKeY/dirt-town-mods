@@ -171,6 +171,33 @@ class LoaderBackupRecord:
     vehicle_sidecar_count: int = 0
 
 
+BACKUP_KIND_LABELS = {
+    "auto-vanilla-baseline": "Before first mod install",
+    "manual": "Manual backup",
+    "auto-pre-apply": "Before applying mods",
+    "auto-pre-uninstall": "Before returning to vanilla",
+    "auto-pre-restore": "Before restoring a backup",
+    "modded-before-vanilla-swap": "Modded progress before vanilla",
+}
+
+
+def loader_backup_display_label(record: LoaderBackupRecord) -> str:
+    """Readable restore-point label; selection still uses the exact backup ID."""
+    title = BACKUP_KIND_LABELS.get(record.kind, "Save backup")
+    pinned = " ★" if record.pinned else ""
+    try:
+        created = dt.datetime.fromisoformat(record.created_at.replace("Z", "+00:00"))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=dt.timezone.utc)
+        when = created.astimezone().strftime("%d %b %Y %H:%M:%S %Z").strip()
+    except (ValueError, OverflowError, OSError):
+        # Older or manually edited metadata must remain distinguishable.
+        when = record.backup_id
+    sidecars = record.vehicle_sidecar_count
+    side = f" + {sidecars} sidecar{'s' if sidecars != 1 else ''}" if sidecars else ""
+    return f"{title}{pinned} · {when} · {record.save_count} save(s){side}"
+
+
 @dataclass(frozen=True)
 class MapEditBackupRecord:
     backup_id: str

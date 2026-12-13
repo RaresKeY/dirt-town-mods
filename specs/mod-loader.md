@@ -199,6 +199,7 @@ releases.
 
 ### 9. Save Safety, Automatic Backups, `DIGSAVEG` Stamp Inspection & Refused-Save Recovery ([loader/saves.py](../loader/saves.py))
 - **Never deletes player saves**: `deploy_to_steam()` and `uninstall_from_steam()` never delete files in `<profile>/saves/` or Vehicle Framework `dt_vf_*.vfsave` sidecars, and strictly ignore `steam_autocloud.vdf`.
+- **Readable restore points:** Both desktop backup lists show the backup purpose and local date/time instead of leading with an internal ID. Restoration still selects the exact stored backup ID; missing or malformed dates fall back to that ID. The dialog explains that a full snapshot restore includes player settings and key bindings, with current files backed up first.
 - **Automatic snapshots (`<profile>/dt_save_backups/`)**:
   - Before a profile's first modded `deploy_to_steam()`, captures a permanent pinned `auto-vanilla-baseline` snapshot of `saves/*.save`, `player/*.toml` (`owned.toml`, `paint.toml`, `logbook.toml`, `briefed.toml`, `bindings.toml`), and `dt_vf_*.vfsave` sidecars alongside each save's read-only parsed `DIGSAVEG` `(site_path, site_stamp)` baseline.
   - Before deploying site/catalog-altering mods (`overlay` with `[[site_edit]]`/`sites/`, `official`, `community`, `proxy_version`, `proxy_winmm`, or `[chainload]`) and before `uninstall_from_steam()`, captures a content-deduplicated rolling automatic snapshot (`MAX_AUTO_BACKUPS = 12`; never prunes pinned `auto-vanilla-baseline`, `manual`, or `modded-before-vanilla-swap` snapshots).

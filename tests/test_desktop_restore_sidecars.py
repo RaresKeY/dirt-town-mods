@@ -101,7 +101,10 @@ class TestDesktopRestoreSidecars(unittest.TestCase):
 
             try:
                 self.assertFalse(checked())
-                self.assertIn("+ 4 sidecars", select_backup(snapshot.backup_id))
+                display = select_backup(snapshot.backup_id)
+                self.assertIn("Manual backup", display)
+                self.assertIn("+ 4 sidecars", display)
+                self.assertNotIn(snapshot.backup_id, display)
                 with patch.object(saves, "is_dirt_town_running", return_value=False), \
                      patch.object(ui_module, "restore_loader_backup", wraps=saves.restore_loader_backup) as restore:
                     dialog.on_restore_selected()
