@@ -11,7 +11,7 @@ Stock `dirttown.exe` is **never modified on disk**. A lightweight `version.dll` 
 > [!TIP]
 > **[Download the Latest Bundle on GitHub Releases →](https://github.com/RaresKeY/dirt-town-mods/releases)**
 >
-> Open the **newest release or pre-release** at the top of the [Releases](https://github.com/RaresKeY/dirt-town-mods/releases) page, expand **Assets**, and grab the top **All-in-One Bundle** (includes the Mod Loader + **18 pre-loaded mods**, with **Visual Overhaul** enabled by default):
+> Open the **newest release or pre-release** at the top of the [Releases](https://github.com/RaresKeY/dirt-town-mods/releases) page, expand **Assets**, and grab the top **All-in-One Bundle** (includes the Mod Loader + **17 pre-loaded mods**, with **Visual Overhaul** enabled by default):
 > - **Windows x64 (Recommended — portable, no Python needed):** `dirt-town-all-mods-bundle-*-windows-x64.zip` *(asset #1)*
 > - **Linux / Steam Deck (Proton, Python 3.10+):** `dirt-town-all-mods-bundle-*.zip` *(asset #2)*
 >
@@ -213,7 +213,7 @@ python3 loader/main.py pack code --name "Friday Co-op" --coop-only
 python3 loader/main.py pack inspect friday-coop.dtpack.zip
 python3 loader/main.py pack import friday-coop.dtpack.zip --coop-only
 python3 loader/main.py apply --game "/path/to/Dirt Town" \
-  --mod dlss --mod outlines --mod resolution-picker --mod core-optimizations \
+  --mod dlss --mod outlines --mod core-optimizations \
   --ngx "/path/to/nvngx_dlss.dll"
 python3 loader/main.py export-diagnostics --game "/path/to/Dirt Town"
 python3 loader/main.py uninstall --game "/path/to/Dirt Town"
