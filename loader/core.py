@@ -615,7 +615,7 @@ class GameStatus:
     exe_is_stock: bool
     host_installed: bool
     host_up_to_date: bool
-    active_mods: tuple[str, ...]
+    active_mods: tuple[str, ...]  # Recorded selection; retained name is not runtime proof.
     has_log: bool
     missing_stock_files: tuple[str, ...]
     build_id: str = "unknown"
@@ -634,6 +634,7 @@ class GameStatus:
     load_preserved_chainload: bool = True
     managed_chainload_dlls: tuple[str, ...] = ()
     manual_chainload_dlls: tuple[str, ...] = ()
+    native_mods_on_disk: tuple[str, ...] = ()
 
 
 def format_chainload_sources(status: GameStatus) -> str:
@@ -1136,22 +1137,27 @@ def format_game_status(st: GameStatus) -> str:
         exe_txt = f"Different/modified exe{branch_tag}"
     parts: list[str] = [exe_txt]
     if st.host_installed:
-        if not st.active_mods:
-            mods_txt = "host only"
-        elif len(st.active_mods) <= 3:
-            mods_txt = ", ".join(st.active_mods)
-        else:
-            mods_txt = f"{', '.join(st.active_mods[:3])} +{len(st.active_mods) - 3}"
-        parts.append(f"Host active ({mods_txt})")
+        parts.append("Host installed")
+        if st.active_mods:
+            shown = ", ".join(st.active_mods[:3])
+            extra = f" +{len(st.active_mods) - 3}" if len(st.active_mods) > 3 else ""
+            parts.append(f"Recorded selection ({shown}{extra})")
     elif st.foreign_host_dll:
         kind_note = f" [{st.foreign_host_kind}]" if st.foreign_host_kind else ""
         parts.append(f"Third-party version.dll detected{kind_note}")
     elif st.active_non_native:
         shown = ", ".join(st.active_non_native[:3])
         extra = f" +{len(st.active_non_native) - 3}" if len(st.active_non_native) > 3 else ""
-        parts.append(f"Active ({shown}{extra})")
+        parts.append(f"Recorded non-native selection ({shown}{extra})")
     else:
-        parts.append("Vanilla (host not installed)")
+        parts.append("Runtime host not installed" if st.native_mods_on_disk else "Vanilla (host not installed)")
+    unrecorded = tuple(mid for mid in st.native_mods_on_disk if mid not in st.active_mods)
+    if unrecorded:
+        shown = ", ".join(unrecorded[:3])
+        extra = f" +{len(unrecorded) - 3}" if len(unrecorded) > 3 else ""
+        parts.append(f"Native manifests on disk ({shown}{extra})")
+    if st.host_installed or st.native_mods_on_disk or st.active_non_native:
+        parts.append("Runtime activation unverified")
     if st.chainload_dlls:
         parts.append(f"Chainload: {', '.join(st.chainload_dlls)}")
     if st.chainload_mods_dirs:
@@ -4482,6 +4488,38 @@ def _read_installed_mod_manifest_relations(
     return _InstalledModRelations()
 
 
+
+def _installed_native_manifest_ids(game_dir: Path) -> tuple[str, ...]:
+    """Find native manifest candidates on disk; neither configure nor claim runtime activation."""
+    found: dict[str, str] = {}
+    for root_name in (NATIVE_ISOLATED_MODS_DIR, "mods"):
+        root = game_dir / root_name
+        try:
+            if not stat.S_ISDIR(_local_source_info(root).st_mode):
+                continue
+            children = sorted(root.iterdir(), key=lambda path: (path.name.casefold(), path.name))
+        except (OSError, ValueError):
+            continue
+        for child in children:
+            mod_id = child.name
+            if not HOST_SAFE_ID_RE.fullmatch(mod_id) or ".." in mod_id or mod_id.casefold() in found:
+                continue
+            try:
+                if not stat.S_ISDIR(_local_source_info(child).st_mode):
+                    continue
+                manifest_path = child / "mod.json"
+                raw = _read_host_config(manifest_path, HOST_CONFIG_MAX_BYTES)
+                if not raw:
+                    continue
+                manifest = parse_native_manifest_json(raw.decode("utf-8"), manifest_path)
+                plugin = manifest.get("plugin")
+                if isinstance(plugin, dict) and isinstance(plugin.get("dll"), str) and plugin["dll"]:
+                    found[mod_id.casefold()] = mod_id
+            except (OSError, ValueError):
+                continue
+    return tuple(found[key] for key in sorted(found))
+
+
 def _installed_requirements_met(
     mod: _InstalledModRelations, selected: set[str], relations: dict[str, _InstalledModRelations],
 ) -> bool:
@@ -5490,6 +5528,7 @@ def inspect_game(
         load_preserved_chainload=meta.get("load_preserved_chainload") is not False,
         managed_chainload_dlls=managed_chainloads,
         manual_chainload_dlls=manual_chainloads,
+        native_mods_on_disk=_installed_native_manifest_ids(game_dir),
     )
 
 

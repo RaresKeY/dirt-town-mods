@@ -1123,7 +1123,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                             else "not installed"))
             )
             print(f"Runtime host: {host_txt}")
-            print(f"Active mods : {', '.join(st.active_mods) if st.active_mods else 'none'}")
+            print(f"Recorded mods: {', '.join(st.active_mods) if st.active_mods else 'none'}")
+            print(f"Native manifests: {', '.join(st.native_mods_on_disk) if st.native_mods_on_disk else 'none found'}")
+            print("Runtime activation: unverified (status reports files and recorded choices)")
             if st.active_non_native:
                 print(f"Non-native  : {', '.join(st.active_non_native)}")
             if st.chainload_dlls:
