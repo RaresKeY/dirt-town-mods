@@ -76,7 +76,8 @@ inline void append_u32(char* dst, size_t cap, uint32_t v) {
 }
 
 inline void read_settings_toml(EngineSoundSettings& settings, const char* raw, size_t len,
-                               bool can_replace_stock, uint8_t early_changes) {
+                               bool can_replace_stock, uint8_t early_changes,
+                               bool* diagnostics_logging = nullptr) {
     EngineSoundSettings loaded = settings;
     size_t pos = 0u;
     while (pos < len) {
@@ -115,6 +116,8 @@ inline void read_settings_toml(EngineSoundSettings& settings, const char* raw, s
             if (val <= DT_ENG_STOCK_REPLACE) {
                 loaded.stock_mode = can_replace_stock ? val : DT_ENG_STOCK_CUSTOM_ONLY;
             }
+        } else if (parse_key_u32("diagnostics_logging", val)) {
+            if (diagnostics_logging) *diagnostics_logging = (val == 1u);
         } else if (parse_key_u32("muted", val)) {
             loaded.muted = (val != 0u);
         } else if (parse_key_u32("combustion_pct", val)) {
@@ -154,7 +157,8 @@ inline void read_settings_toml(EngineSoundSettings& settings, const char* raw, s
     settings = loaded;
 }
 
-inline size_t write_settings_toml(const EngineSoundSettings& settings, char (&out)[kSettingsTomlCapacity]) {
+inline size_t write_settings_toml(const EngineSoundSettings& settings, char (&out)[kSettingsTomlCapacity],
+                                  bool diagnostics_logging = false) {
     auto to_pct = [](float v, float hi) -> uint32_t {
         return static_cast<uint32_t>(dt_eng::clampf(v, 0.0f, hi) * 100.0f + 0.5f);
     };
@@ -180,6 +184,8 @@ inline size_t write_settings_toml(const EngineSoundSettings& settings, char (&ou
     append_u32(out, sizeof(out), to_pct(lm.track_gain, 2.0f));
     cstr_append(out, sizeof(out), "\nshots_pct = ");
     append_u32(out, sizeof(out), to_pct(lm.shots_gain, 2.0f));
+    cstr_append(out, sizeof(out), "\n# Opt-in audio health diagnostics: at most 60 lines, 5 seconds apart per session.\ndiagnostics_logging = ");
+    append_u32(out, sizeof(out), diagnostics_logging ? 1u : 0u);
     cstr_append(out, sizeof(out), "\n");
 
     size_t len = 0u;

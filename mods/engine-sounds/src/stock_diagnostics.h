@@ -1,0 +1,112 @@
+#pragma once
+
+#include "engine_settings.h"
+#include "stock_fallback.h"
+
+namespace dt_eng_diag {
+
+// Main-thread, opt-in aggregates only. Never store or log Machine* keys, paths,
+// player names, or arbitrary strings from the stock game's voice vector.
+struct StockSnapshot {
+    bool fresh = false;
+    bool audio_present = false;
+    bool mutex_acquired = false;
+    uint32_t stock_voices = 0u;
+    uint32_t matched = 0u;
+    uint32_t eligible = 0u;
+    uint32_t running = 0u;
+    uint32_t spinning = 0u;
+    uint32_t in_cab = 0u;
+    uint32_t invalid_signals = 0u;
+    uint32_t max_rpm = 0u;
+    uint32_t max_running_milli = 0u;
+
+    void observe(float rpm, float running_signal, bool is_running, bool cab, bool keep) {
+        ++matched;
+        if (keep) ++eligible;
+        if (is_running) ++running;
+        if (dt_eng::isfinite_f(rpm) && rpm >= 50.0f) ++spinning;
+        if (cab) ++in_cab;
+        if (!dt_eng::isfinite_f(rpm) || !dt_eng::isfinite_f(running_signal)) ++invalid_signals;
+        if (dt_eng::isfinite_f(rpm)) {
+            const auto value = static_cast<uint32_t>(dt_eng::clampf(rpm, 0.0f, 20000.0f));
+            if (value > max_rpm) max_rpm = value;
+        }
+        if (dt_eng::isfinite_f(running_signal)) {
+            const auto value = static_cast<uint32_t>(dt_eng::clampf(running_signal, 0.0f, 2.0f) * 1000.0f);
+            if (value > max_running_milli) max_running_milli = value;
+        }
+    }
+};
+
+struct HealthLogGate {
+    static constexpr uint64_t kIntervalMs = 5000u;
+    static constexpr uint32_t kSessionLimit = 60u;
+    uint64_t last_ms = 0u;
+    uint32_t emitted = 0u;
+
+    bool allow(bool enabled, uint64_t now_ms) {
+        if (!enabled || emitted >= kSessionLimit) return false;
+        if (emitted != 0u && (now_ms < last_ms || now_ms - last_ms < kIntervalMs)) return false;
+        last_ms = now_ms;
+        ++emitted;
+        return true;
+    }
+};
+
+template<size_t N>
+void format_health(char (&out)[N], const StockSnapshot& stock,
+                   const dt_eng_mod::EngineVoicePool& pool,
+                   const dt_eng_fallback::SdlOutputHealth& output,
+                   const dt_eng_fallback::StockReadinessTable& readiness,
+                   uint32_t mirror_count) {
+    out[0] = '\0';
+    dt_eng_mod::cstr_append(out, N, "Audio health:");
+    auto field = [&](const char* key, uint32_t value) {
+        dt_eng_mod::cstr_append(out, N, key);
+        dt_eng_mod::append_u32(out, N, value);
+    };
+    field(" mode=", pool.settings.stock_mode);
+    field(" user_muted=", pool.settings.muted ? 1u : 0u);
+    field(" runtime_muted=", pool.runtime_muted ? 1u : 0u);
+    field(" snapshot=", stock.fresh ? 1u : 0u);
+    field(" audio=", stock.audio_present ? 1u : 0u);
+    field(" lock=", stock.mutex_acquired ? 1u : 0u);
+    field(" stock=", stock.stock_voices);
+    field(" matched=", stock.matched);
+    field(" eligible=", stock.eligible);
+    field(" running=", stock.running);
+    field(" spinning=", stock.spinning);
+    field(" cab=", stock.in_cab);
+    field(" invalid=", stock.invalid_signals);
+    field(" rpm_max=", stock.max_rpm);
+    field(" running_max_milli=", stock.max_running_milli);
+    field(" mirrors=", mirror_count);
+    field(" mixed=", pool.count_mixed_voices());
+
+    uintptr_t ready_keys[dt_eng_fallback::kMaxStockVoices]{};
+    uint32_t ready_count = 0u, ready_seq = 0u;
+    if (!readiness.snapshot_ready_keys(ready_keys, ready_count, ready_seq)) ready_count = 0u;
+    field(" ready=", ready_count);
+
+    uint32_t banks_ready = 0u, banks_loading = 0u, banks_failed = 0u;
+    for (uint32_t i = 0u; i < pool.profile_count; ++i) {
+        // Alias profiles share their donor's bank; report each physical bank once.
+        if (!pool.profiles[i].valid || pool.resolve_bank_owner_index(i) != static_cast<int32_t>(i)) continue;
+        const auto state = pool.profile_bank_state(i);
+        if (state == dt_eng_mod::kBankLoaded) ++banks_ready;
+        else if (state == dt_eng_mod::kBankLoading) ++banks_loading;
+        else if (state == dt_eng_mod::kBankFailed) ++banks_failed;
+    }
+    field(" banks_ready=", banks_ready);
+    field(" banks_loading=", banks_loading);
+    field(" banks_failed=", banks_failed);
+    field(" active_output=", pool.has_active_output() ? 1u : 0u);
+    field(" stream_open=", output.stream_open ? 1u : 0u);
+    field(" draining=", output.stream_draining ? 1u : 0u);
+    field(" pushed=", output.pushed_any ? 1u : 0u);
+    field(" queued=", output.prev_queued_after_push > 0 ? static_cast<uint32_t>(output.prev_queued_after_push) : 0u);
+    field(" last_fail_stage=", static_cast<uint32_t>(output.last_fail_stage));
+}
+
+} // namespace dt_eng_diag

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -236,8 +237,14 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             self.assertIn("ALL QH-400 SIM, CONTROLS & AUDIO UNIT TESTS PASSED!", res.stdout)
 
     def test_core_and_multiplayer_optimizations_host_suites(self):
-        cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
+        cxx_override = os.environ.get("CXX")
+        if cxx_override:
+            cxx = shutil.which(cxx_override)
+        else:
+            cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
         if cxx is None:
+            if cxx_override:
+                self.fail(f"Requested CXX compiler is unavailable: {cxx_override}")
             self.skipTest("Host C++20 compiler required for core/MP optimization unit tests")
         is_win = sys.platform == "win32"
         is_clang = "clang" in Path(cxx).name.lower()

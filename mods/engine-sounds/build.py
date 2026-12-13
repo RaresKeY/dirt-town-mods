@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -13,6 +14,8 @@ SRC_DIR = MOD_DIR / "src"
 
 
 def build_plugin_dll(output_dll: Path) -> Path:
+    version = json.loads((MOD_DIR / "mod.json").read_text(encoding="utf-8"))["version"]
+    version_define = "-DDT_ENGINE_SOUNDS_VERSION=" + json.dumps(version, ensure_ascii=True)
     output_dll = output_dll.expanduser().resolve()
     output_dll.parent.mkdir(parents=True, exist_ok=True)
     sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else MOD_DIR.parent.parent / "sdk"
@@ -30,7 +33,7 @@ def build_plugin_dll(output_dll: Path) -> Path:
             [
                 "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
                 "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
-                f"-I{sdk_dir}", f"-I{SRC_DIR}",
+                f"-I{sdk_dir}", f"-I{SRC_DIR}", version_define,
                 "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
                 "-c", str(SRC_DIR / "plugin_main.cpp"), "-o", str(obj),

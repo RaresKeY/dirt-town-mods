@@ -4,6 +4,7 @@
 #include "../src/engine_settings.h"
 #include "../src/engine_voice_pool.h"
 #include "../src/stock_fallback.h"
+#include "../src/stock_diagnostics.h"
 
 #include <algorithm>
 #include <atomic>
@@ -180,6 +181,55 @@ static void test_settings_first_run_defers_write_until_absence_is_confirmed() {
     assert(file.ready() && !file.needs_service() && writes == 1);
 }
 
+static void test_opt_in_health_diagnostics() {
+    using namespace dt_eng_mod;
+    EngineSoundSettings settings;
+    bool diagnostics = false;
+    constexpr char old_config[] = "stock_mode = 2\n";
+    read_settings_toml(settings, old_config, sizeof(old_config) - 1u, true, 0u, &diagnostics);
+    assert(!diagnostics); // Existing installs stay quiet by default.
+    constexpr char enable[] = "diagnostics_logging = 1\n";
+    read_settings_toml(settings, enable, sizeof(enable) - 1u, true, 0u, &diagnostics);
+    assert(diagnostics && settings.stock_mode == DT_ENG_STOCK_REPLACE);
+    char config[kSettingsTomlCapacity];
+    const size_t len = write_settings_toml(settings, config, diagnostics);
+    assert(std::strstr(config, "diagnostics_logging = 1\n"));
+    diagnostics = false;
+    read_settings_toml(settings, config, len, true, 0u, &diagnostics);
+    assert(diagnostics);
+    constexpr char disable[] = "diagnostics_logging = 0\n";
+    read_settings_toml(settings, disable, sizeof(disable) - 1u, true, 0u, &diagnostics);
+    assert(!diagnostics);
+    constexpr char invalid[] = "diagnostics_logging = 2\n";
+    read_settings_toml(settings, invalid, sizeof(invalid) - 1u, true, 0u, &diagnostics);
+    assert(!diagnostics);
+
+    dt_eng_diag::HealthLogGate gate;
+    assert(!gate.allow(false, 0u) && gate.emitted == 0u);
+    assert(gate.allow(true, 0u));
+    for (uint64_t ms = 1u; ms < gate.kIntervalMs; ++ms) assert(!gate.allow(true, ms));
+    for (uint32_t i = 1u; i < gate.kSessionLimit; ++i) {
+        const uint64_t ms = i * gate.kIntervalMs;
+        assert(!gate.allow(false, ms));
+        assert(gate.allow(true, ms));
+        assert(!gate.allow(true, ms));
+        assert(!gate.allow(true, ms - 1u));
+    }
+    assert(!gate.allow(true, 1000000u) && gate.emitted == gate.kSessionLimit);
+
+    dt_eng_diag::StockSnapshot stock;
+    stock.observe(750.0f, 1.0f, true, true, true);
+    stock.observe(600.0f, 0.0f, false, false, true);
+    stock.observe(0.0f, 0.0f, false, false, false);
+    stock.observe(std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), false, false, false);
+    assert(stock.matched == 4u && stock.eligible == 2u && stock.running == 1u);
+    assert(stock.spinning == 2u && stock.in_cab == 1u && stock.invalid_signals == 1u);
+    assert(stock.max_rpm == 750u && stock.max_running_milli == 1000u);
+    stock.observe(30000.0f, 100.0f, true, false, false);
+    assert(stock.max_rpm == 20000u && stock.max_running_milli == 2000u);
+    std::printf("[PASS] Audio diagnostics opt-in, config round-trip, bounded rate and finite aggregate snapshots verified\n");
+}
+
 static void test_bank_worker_retries_without_consuming_queued_banks() {
     using namespace dt_eng_mod;
     static EngineVoicePool pool{};
@@ -248,6 +298,7 @@ static void test_bank_worker_retries_without_consuming_queued_banks() {
 }
 
 int main() {
+    test_opt_in_health_diagnostics();
     test_bank_worker_retries_without_consuming_queued_banks();
     test_settings_keep_early_api_changes_and_retry_failed_replacement();
     test_settings_track_and_layer_overrides_are_independent();
@@ -1098,24 +1149,7 @@ int main() {
             };
 
             const auto publish_from_mirrors = [&](const uint32_t handles[3], const uintptr_t keys[3], uint32_t n) {
-                const bool out_ok = (fb_pool.settings.stock_mode != DT_ENG_STOCK_CUSTOM_ONLY)
-                    && !fb_pool.settings.muted
-                    && !fb_pool.runtime_muted
-                    && fb_pool.has_active_output()
-                    && health.is_producing_audio();
-                if (!out_ok) {
-                    readiness.clear_all();
-                    return;
-                }
-                uintptr_t rkeys[dt_eng_fallback::kMaxStockVoices]{};
-                uint32_t rmask = 0u;
-                for (uint32_t i = 0u; i < n; ++i) {
-                    if (dt_eng_fallback::is_mirror_voice_playable(fb_pool, handles[i], keys[i])) {
-                        rkeys[i] = keys[i];
-                        rmask |= (1u << i);
-                    }
-                }
-                readiness.publish(out_ok, rkeys, rmask);
+                dt_eng_fallback::publish_stock_readiness(readiness, fb_pool, health, handles, keys, n);
             };
 
             DtEngineVoiceInput vi{};
@@ -1221,6 +1255,50 @@ int main() {
             assert(ssc[0] == 0.0f && csc[0] == 0.0f);
             assert(ssc[1] == 1.0f && csc[1] == 1.0f);
             assert(ssc[2] == 1.0f && csc[2] == 1.0f);
+
+            // The opt-in log reads the same readiness table and bank/mixer state
+            // used above. It includes numeric evidence without exposing the keys.
+            {
+                dt_eng_diag::StockSnapshot stock;
+                stock.fresh = stock.audio_present = stock.mutex_acquired = true;
+                stock.stock_voices = 3u;
+                stock.observe(800.0f, 1.0f, true, true, true);
+                stock.observe(700.0f, 1.0f, true, false, true);
+                char line[768];
+                dt_eng_diag::format_health(line, stock, fb_pool, health, readiness, 2u);
+                assert(std::strstr(line, "mode=2 user_muted=0 runtime_muted=0"));
+                assert(std::strstr(line, "snapshot=1 audio=1 lock=1 stock=3 matched=2 eligible=2 running=2"));
+                assert(std::strstr(line, "mirrors=2 mixed=1 ready=1 banks_ready=1 banks_loading=0 banks_failed=1"));
+                assert(std::strstr(line, "active_output=1 stream_open=1 draining=1 pushed=1 queued=24576 last_fail_stage=0"));
+                assert(!std::strstr(line, "100100") && !std::strstr(line, "hauler"));
+                char short_line[8];
+                dt_eng_diag::format_health(short_line, stock, fb_pool, health, readiness, 2u);
+                assert(short_line[7] == '\0');
+
+                dt_eng_fallback::publish_stock_readiness(readiness, fb_pool, health, mirror_handles, stock_keys, 3u, true);
+                run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+                assert(ssc[0] == 1.0f && ssc[1] == 1.0f && ssc[2] == 1.0f);
+                dt_eng_diag::format_health(line, stock, fb_pool, health, readiness, 2u);
+                assert(std::strstr(line, " ready=0 "));
+                publish_from_mirrors(mirror_handles, stock_keys, 3u);
+                run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+                assert(ssc[0] == 0.0f);
+            }
+
+            // An explicitly muted or zero-gain replacement must not silence stock.
+            const float saved_master_gain = fb_pool.settings.master_gain;
+            for (uint32_t muted_case = 0u; muted_case < 2u; ++muted_case) {
+                fb_pool.settings.muted = (muted_case == 0u);
+                fb_pool.settings.master_gain = (muted_case == 1u) ? 0.0f : saved_master_gain;
+                publish_from_mirrors(mirror_handles, stock_keys, 3u);
+                run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+                assert(ssc[0] == 1.0f && ssc[1] == 1.0f && ssc[2] == 1.0f);
+            }
+            fb_pool.settings.muted = false;
+            fb_pool.settings.master_gain = saved_master_gain;
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 0.0f);
 
             // Case 4: Live mode switches Replace (0.0) -> Blend (0.55 ready / 1.0 unready) -> Off (1.0) -> Replace (0.0)
             fb_pool.settings.stock_mode = DT_ENG_STOCK_BLEND;

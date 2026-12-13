@@ -23,6 +23,7 @@
 #include "engine_settings.h"
 #include "engine_voice_pool.h"
 #include "stock_fallback.h"
+#include "stock_diagnostics.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -359,6 +360,10 @@ dt_eng_fallback::BoundedLogGate g_bank_log_gate{};
 uint32_t g_worker_log_seq = 0u;
 bool g_logged_loader_delay = false;
 dt_eng_mod::SettingsFile g_config_file;
+bool g_diagnostics_logging = false;
+dt_eng_diag::HealthLogGate g_health_log_gate{};
+dt_eng_diag::StockSnapshot g_stock_snapshot{};
+char g_health_log[768]{};
 void* g_last_world = nullptr;
 
 // Persistent background WAV bank loader worker (spawned lazily on first bank demand; joined on DestroyGPUDevice)
@@ -781,7 +786,7 @@ bool read_config(uint8_t early_changes) {
     auto* raw = static_cast<char*>((*g_sdl_load_file_slot)(g_config_path, &len));
     if (!raw) return dt_control_settings::file_missing(g_config_path);
 
-    dt_eng_mod::read_settings_toml(g_pool.settings, raw, len, g_build->audio_mix_block_site != 0u, early_changes);
+    dt_eng_mod::read_settings_toml(g_pool.settings, raw, len, g_build->audio_mix_block_site != 0u, early_changes, &g_diagnostics_logging);
     (*g_sdl_free_slot)(raw);
     for (auto& voice : g_pool.voices) {
         if (voice.in_use) g_pool.apply_layer_mix_to_voice(voice);
@@ -801,7 +806,7 @@ bool write_config() {
     if (!cstr_append(temp_path, sizeof(temp_path), g_config_path) ||
         !cstr_append(temp_path, sizeof(temp_path), ".tmp")) return false;
 
-    const size_t len = dt_eng_mod::write_settings_toml(g_pool.settings, g_toml_tmp);
+    const size_t len = dt_eng_mod::write_settings_toml(g_pool.settings, g_toml_tmp, g_diagnostics_logging);
     return (*g_sdl_save_file_slot)(temp_path, g_toml_tmp, len)
         && (*g_sdl_rename_path_slot)(temp_path, g_config_path);
 }
@@ -968,28 +973,10 @@ void pump_audio_stream(float dt) {
 }
 
 void publish_stock_readiness() {
-    const bool mode_active = (g_pool.settings.stock_mode != DT_ENG_STOCK_CUSTOM_ONLY);
-    const bool out_ok = mode_active
-        && __atomic_load_n(&g_audio_shutting_down, __ATOMIC_ACQUIRE) == 0u
-        && !g_pool.settings.muted
-        && !g_pool.runtime_muted
-        && g_pool.has_active_output()
-        && g_output_health.is_producing_audio();
-    if (!out_ok) {
-        g_stock_readiness.clear_all();
-        return;
-    }
-    uintptr_t ready_keys[kMaxStockMirrors]{};
-    uint32_t ready_mask = 0u;
-    for (uint32_t s = 0u; s < kMaxStockMirrors; ++s) {
-        const uint32_t h = g_stock_mirror_handles[s];
-        const uintptr_t k = g_stock_mirror_keys[s];
-        if (dt_eng_fallback::is_mirror_voice_playable(g_pool, h, k)) {
-            ready_keys[s] = k;
-            ready_mask |= (1u << s);
-        }
-    }
-    g_stock_readiness.publish(out_ok, ready_keys, ready_mask);
+    dt_eng_fallback::publish_stock_readiness(
+        g_stock_readiness, g_pool, g_output_health,
+        g_stock_mirror_handles, g_stock_mirror_keys, kMaxStockMirrors,
+        __atomic_load_n(&g_audio_shutting_down, __ATOMIC_ACQUIRE) != 0u);
 }
 
 // Inspect a MinGW libstdc++ std::string at AudioVoice + 0x10 safely under audio mutex.
@@ -1111,6 +1098,9 @@ void clear_stock_mirror_slots() {
 
 void sync_stock_mirror_voices(float dt) {
     void* audio_obj = __atomic_load_n(&g_stock_audio_obj, __ATOMIC_ACQUIRE);
+    g_stock_snapshot = {};
+    g_stock_snapshot.fresh = true;
+    g_stock_snapshot.audio_present = (audio_obj != nullptr);
     if (g_pool.settings.stock_mode == DT_ENG_STOCK_CUSTOM_ONLY || !audio_obj
         || !g_audio_mutex_lock || !g_audio_mutex_unlock || g_build->off_audio_voices == 0u) {
         clear_stock_mirror_slots();
@@ -1124,6 +1114,7 @@ void sync_stock_mirror_voices(float dt) {
     auto* base = static_cast<uint8_t*>(audio_obj);
     void* mutex_ptr = base + g_build->off_audio_mutex;
     if (g_audio_mutex_lock(mutex_ptr) == 0) {
+        g_stock_snapshot.mutex_acquired = true;
         const float dr = *reinterpret_cast<const float*>(base + 0x24u);
         const float pw = *reinterpret_cast<const float*>(base + 0x2Cu);
         if (dt_eng::isfinite_f(dr) && dr > 0.5f && dr < 200.0f) stock_dist_ref = dr;
@@ -1137,6 +1128,7 @@ void sync_stock_mirror_voices(float dt) {
         if (v_beg && v_end > v_beg) {
             size_t count = static_cast<size_t>(v_end - v_beg) / g_build->voice_stride;
             if (count > kMaxStockMirrors) count = kMaxStockMirrors;
+            g_stock_snapshot.stock_voices = static_cast<uint32_t>(count);
             for (size_t i = 0; i < count && snap_n < kMaxStockMirrors; ++i) {
                 const uint8_t* v = v_beg + i * g_build->voice_stride;
                 const char* prof_id = read_voice_profile_locked(v);
@@ -1152,7 +1144,9 @@ void sync_stock_mirror_voices(float dt) {
                 const float atten_sq = aim_l * aim_l + aim_r * aim_r;
                 const float atten = dt_eng::isfinite_f(atten_sq) ? dt_eng::sqrtf_fast(atten_sq) : 0.0f;
                 // Keep mirror alive while audible & either running or spinning down so stop transitions fire cleanly.
-                if ((!running && !(rpm >= 50.0f)) || (!in_cab && !(atten > 0.001f))) continue;
+                const bool keep = !((!running && !(rpm >= 50.0f)) || (!in_cab && !(atten > 0.001f)));
+                if (g_diagnostics_logging) g_stock_snapshot.observe(rpm, running_f, running, in_cab, keep);
+                if (!keep) continue;
 
                 float pan_sin = 0.0f;
                 if (!in_cab && atten_sq > 1e-6f) {
@@ -1273,6 +1267,18 @@ void sync_stock_mirror_voices(float dt) {
     }
 }
 
+void log_audio_health() {
+    if (!g_api || !g_api->log || !g_diagnostics_logging) return;
+    if (!g_health_log_gate.allow(true, dt_control_settings::clock_ms())) return;
+    uint32_t mirrors = 0u;
+    for (uint32_t s = 0u; s < kMaxStockMirrors; ++s) {
+        if (g_stock_mirror_handles[s] != 0u) ++mirrors;
+    }
+    dt_eng_diag::format_health(g_health_log, g_stock_snapshot, g_pool,
+                              g_output_health, g_stock_readiness, mirrors);
+    g_api->log(DT_LOG_INFO, kLogTag, g_health_log);
+}
+
 void flush_pending_audio_with_pose(float x, float y, float z, float yaw, float dt, bool have_pose) {
     if (have_pose) {
         g_pool.set_listener_pose(x, y, z, yaw, dt);
@@ -1280,6 +1286,7 @@ void flush_pending_audio_with_pose(float x, float y, float z, float yaw, float d
     sync_stock_mirror_voices(dt);
     pump_audio_stream(dt);
     publish_stock_readiness();
+    log_audio_health();
 }
 
 void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera,
@@ -1333,6 +1340,8 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         g_pending_audio_pump = false;
         g_stock_readiness.clear_all();
         clear_audio_stream_buffer();
+        g_stock_snapshot = {}; // No voice snapshot was read while the game is muted.
+        log_audio_health();
     }
 }
 
@@ -1672,6 +1681,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_output_health.reset();
     g_output_log_gate.reset(1800u, 8u);
     g_bank_log_gate.reset(1800u, 24u);
+    g_health_log_gate = {};
+    g_stock_snapshot = {};
+    g_diagnostics_logging = false;
     // Custom vehicle packs run engine synthesis natively inside vehicle-framework; enabling
     // standalone engine-sounds defaults to Replace Stock on supported builds (overridable via
     // settings.engine_sounds.toml and MOD SETTINGS, still with 0 eager startup disk I/O).
@@ -1776,7 +1788,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     if (api->log) {
-        api->log(DT_LOG_INFO, kLogTag, "Dirt Town Engine Sounds Mod v0.2.0 initialized (13 profiles / 12 banks, 40 stereo 3D voices, Replace Stock default, dt.engine_sounds v1)");
+        api->log(DT_LOG_INFO, kLogTag, "Dirt Town Engine Sounds Mod v" DT_ENGINE_SOUNDS_VERSION " initialized (13 profiles / 12 banks, 40 stereo 3D voices, Replace Stock default, dt.engine_sounds v1)");
     }
     return DT_MOD_OK;
 }

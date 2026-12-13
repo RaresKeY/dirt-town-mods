@@ -144,3 +144,17 @@ attenuation disabled. The test used no physical audio device or game hooks.
 Keep WAV packaging until native Windows bank readiness and live stock
 fallback are verified. The Windows check includes a first load with shared
 undercarriage assets and a delayed worker start.
+
+## Audio issue diagnostics
+
+The startup log version is compiled from `mod.json`; the Win64 build regression checks the actual DLL message so diagnostic exports cannot silently report an older mod version.
+
+For an audio reproduction, close the game, set `diagnostics_logging = 1` in `<settings_dir>/settings.engine_sounds.toml`, then restart and reproduce the issue. This is off by default. It adds at most one `Audio health:` line every five seconds, capped at 60 lines per plugin session, including:
+
+- Stock mode (`0` = Off/API only, `1` = Blend, `2` = Replace), user/runtime mute flags, whether the stock voice snapshot and mutex read succeeded.
+- Aggregate stock/matched/eligible/running/spinning/cab voice counts, maximum observed RPM/running target, and invalid numeric signal count. `running_max_milli = 1000` means the observed running target was `1.0`.
+- Mirror/mixed/ready counts, unique bank loading/loaded/failed counts, and replacement output open/drain/push/queue state and most recent failure stage. `ready` counts voices eligible for stock attenuation, not merely loaded WAV banks. A muted frame reports `snapshot = 0` because no new stock voice read occurred.
+
+These lines contain numeric aggregates only, with no player names, paths, or machine pointer identifiers. Set `diagnostics_logging = 0` and restart to disable them. Export diagnostics after reproducing. The publisher and the native regression suite share the same readiness function: unloaded/failed banks, missing/culled mirrors, unopened/not-yet-draining/failed output, user/runtime mute, shutdown and stale publication preserve stock audio.
+
+The [December 12 report](https://github.com/RaresKeY/dirt-town-mods/issues/3) on build `27314317` (start sound audible, idle sounds stock) remains unconfirmed by a live reproduction. Passing host DSP/readiness tests and correcting the logged version do not establish that this reported idle fault is fixed. A targeted check still needs the matching stock executable, the selected vehicle at idle in cab/exterior, and a diagnostic capture with this logging enabled.
