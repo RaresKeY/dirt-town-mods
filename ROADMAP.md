@@ -221,26 +221,26 @@ next steps:
   > on `27267753+`) until older public builds retire. Prefer whole-function entry
   > hooks and unique AOB signatures over fragile mid-function register/offset sites
   > so rapid `staging` hotfixes survive with minimal churn.
-  - **Core Optimizations tow solver (Gen-1 and Gen-2):** Keep the existing Gen-1
-    backend intact for `27140130` & `27184849`. For `staging` (`27267753+`) and
-    newer builds, first profile stock's remade unified tow/winch solver live on
-    heavy multi-chain and winch-around-tree fixtures, then build a **Gen-2
-    backend layered on top of stock's 4×4 block-tridiagonal mixed-KKT + Jolt
-    `SolveVelocityConstraint` architecture** rather than replacing it:
-    1. Pure-math AVX2+FMA 4×4 block-tridiagonal factor/solve (symmetry +
-       slack-edge 3×3 fast path; zero game-struct offsets).
-    2. Reusable narrowphase & contact acceleration layered onto the new node
-       collision pass (zero-div heightfield decoding + Voronoi triangle
-       closest-point, analytic primitive closest-point / bounded GJK cache, and
-       zero-alloc AVX2 cycle-permuted stable contact sort).
-    3. Assembly fast path skipping `P_i(M_i + K_i)P_i` triple products on free
-       (`0`-contact) nodes plus AVX2+FMA geometric stiffness assembly.
-  - **`core-optimizations` & `multiplayer-optimizations` (staging profile + live verification):**
-    Most targeted GPU timestamp/grain/ground/CPU-sim and MP terrain-diff /
-    dirty-block / ghost / 16-slot functions carry forward structurally on
-    `27267753`; add a `27267753+` profile alongside `27184849` & `27140130` in
-    the same DLLs after auditing net-struct offsets around official Luau mod-sync
-    handshake changes and verifying live.
+  - **Core Optimizations tow solver (Gen-1 and Gen-2 implemented; live qualification pending):**
+    Gen-1 remains selected for `27140130` and `27184849`. The
+    [Gen-2 runtime tables and hooks](mods/core-optimizations/src/tow_chain_opt.cpp)
+    cover Staging `27267753`, `27290801`, and `27314317`, with the 4×4
+    block-tridiagonal factor/solve lanes and allocation-free NodeContact sort.
+    [Native solver tests](mods/core-optimizations/tests/test_gen2_solver.cpp)
+    cover positive-definite and mixed-KKT chains, slack edges, singular edge
+    cases, and contact-sort ordering. Heavy multi-chain and winch-around-tree
+    gameplay still needs live profiling and parity checks. Further narrowphase
+    caching, free-node assembly shortcuts, and geometric-stiffness acceleration
+    remain profiling-led proposals.
+  - **Core and Multiplayer Optimizations (Staging profiles implemented; live verification pending):**
+    Both plugins already select executable-SHA-256 profiles for `27314317`,
+    `27290801`, `27267753`, `27184849`, and `27140130`.
+    [Core initialization](mods/core-optimizations/src/plugin_main.cpp) and
+    [Multiplayer initialization](mods/multiplayer-optimizations/src/plugin_main.cpp)
+    select those profiles; the manifests declare the same build set.
+    Remaining qualification includes official Luau mod-sync interactions,
+    fifth-player admission, a full 16-player lobby, upper-slot disconnect/reuse,
+    and shared tow behavior on matching peer installations.
   - **All other native plugins & host (`version.dll`, `dlss`, `fsr`, `outlines`, `resolution-picker`, `materials`, `qh400-helicopter`, `vehicle-framework`):**
     Keep update-safe survival active while `staging` iterates; once a target
     staging/public build stabilizes, run `scripts/verify_plugin_offsets.py`,
@@ -278,15 +278,24 @@ next steps:
   - *Live multi-loader verification*: live-test chainloaded third-party
     `version.dll` loaders plus third-party code mods alongside our full plugin
     stack in an isolated test environment.
-  - *Host diagnostics & callback resilience*: extract Dirt Town's embedded
-    12-hex commit build ID from `.rdata` in `version.dll` for unknown-build
-    logging/diagnostics, and evaluate fault-isolation guards around
-    host-dispatched third-party UI callbacks.
-  - *`asset-overlay` survival & authoring polish*: evaluate key-level `.toml`
-    merges and `[[site_edit]]` application during unknown-build AOB survival
-    mode (currently loose-file path redirects only), an optional one-time
-    `read <path>` discovery log toggle for mod authors, and optional standalone
-    `mod.toml` drop-in discovery when running without the desktop loader.
+  - *Host diagnostics implemented; callback resilience pending*: the
+    [runtime host](host/host.cpp) already extracts and logs the game's embedded
+    12-hex commit ID from its `.rdata` section.
+    [Host tests](host/tests/test_host_core.cpp) cover the supported layouts,
+    ambiguous matches, and invalid hex. Fault-isolation guards around
+    host-dispatched third-party UI callbacks remain an evaluation task and must
+    preserve host state when a callback fails.
+  - *`asset-overlay` survival implemented; authoring follow-ups pending*:
+    unknown-build AOB reads already support full overrides, key-level `.toml`
+    merges, `[[site_edit]]` application, and `MemoryBuffer` service overrides.
+    The [shared pipeline tests](mods/asset-overlay/tests/test_asset_overlay.cpp)
+    cover merge/edit composition and survival scratch-path handling.
+    [Known boundaries](specs/asset-overlay.md)
+    remain: virtual file/directory discovery through `findEntry`, `isDir`,
+    and `listDir`, plus the native Asset Overlay settings UI, require a known
+    build. Direct reads of new virtual/fallback files remain supported.
+    Optional one-time read-path logging and standalone `mod.toml` drop-in
+    discovery without the desktop loader are still authoring proposals.
   - *Native legacy `[[catalog]]` / third-party event-bus evaluation*: keep
     deprioritized behind the Two-Lane Official `format = 1` modding path plus
     `[chainload]` coexistence unless a concrete gap remains once official
