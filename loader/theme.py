@@ -87,7 +87,7 @@ QWidget {
     font-family: "Noto Sans", "Segoe UI", sans-serif;
     font-size: 13px;
 }
-QWidget#root, QDialog#configDialog {
+QWidget#root, QWidget#trustContent, QDialog#configDialog {
     background: #181818;
 }
 QWidget#transparent, QWidget#providerBox, QWidget#overlayActions, QWidget#profileBar, QWidget#mpFilterBar {

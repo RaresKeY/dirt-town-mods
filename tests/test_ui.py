@@ -211,6 +211,49 @@ class TestQtUI(unittest.TestCase):
             win = ui.Window(kit_dir, data_dir, LOADER_DIR)
         return win
 
+    def test_qt_dll_confirmation_fits_small_screen_and_large_text(self):
+        import types
+        import ui
+        from PySide6.QtCore import QRect
+        from PySide6.QtGui import QFont
+        from PySide6.QtWidgets import QWidget
+
+        available = QRect(0, 0, 400, 400)
+        screen = types.SimpleNamespace(availableGeometry=lambda: available)
+        parent = QWidget()
+        font = QFont(self.app.font())
+        font.setPointSizeF(max(18.0, font.pointSizeF() * 2.0))
+        parent.setFont(font)
+        entry = core.UntrustedDllEntry(
+            "example.dll", "Chainload DLL", "Example compatibility package " * 8, "a" * 64,
+        )
+        try:
+            for override in (False, True):
+                with self.subTest(chainload_override=override):
+                    with patch.object(ui.TrustWarningDialog, "screen", return_value=screen):
+                        dialog = ui.TrustWarningDialog(
+                            [entry], "Import " + "Long_package_name_" * 12, parent,
+                            chainload_override=override,
+                        )
+                    try:
+                        dialog.show()
+                        self.app.processEvents()
+                        self.assertLessEqual(dialog.frameGeometry().width(), available.width())
+                        self.assertLessEqual(dialog.frameGeometry().height(), available.height())
+                        for button in (dialog.cancel_btn, dialog.allow_btn):
+                            position = button.mapTo(dialog, button.rect().topLeft())
+                            self.assertTrue(dialog.rect().contains(position))
+                            self.assertTrue(dialog.rect().contains(
+                                button.mapTo(dialog, button.rect().bottomRight())))
+                            self.assertGreaterEqual(button.height(), button.sizeHint().height())
+                        self.assertTrue(dialog.cancel_btn.isDefault())
+                        self.assertFalse(dialog.allowed)
+                        self.assertIn("example.dll", dialog.summary_text)
+                    finally:
+                        dialog.close()
+        finally:
+            parent.close()
+
     def test_qt_scale_applies_once_at_startup(self):
         import theme
         import ui

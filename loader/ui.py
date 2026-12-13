@@ -2206,8 +2206,13 @@ class TrustWarningDialog(QDialog):
         self.setObjectName("configDialog")
         self.setWindowTitle("Import as Chainload DLL" if chainload_override else "Untrusted Third-Party DLL Warning")
         self.setModal(True)
-        self.setMinimumWidth(520)
-        self.resize(560, 360)
+        screen = self.screen() or QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen is not None else QRect(0, 0, 800, 600)
+        width = min(560, max(1, available.width() - 32))
+        height = min(420, max(1, available.height() - 32))
+        self.setMinimumSize(min(360, width), min(240, height))
+        self.resize(width, height)
+        self.setSizeGripEnabled(True)
 
         self.entries = list(entries)
         self.context_label = context_label
@@ -2217,7 +2222,19 @@ class TrustWarningDialog(QDialog):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        hdr = QHBoxLayout()
+        # Scroll the explanation instead of pushing the decision buttons off screen.
+        content = QWidget(objectName="trustContent")
+        body = QVBoxLayout(content)
+        body.setContentsMargins(0, 0, 4, 0)
+        body.setSpacing(10)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(content)
+        scroll.setMinimumSize(0, 0)
+        layout.addWidget(scroll, 1)
+
+        hdr = QBoxLayout(QBoxLayout.Direction.TopToBottom if width < 480 else QBoxLayout.Direction.LeftToRight)
         hdr.setContentsMargins(0, 0, 0, 0)
         hdr.setSpacing(8)
         badge = QLabel("WARNING", objectName="severityTag")
@@ -2230,12 +2247,11 @@ class TrustWarningDialog(QDialog):
         )
         title_lbl.setWordWrap(True)
         hdr.addWidget(title_lbl, 1)
-        layout.addLayout(hdr)
+        body.addLayout(hdr)
 
-        ctx_lbl = QLabel(f"Action: {context_label}", objectName="muted")
-        ctx_lbl.setTextFormat(Qt.TextFormat.PlainText)
-        ctx_lbl.setWordWrap(True)
-        layout.addWidget(ctx_lbl)
+        ctx_lbl = _ElidedLabel(f"Action: {context_label}", objectName="muted")
+        ctx_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        body.addWidget(ctx_lbl)
 
         body_lbl = QLabel(
             (
@@ -2248,33 +2264,35 @@ class TrustWarningDialog(QDialog):
             objectName="summaryText",
         )
         body_lbl.setWordWrap(True)
-        layout.addWidget(body_lbl)
+        body_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        body.addWidget(body_lbl)
 
         list_hdr = QLabel(f"DETECTED THIRD-PARTY DLL(S) ({len(self.entries)})", objectName="section")
-        layout.addWidget(list_hdr)
+        list_hdr.setWordWrap(True)
+        body.addWidget(list_hdr)
 
         self.details_box = QPlainTextEdit()
         self.details_box.setReadOnly(True)
         self.details_box.setFont(_fixed_font(self.font(), 8.6))
         self.details_box.setMinimumHeight(96)
         self.details_box.setPlainText("\n".join(format_untrusted_dll_lines(self.entries)))
-        layout.addWidget(self.details_box, 1)
+        body.addWidget(self.details_box, 1)
 
         self.dont_show_checkbox = QCheckBox("Don't show this warning again")
         self.dont_show_checkbox.setChecked(False)
         self.dont_show_checkbox.setToolTip(
             "Suppress future third-party DLL warnings (you can re-enable them anytime under Advanced -> Reset trust warnings)."
         )
-        layout.addWidget(self.dont_show_checkbox)
+        body.addWidget(self.dont_show_checkbox)
         self.dont_show_checkbox.setVisible(not chainload_override)
 
-        btn_row = QHBoxLayout()
+        btn_row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         btn_row.setContentsMargins(0, 4, 0, 0)
         btn_row.setSpacing(8)
         btn_row.addStretch(1)
 
         self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setFixedHeight(30)
+        self.cancel_btn.setMinimumHeight(30)
         self.cancel_btn.setDefault(True)
         self.cancel_btn.setAutoDefault(True)
         self.cancel_btn.clicked.connect(self.confirm_cancel)
@@ -2283,10 +2301,12 @@ class TrustWarningDialog(QDialog):
         self.allow_btn = QPushButton(
             "Load this DLL anyway" if chainload_override else "Allow && Continue", objectName="launch",
         )
-        self.allow_btn.setFixedHeight(30)
+        self.allow_btn.setMinimumHeight(30)
         self.allow_btn.setAutoDefault(False)
         self.allow_btn.clicked.connect(self.confirm_allow)
         btn_row.addWidget(self.allow_btn)
+        if self.cancel_btn.sizeHint().width() + self.allow_btn.sizeHint().width() + 40 > width:
+            btn_row.setDirection(QBoxLayout.Direction.TopToBottom)
         layout.addLayout(btn_row)
 
         self.cancel_btn.setFocus()
