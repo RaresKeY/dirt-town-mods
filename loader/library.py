@@ -355,7 +355,7 @@ def copy_archives_from_kit(source_kit: Path, data_dir: Path) -> ArchiveCopyResul
     """Copy validated archive history into durable loader data for a kit upgrade."""
     from revisions import package_tree_sha256
 
-    source_kit = Path(os.path.abspath(source_kit.expanduser()))
+    source_kit = core.expand_windows_short_path(Path(os.path.abspath(source_kit.expanduser())))
     if not stat.S_ISDIR(core._local_source_info(source_kit).st_mode):
         raise ValueError(f"Choose a local mod loader kit folder: {source_kit}")
     if source_kit.resolve() != source_kit or (source_kit / "dirttown.exe").is_file():

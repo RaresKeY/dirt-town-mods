@@ -935,7 +935,10 @@ as an offline profile. Select that existing folder under
 **Steam Installation → Advanced → Profile folder** or pass it explicitly
 with `--profile-dir` for Apply and Uninstall. Apply supports custom maps
 and official mods in that profile on a recognized game build. It validates
-the nested path before preparing a save switch. The deployment journal
+the nested path before preparing a save switch. On Windows the loader
+expands short (8.3) folder names before matching the offline profile,
+including during launch checks for a pending restore. Link and junction
+checks still apply to the original directory hierarchy. The deployment journal
 records writes under the selected profile's `mods` and `sites` separately
 from game-folder writes. Recover an interrupted Apply with the same
 explicit profile and any other affected profiles.

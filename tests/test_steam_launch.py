@@ -13,7 +13,7 @@ class SteamLaunchTests(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        home = Path(folder.name)
+        home = Path(folder.name).resolve()
         self.native = home / "native"
         self.flatpak = home / "flatpak"
         self.secondary = home / "other"

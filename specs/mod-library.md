@@ -41,7 +41,9 @@ When replacing an extracted loader kit, open **Library… → Copy Archives
 from Kit…** and choose the previous kit folder. The CLI equivalent is
 `carry-archives <previous-kit-folder>`. The command copies the old kit's
 `archived-mods/` packages into the current loader data directory, including
-local edits. Keep using this data directory with the new kit.
+local edits. Windows accepts short (8.3) names in the previous kit path
+and still rejects links and junctions. Keep using this data directory with
+the new kit.
 
 Exact copies already in the loader archive are skipped. Copies with the same
 mod ID and version remain distinct when their files differ. The copy leaves

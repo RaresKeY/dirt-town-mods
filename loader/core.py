@@ -3872,6 +3872,17 @@ def import_mod_zip(
                 return install()
 
 
+def expand_windows_short_path(path: Path) -> Path:
+    """Expand 8.3 names without resolving a junction before directory validation."""
+    if sys.platform != "win32" or "~" not in str(path) or ".." in path.parts:
+        return path
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetLongPathNameW(str(path), buffer, len(buffer))
+    return Path(buffer.value) if 0 < length < len(buffer) else path
+
+
 def _local_source_info(path: Path) -> os.stat_result:
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -7231,7 +7242,7 @@ def _check_no_pending_apply(data_dir: Path, game_dir: Path) -> None:
 
 
 def _resolve_deployment_profile(game: Path, supplied: Path, *, explicit: bool) -> Path:
-    candidate = supplied.expanduser().absolute()
+    candidate = expand_windows_short_path(supplied.expanduser().absolute())
     if not candidate.is_relative_to(game):
         resolved = candidate.resolve()
         if not resolved.is_relative_to(game):

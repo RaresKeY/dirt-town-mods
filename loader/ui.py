@@ -5458,7 +5458,7 @@ class Window(QMainWindow):
             self.prefs.setValue("chainload_mods_dirs", iso_text)
             offline_profile = game / "out" / "home" / "local"
             if (self._typed_profile_dir() is None and current.profile_dir is not None
-                    and current.profile_dir != offline_profile):
+                    and core.expand_windows_short_path(current.profile_dir) != offline_profile):
                 profile_text = str(current.profile_dir)
                 self.profile_edit.blockSignals(True)
                 self.profile_edit.setText(profile_text)

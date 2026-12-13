@@ -17,7 +17,7 @@ import steam
 class TestStorageLocations(unittest.TestCase):
     def test_lists_same_name_sidecars_and_settings_in_their_own_locations(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             kit, game, _ = _make_steam_fixture(root, b"game")
             roaming = root / "Roaming" / "Dirt Town"
             profile = roaming / "123456"
