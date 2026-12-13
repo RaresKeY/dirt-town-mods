@@ -74,3 +74,37 @@ clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DDT_MP_OPT_HOST_TEST -Imods/multiplayer-optimizations/src \
   mods/multiplayer-optimizations/tests/test_mp_chain_net_opt.cpp -o /tmp/test_mp_chain_net_opt && /tmp/test_mp_chain_net_opt
 ```
+
+### Execute the compiled admission checks
+
+With Wine and the MinGW C++ compiler installed, this runner loads the built
+multiplayer DLL and invokes its actual `dt_mod_init` through a callback host
+that verifies every requested patch and hook against an exact stock EXE.
+The EXE is mapped as data; its entry point and imports are never loaded.
+The runner then executes isolated copies of the stock and patched admission
+instructions across 65,536 slot values, checks fourth/fifth/sixteenth-slot
+agreement, and verifies disabled, unsupported-build and byte-conflict paths.
+
+```bash
+python3 mods/multiplayer-optimizations/tests/run_admission_runtime.py \
+  --exe /path/to/stock/dirttown.exe \
+  --out ../dirt-town-checks/mp-admission \
+  --wine-prefix /path/to/owned/wine-prefix
+```
+
+Repeat `--exe` for other available supported builds. Pass `--dll` to qualify an
+existing first-party release DLL instead of rebuilding current source. The
+runner hashes the input EXEs, clears proxy variables for Wine, records the DLL
+hash and per-case results in `result.json`, and confirms the stock files were
+unchanged. Each run requires a new output directory to preserve prior evidence.
+Receipts distinguish expected and completed cases and mark incomplete runs as
+failed. Use a dedicated prefix with no concurrent Wine job; a timeout stops only
+that prefix's Wine server.
+
+The Staging welcome guard originally rejects the fifth slot with the same
+modified-host message reported by players. The current patch widens that guard
+while retaining rejection of slot zero and slots above fifteen. Public and
+Legacy do not use that Staging welcome guard; the runner checks their host
+admission instead. These checks qualify the installed guard and initialization
+path. A live five-player Steam session, mismatched-package rejection, and
+upper-slot disconnect/reuse still require separate qualification.
