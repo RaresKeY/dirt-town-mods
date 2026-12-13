@@ -134,7 +134,8 @@ def _coverage_for(mod_id: str, name: str, dll: Path | None, records: dict) -> tu
     if dll is None or not _regular_file(dll):
         return HookCoverage(mod_id, name, "unverified", "The native DLL is unavailable."), ()
     try:
-        if core.cached_sha256_file(dll) != entry["dll_sha256"]:
+        # Archive extraction can replace equal-sized bytes while preserving timestamps.
+        if core.sha256_file(dll) != entry["dll_sha256"]:
             return HookCoverage(mod_id, name, "unverified", "The DLL SHA-256 differs from the audited release."), ()
         sites = _parse_sites(mod_id, entry.get("sites"))
     except (OSError, ValueError) as error:
@@ -202,8 +203,11 @@ def _translate_host_calls(catalog: dict, host: Path, from_build: str, exe_sha: s
         raise ValueError("Translation requires a stock game and this release's catalog.")
     source = resolve(from_build)
     destination = resolve(core.KNOWN_STOCK_BUILDS[exe_sha][0])
+    missing = source.keys() - destination.keys()
+    if missing:
+        raise ValueError("No verified destination for host call roles: " + ", ".join(sorted(missing)))
     return tuple(HostCallTranslation(key, source[key], destination[key])
-                 for key in sorted(source.keys() & destination.keys()))
+                 for key in sorted(source))
 
 
 def inspect_native_hooks(
@@ -215,7 +219,7 @@ def inspect_native_hooks(
     exe = game / "dirttown.exe"
     if not _regular_file(exe):
         raise ValueError(f"dirttown.exe not found in {game}")
-    exe_sha = core.cached_sha256_file(exe)
+    exe_sha = core.sha256_file(exe)
     release = None
     build_id = None
     records = {}

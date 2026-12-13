@@ -1,8 +1,10 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -149,6 +151,79 @@ class TestNativeHooks(unittest.TestCase):
         self.assertIsNone(report.build_id)
         self.assertEqual(report.overlaps, ())
         self.assertTrue(all(entry.status == "unverified" for entry in report.coverage))
+
+    def test_report_rehashes_changed_dlls_despite_preserved_archive_timestamps(self):
+        self.add_record("<host>", self.host, [[100, 5, "hook_call", "a" * 64]])
+        alpha = self.add_package("alpha", [[100, 5, "hook_call", "a" * 64]])
+        beta = self.add_package("beta", [[100, 5, "hook_call", "a" * 64]])
+        self.write_catalog()
+
+        for mod_id, dll in (("<host>", self.host), ("beta", beta.plugin_dll)):
+            with self.subTest(mod_id=mod_id):
+                old = time.time_ns() - core.RACILY_CLEAN_WINDOW_NS - 1_000_000_000
+                os.utime(dll, ns=(old, old))
+                original = dll.read_bytes()
+                original_stat = dll.stat()
+                original_digest = core.cached_sha256_file(dll)
+                dll.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                os.utime(dll, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+                self.assertNotEqual(core.sha256_file(dll), original_digest)
+                self.assertEqual(core.cached_sha256_file(dll), original_digest)
+
+                report = self.inspect(alpha, beta)
+
+                evidence = next(item for item in report.coverage if item.mod_id == mod_id)
+                self.assertEqual(evidence.status, "unverified")
+                self.assertIn("SHA-256 differs", evidence.detail)
+                self.assertTrue(all(mod_id not in (item.left.mod_id, item.right.mod_id)
+                                    for item in report.overlaps))
+                dll.write_bytes(original)
+
+    def test_report_rehashes_executable_despite_preserved_archive_timestamp(self):
+        self.add_record("<host>", self.host, [[100, 5, "hook_call", "a" * 64]])
+        alpha = self.add_package("alpha", [[100, 5, "hook_call", "a" * 64]])
+        self.write_catalog()
+        old = time.time_ns() - core.RACILY_CLEAN_WINDOW_NS - 1_000_000_000
+        os.utime(self.exe, ns=(old, old))
+        original_stat = self.exe.stat()
+        original_digest = core.cached_sha256_file(self.exe)
+        original = self.exe.read_bytes()
+        self.exe.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        os.utime(self.exe, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        self.assertNotEqual(core.sha256_file(self.exe), original_digest)
+        self.assertEqual(core.cached_sha256_file(self.exe), original_digest)
+
+        report = self.inspect(alpha)
+
+        self.assertIsNone(report.build_id)
+        self.assertTrue(all(item.status == "unverified" for item in report.coverage))
+        self.assertEqual(report.overlaps, ())
+
+    def test_translation_rejects_a_source_role_missing_from_destination(self):
+        host_sha = core.sha256_file(self.host)
+        source_sha = "1" * 64
+        signature = "a" * 64
+        source_roles = {"title_site": [100, signature], "pause_end_card_site": [200, signature]}
+        destination_roles = {"title_site": [300, signature]}
+
+        def build(build_id, roles):
+            return {"build_id": build_id, "host_call_roles": roles, "mods": {
+                "<host>": {"dll_sha256": host_sha,
+                           "sites": [[rva, 5, "hook_call", sig] for rva, sig in roles.values()]},
+            }}
+
+        catalog = {"schema": 1, "release": "v" + core.LOADER_VERSION, "builds": {
+            source_sha: build("27140130", source_roles),
+            self.digest: build("27290801", destination_roles),
+        }}
+        (self.catalog_dir / native_hooks.CATALOG_FILENAME).write_text(json.dumps(catalog))
+        with patch.dict(core.KNOWN_STOCK_BUILDS, {
+            source_sha: ("27140130", ""), self.digest: ("27290801", ""),
+        }, clear=True):
+            with self.assertRaisesRegex(ValueError, "destination.*pause_end_card_site"):
+                native_hooks.inspect_native_hooks(
+                    self.game, [], self.kit, self.catalog_dir, from_build="27140130",
+                )
 
     def test_invalid_site_cannot_count_as_audited_coverage(self):
         alpha = self.add_package("alpha", [[100, 6, "hook_call", "a" * 64]])

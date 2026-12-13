@@ -359,6 +359,9 @@ Use `native-hooks --game GAME --from-build 27140130` to compare
 named host calls from the Legacy build with the selected executable.
 The read-only comparison joins the same role in both verified build
 profiles and checks both target signatures and the bundled host digest.
+It reads the executable and DLL bytes again instead of trusting cached
+file timestamps. Every source call role must have a verified destination;
+a partial match stops the comparison and names the missing roles.
 It never applies a patch or authorizes a third-party DLL. Missing,
 ambiguous or changed evidence stops translation.
 
