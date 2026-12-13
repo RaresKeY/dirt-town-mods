@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 QUICK = (
     "test_steam_launch",
     "test_deploy_preflight",
+    "test_deploy_content_identity",
+    "test_manual_install_status",
     "test_deployment_journal",
     "test_save_sets",
     "test_versioned_dependencies",
@@ -26,6 +28,7 @@ QUICK = (
     "test_workshop_installations",
     "test_mod_library",
     "test_diagnostics",
+    "test_release_holds",
 )
 LOADER = QUICK + (
     "test_backup_restore_transaction", "test_game_backup_restore",

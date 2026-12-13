@@ -10,7 +10,7 @@ CXX=g++ python3 scripts/run_checks.py --profile native --out ../dirt-town-checks
 
 | Profile | Purpose | Requirements |
 |---|---|---|
-| `quick` | Steam/profile discovery, Apply preflight and recovery journal, save-set round trips, dependency rules, native-hook audit, Workshop discovery, mod library and diagnostics | Python standard library; no game, display or compiler |
+| `quick` | Steam/profile discovery, Apply input validation and recovery journal, installed-mod status, save-set round trips, dependency rules, native-hook audit, Workshop discovery, mod library, diagnostics and release holds | Python standard library; no game, display or compiler |
 | `loader` | Quick checks plus broader import, deployment, rollback, saves, backups, package, update, provider and compatibility workflows | Python standard library |
 | `native` | Existing host/plugin Win64 builds and C++ behavior suites | Clang/LLD/LLVM cross-tools; a native C++20 compiler with ASan/UBSan on Linux |
 | `desktop` | Both frontend flows, dialogs and recovery actions | PySide6, Tk and a private display |
@@ -28,6 +28,16 @@ Use the project's offscreen visual-run workflow. On Linux, verify that the selec
 DT_TEST_PRIVATE_DISPLAY=1 DISPLAY=:YOUR_PRIVATE_DISPLAY \
   python3 scripts/run_checks.py --profile desktop --out ../dirt-town-checks/desktop-001 --require-no-skips
 ```
+
+## Lean and Bend laws
+
+Run the production bridge after changes to compatibility reporting:
+
+```sh
+python3 -I laws/check_laws.py --phase production --output /absolute/private/law-results
+```
+
+The [compatibility law suite](../laws/README.md) documents the optional formal phase, its pinned Lean/Bend requirements, and its 76 shared cases against the real Python implementation. Preserve the source hashes in its receipts. Formal checks cover the stated translation-preview contracts; they do not establish live-game behavior.
 
 ## Relating checks to gameplay
 
