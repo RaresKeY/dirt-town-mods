@@ -2,6 +2,7 @@
 
 #include "geo_bake.h"
 #include "vo_core.h"
+#include "vo_switch_trace.h"
 
 #include <cmath>
 #include <cstdio>
@@ -938,9 +939,79 @@ void test_geo_bake_and_utf8_and_blue_noise() {
     }
 }
 
+void test_preset_switch_trace() {
+    PresetSwitchTrace trace;
+    EXPECT_TRUE(!trace.begin(false, 1000u, 1000000u, preset_procedural, preset_full_heavy, true, false));
+    EXPECT_TRUE(!trace.begin(true, 1000u, 0u, preset_procedural, preset_full_heavy, true, false));
+    EXPECT_EQ(trace.requests, 0u);
+    EXPECT_TRUE(trace.begin(true, 1000u, 1000000u, preset_procedural, preset_full_heavy, true, false));
+    trace.config_saved(6000u);
+    EXPECT_TRUE(!trace.first_scene(10000u)); // A requested reload has not happened yet.
+    trace.mark(SwitchPhase::queued, 11000u);
+    trace.mark(SwitchPhase::gpu_wait, 31000u);
+    trace.mark(SwitchPhase::atlas, 41000u);
+    trace.mark(SwitchPhase::geometry, 3041000u); // Keep a three-second cold bake; do not discard it.
+    trace.mark(SwitchPhase::shaders, 3241000u);
+    trace.mark(SwitchPhase::cleanup, 3241100u);
+    trace.reloaded(true, 3241100u);
+    EXPECT_TRUE(trace.active && trace.reload_complete);
+    EXPECT_TRUE(trace.first_scene(3257766u));
+    EXPECT_TRUE(!trace.first_scene(3270000u)); // Exactly one result for this request.
+    EXPECT_EQ(trace.outcome, SwitchOutcome::first_scene);
+    EXPECT_EQ(trace.config_us, 5000u);
+    EXPECT_EQ(trace.scene_us, 16666u);
+    EXPECT_EQ(trace.total_us, 3256766u);
+    EXPECT_EQ(trace.phases[static_cast<size_t>(SwitchPhase::geometry)], 3000000u);
+    SwitchResources resources{33u, 1u, 1u, 12u, 0u, 5u, 3u};
+    char line[768];
+    format_switch_result(line, trace, resources);
+    EXPECT_TRUE(std::strstr(line, "outcome=first_scene") != nullptr);
+    EXPECT_TRUE(std::strstr(line, "geometry_us=3000000") != nullptr);
+    EXPECT_TRUE(std::strstr(line, "total_us=3256766") != nullptr);
+    EXPECT_TRUE(std::strstr(line, "atlas_present=1 atlas_real=1 geo_buffers=12 deferred_bytes=0 gtao_targets=5 quality=3") != nullptr);
+    char short_line[8];
+    format_switch_result(short_line, trace, resources);
+    EXPECT_EQ(short_line[7], '\0');
+
+    // A failed shader reload must never be reported as a successfully applied
+    // first scene, even if later scene hooks keep running.
+    EXPECT_TRUE(trace.begin(true, 4000000u, 1000000u, preset_full_heavy, preset_clean_1k, true, true));
+    trace.mark(SwitchPhase::queued, 4001000u);
+    trace.mark(SwitchPhase::gpu_wait, 4003000u);
+    trace.reloaded(false, 4010000u);
+    EXPECT_EQ(trace.outcome, SwitchOutcome::reload_failed);
+    EXPECT_TRUE(!trace.active && !trace.first_scene(4020000u));
+    EXPECT_EQ(trace.total_us, 10000u);
+    format_switch_result(line, trace, resources);
+    EXPECT_TRUE(std::strstr(line, "external=1 reload=1 outcome=reload_failed") != nullptr);
+
+    // Instant cb3/draw-skip changes have no reload phases, but still measure
+    // request-to-next-scene latency. Superseded requests get their own outcome.
+    EXPECT_TRUE(trace.begin(true, 5000000u, 1000000u, preset_procedural, preset_performance_no_grass, false, false));
+    trace.config_saved(5000100u);
+    trace.mark(SwitchPhase::shaders, 5001000u);
+    EXPECT_TRUE(trace.first_scene(5016000u));
+    EXPECT_EQ(trace.total_us, 16000u);
+    for (const auto phase : trace.phases) EXPECT_EQ(phase, 0u);
+    EXPECT_TRUE(trace.begin(true, 6000000u, 1000000u, preset_full_heavy, preset_off, true, false));
+    trace.finish(SwitchOutcome::superseded, 6005000u);
+    EXPECT_EQ(trace.outcome, SwitchOutcome::superseded);
+    EXPECT_TRUE(!trace.first_scene(6010000u));
+    EXPECT_EQ(PresetSwitchTrace::elapsed_us(10u, 9u, 1000u), 0u);
+    EXPECT_EQ(PresetSwitchTrace::elapsed_us(0u, 1u, 0u), 0u);
+    EXPECT_EQ(PresetSwitchTrace::elapsed_us(0u, UINT64_MAX, 1u), 0xffffffffu);
+    for (uint32_t i = trace.requests; i < PresetSwitchTrace::kMaxRequests; ++i) {
+        EXPECT_TRUE(trace.begin(true, 7000000u, 1000000u, preset_off, preset_full_heavy, false, false));
+        EXPECT_TRUE(trace.first_scene(7000001u));
+    }
+    EXPECT_TRUE(!trace.begin(true, 8000000u, 1000000u, preset_off, preset_full_heavy, false, false));
+    EXPECT_EQ(trace.requests, PresetSwitchTrace::kMaxRequests);
+}
+
 } // namespace
 
 int main() {
+    test_preset_switch_trace();
     test_presets_and_visual_params();
     test_shader_lanes_atlas_and_reload_logic();
     test_config_presets_and_migration();

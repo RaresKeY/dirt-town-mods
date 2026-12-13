@@ -27,6 +27,7 @@
 #include "dt_vehicle_opt_api.h"
 #include "geo_bake.h"
 #include "vo_core.h"
+#include "vo_switch_trace.h"
 #include "vo_embedded_shaders.h"
 
 extern "C" {
@@ -658,6 +659,8 @@ struct BenchState {
     uint32_t samples_us[180];
 };
 BenchState g_bench{};
+PresetSwitchTrace g_switch_trace{};
+char g_switch_log[768]{};
 
 RuntimeState g_rt{};
 SpinLock g_state_lock{0u};
@@ -2554,6 +2557,36 @@ void release_geo_vbs_for_non_heavy(void* device) {
     }
 }
 
+uint64_t switch_clock() {
+    if (!g_switch_trace.active) return 0u;
+    int64_t now = 0;
+    return QueryPerformanceCounter(&now) && now > 0 ? static_cast<uint64_t>(now) : 0u;
+}
+
+void mark_switch_phase(SwitchPhase phase, bool performed = true) {
+    if (g_switch_trace.active) g_switch_trace.mark(phase, switch_clock(), performed);
+}
+
+void emit_switch_result() {
+    SwitchResources resources{};
+    {
+        SpinGuard guard(g_state_lock);
+        resources.shader_overrides = g_switch_trace.needs_reload ? g_rt.override_hits : 0u;
+        resources.atlas_present = g_rt.gpu.atlas.albedo_tex && g_rt.gpu.atlas.normal_tex ? 1u : 0u;
+        resources.atlas_real = g_rt.gpu.atlas.loaded_real;
+        for (const auto& entry : g_rt.gpu.mesh_geo.entries) {
+            if (entry.active && entry.value.geo_vb) ++resources.geo_buffers;
+        }
+        resources.deferred_bytes = g_rt.gpu.deferred_raw_bytes;
+        const auto& gtao = g_rt.gpu.gtao;
+        resources.gtao_targets = (gtao.scene_copy_tex ? 1u : 0u) + (gtao.ao_a_tex ? 1u : 0u)
+            + (gtao.ao_b_tex ? 1u : 0u) + (gtao.bounce_a_tex ? 1u : 0u) + (gtao.bounce_b_tex ? 1u : 0u);
+        resources.live_quality = __atomic_load_n(&g_live_quality, __ATOMIC_ACQUIRE);
+    }
+    format_switch_result(g_switch_log, g_switch_trace, resources);
+    log_msg(DT_LOG_INFO, g_switch_log);
+}
+
 void perform_safe_frame_boundary_reload() {
     void* renderer = g_vo_renderer;
     if (!renderer || !g_reload_scene_shaders)
@@ -2579,16 +2612,17 @@ void perform_safe_frame_boundary_reload() {
             device = *gpu_ctx;
     }
 
-    if (device) {
-        g_sdl_wait_gpu(device);
-        if (need_atlas)
-            ensure_gpu_atlas_loaded(device, true);
-        if (need_geo)
-            materialize_deferred_geo_meshes(device);
-    }
+    mark_switch_phase(SwitchPhase::queued);
+    if (device) g_sdl_wait_gpu(device);
+    mark_switch_phase(SwitchPhase::gpu_wait, device != nullptr);
+    if (device && need_atlas) ensure_gpu_atlas_loaded(device, true);
+    mark_switch_phase(SwitchPhase::atlas, device && need_atlas);
+    if (device && need_geo) materialize_deferred_geo_meshes(device);
+    mark_switch_phase(SwitchPhase::geometry, device && need_geo);
 
     g_rt.override_hits = 0u;
     const bool ok = g_reload_scene_shaders(renderer) != 0u;
+    mark_switch_phase(SwitchPhase::shaders);
     g_rt.pending_reload = 0u;
 
     // True dynamic GPU VRAM unloading: only release atlas / GeoVert8 GPU buffers after reload succeeded.
@@ -2608,6 +2642,11 @@ void perform_safe_frame_boundary_reload() {
     }
     if (!need_geo && ok && device)
         release_geo_vbs_for_non_heavy(device);
+    mark_switch_phase(SwitchPhase::cleanup);
+    if (g_switch_trace.active) {
+        g_switch_trace.reloaded(ok, switch_clock());
+        if (!ok) emit_switch_result();
+    }
 
     if (ok) {
         char msg[160];
@@ -3405,6 +3444,7 @@ void WIN_ABI scene_post_hook(void* renderer, void* cmd, const float* view_cb) {
     g_orig_scene_post(renderer, cmd, view_cb);
     g_rt.params_cache.reset();
     record_bench_frame();
+    if (g_switch_trace.active && g_switch_trace.first_scene(switch_clock())) emit_switch_result();
 }
 
 template <size_t Site>
@@ -3418,9 +3458,17 @@ void WIN_ABI imgui_render_hook() {
 
 void commit_config_change(const VisualConfig& next_cfg, int32_t next_ext_pack_idx) {
     char ext_id[kMaxNameLen]{};
+    int64_t requested_at = 0;
+    if (g_bench.enabled) QueryPerformanceCounter(&requested_at);
+    VisualPreset previous_preset = preset_custom;
+    bool changed = false;
+    bool will_reload = false;
     {
         SpinGuard guard(g_state_lock);
         const int32_t prev_ext = g_rt.ext_packs.active_index;
+        previous_preset = detect_preset(g_rt.cfg);
+        changed = !configs_equal(g_rt.cfg, next_cfg)
+            || g_rt.cfg.quality_scaling != next_cfg.quality_scaling || prev_ext != next_ext_pack_idx;
         const bool reload_needed = needs_shader_reload(g_rt.cfg, next_cfg, prev_ext, next_ext_pack_idx);
         g_rt.cfg = next_cfg;
         g_rt.ext_packs.active_index = next_ext_pack_idx;
@@ -3429,9 +3477,32 @@ void commit_config_change(const VisualConfig& next_cfg, int32_t next_ext_pack_id
         g_rt.params_seq++;
         if (reload_needed)
             g_rt.pending_reload = 1u;
+        will_reload = g_rt.pending_reload != 0u;
+    }
+    if (g_bench.enabled && changed && requested_at > 0) {
+        if (g_switch_trace.active) {
+            g_switch_trace.finish(SwitchOutcome::superseded, static_cast<uint64_t>(requested_at));
+            emit_switch_result();
+        }
+        if (g_switch_trace.begin(true, static_cast<uint64_t>(requested_at), static_cast<uint64_t>(g_bench.freq),
+                                 previous_preset, detect_preset(next_cfg), will_reload, next_ext_pack_idx >= 0)) {
+            char msg[160];
+            str_copy(msg, sizeof(msg), "VO_SWITCH_REQUEST id=");
+            str_append_uint(msg, sizeof(msg), g_switch_trace.requests);
+            str_append(msg, sizeof(msg), " from=");
+            str_append_uint(msg, sizeof(msg), g_switch_trace.from_preset);
+            str_append(msg, sizeof(msg), " to=");
+            str_append_uint(msg, sizeof(msg), g_switch_trace.to_preset);
+            str_append(msg, sizeof(msg), " reload=");
+            str_append_uint(msg, sizeof(msg), will_reload ? 1u : 0u);
+            str_append(msg, sizeof(msg), " renderer=");
+            str_append_uint(msg, sizeof(msg), g_vo_renderer ? 1u : 0u);
+            log_msg(DT_LOG_INFO, msg);
+        }
     }
     refresh_live_snapshot(next_cfg, g_vo_renderer);
     g_rt.save_failed = save_visual_config_now(next_cfg, ext_id) ? 0u : 1u;
+    if (g_switch_trace.active) g_switch_trace.config_saved(switch_clock());
 }
 
 void make_combo_id(char (&out)[64], const char* prefix, const char* key) {

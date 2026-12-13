@@ -138,3 +138,14 @@ a copied Steam profile after enabling each plugin and restarting.
   and Procedural. Check vehicles, terrain, soil particles, foliage, grass,
   and lighting for missing materials, shader artifacts, or unexpected stock
   fallbacks.
+
+
+## Preset switch measurements
+
+Launch with the existing opt-in `DT_VO_BENCH=1` to collect `VO_SWITCH_REQUEST` and `VO_SWITCH_RESULT` records for at most 32 user configuration changes per plugin session. Ordinary runs do not query the clock or format these records on each frame. Each request gets a numeric ID and source/target preset IDs; its result distinguishes `first_scene`, `reload_failed` and `superseded`.
+
+The microsecond timings cover configuration persistence, waiting for the safe reload boundary, `SDL_WaitForGPUIdle`, atlas preparation, deferred GeoVert8 bake/upload, stock shader reload, resource cleanup, and the next scene hook. Long phases, including stalls longer than two seconds, are retained and very large durations saturate instead of wrapping. `config_us` is included in `queued_us`; do not add it a second time. `total_us` measures from the user change to its recorded outcome. `scene_us` measures from completed cleanup to the next scene hook, or from the request for changes that require no reload.
+
+Result records include applied shader override count, real/fallback atlas presence, GeoVert8 buffer count, deferred geometry bytes, GTAO target count and effective quality tier. These are CPU-side state snapshots. `first_scene` means the next scene hook ran after a successful shader reload (or a change without reload); it is not a GPU timestamp or evidence that the displayed frame is visually correct.
+
+For the outstanding Full Heavy checks, use a copied site and capture Full Heavy → Clean 1K → Procedural → Full Heavy, then repeat the sequence. Pair the request/result IDs with matched screenshots and active-mod/config information. Compare cold/repeat phase timings and the resource counters before choosing a cache, upload or reload optimization. The measurement addition does not establish that Full Heavy rendering or preset latency is fixed.
