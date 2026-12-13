@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 import re
 import shutil
@@ -147,8 +148,12 @@ class TestHostAndVerify(unittest.TestCase):
                 self.assertEqual(exports.get(name), ordinal, f"Export {name} ordinal mismatch: {exports}")
 
     def test_host_core_native_asan_ubsan(self):
-        cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
+        cxx_override = os.environ.get("CXX")
+        cxx = (shutil.which(cxx_override) if cxx_override else
+               shutil.which("clang++") or shutil.which("g++") or shutil.which("c++"))
         if cxx is None:
+            if cxx_override:
+                self.fail(f"Requested CXX compiler is unavailable: {cxx_override}")
             self.skipTest("Host C++20 compiler required for host_core unit suite")
         is_win = sys.platform == "win32"
         is_clang = "clang" in Path(cxx).name.lower()
