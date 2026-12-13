@@ -46,7 +46,7 @@ LOADER = QUICK + (
 PROFILES = {
     "quick": QUICK,
     "loader": LOADER,
-    "native": ("test_host_and_verify", "test_plugins_freestanding"),
+    "native": ("test_host_and_verify", "test_plugins_freestanding", "test_plugin_offset_contracts"),
     "desktop": (
         "test_ui", "test_desktop_profile_scope", "test_desktop_launch_recovery",
         "test_desktop_manual_chainload", "test_desktop_mod_inbox",
