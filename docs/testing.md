@@ -18,7 +18,7 @@ CXX=g++ python3 scripts/run_checks.py --profile native --out ../dirt-town-checks
 
 `--list` shows exactly which modules a profile selects. The quick and loader profiles are deliberate subsets, not a replacement for complete discovery. `CXX` selects the compiler for the host-core and combined native optimization suites; it does not replace the Win64 cross-compiler. Keep sanitizers enabled. If Clang is installed without its sanitizer runtimes, an installed GCC with ASan/UBSan can be selected explicitly.
 
-Receipts contain the commit, a digest of local changes, platform/Python, test IDs, timings, skips, failures, command and exit status. A changed source tree during a run makes its qualification incomplete. A successful process with no collected tests cannot pass. `--require-no-skips` makes missing-toolkit and other skipped cases a failed qualification gate. Exit124 means timeout; the runner stops its child process tree and removes its own temporary directory. Existing output directories are never overwritten.
+Receipts contain the commit, a digest of local changes, platform/Python, test IDs, timings, skips, failures, command and exit status. Failure and error tracebacks are flushed to the log immediately, including failed subcases, so a later compile cannot hide the diagnosis until the suite ends. A changed source tree during a run makes its qualification incomplete. A successful process with no collected tests cannot pass. `--require-no-skips` makes missing-toolkit and other skipped cases a failed qualification gate. Exit124 means timeout; the runner stops its child process tree and removes its own temporary directory. Existing output directories are never overwritten.
 
 ## Desktop checks
 

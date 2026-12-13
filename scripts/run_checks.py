@@ -17,6 +17,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 QUICK = (
+    "test_check_reporting",
     "test_steam_launch",
     "test_deploy_preflight",
     "test_deploy_content_identity",
@@ -105,6 +106,25 @@ class RecordedResult(unittest.TextTestResult):
         super().__init__(*args, **kwargs)
         self.records: list[dict] = []
         self.started = 0.0
+
+    def _stream_problem(self, test, err, category: str) -> None:
+        # Surface diagnostics now; a later native compile may take several minutes.
+        self.stream.writeln(f"\n{category}: {test.id()}")
+        self.stream.writeln(self._exc_info_to_string(err, test))
+        self.stream.flush()
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self._stream_problem(test, err, "FAILURE")
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self._stream_problem(test, err, "ERROR")
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            self._stream_problem(subtest, err, "SUBTEST")
 
     def startTest(self, test):
         self.started = time.perf_counter()
