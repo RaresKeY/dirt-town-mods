@@ -2902,12 +2902,12 @@ class TestLoader(unittest.TestCase):
                     )
                 return counts
 
-            # Repeated Apply with explicit provider path -> zero hashes, zero copies, zero dxil reconstructions!
+            # Repeated Apply validates content, but avoids copying or reconstructing unchanged output.
             c_noop = count_calls({"ngx": prov_src})
             self.assertEqual(c_noop, {"sha256": 0, "provider_read": 0, "copy": 0, "dxil": 0})
             self.assertEqual({p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in tracked_outputs}, snap_before)
 
-            # Repeated Apply reusing already-deployed provider (provider_paths={}) -> also zero work!
+            # Reusing the already-deployed provider also leaves unchanged output untouched.
             c_noop_reuse = count_calls({})
             self.assertEqual(c_noop_reuse, {"sha256": 0, "provider_read": 0, "copy": 0, "dxil": 0})
             self.assertEqual({p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in tracked_outputs}, snap_before)

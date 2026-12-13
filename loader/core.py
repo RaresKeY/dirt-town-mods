@@ -1778,7 +1778,8 @@ def _copy_file_incremental(
 ) -> bool:
     """Copy one file atomically and reuse an unchanged deployment.
 
-    A caller-supplied digest must match the destination even with a stat hit.
+    A stat hit avoids copying only after current content is verified. A supplied
+    digest describes an already-validated source; otherwise read both files.
     Returns True if dst was copied/verified on disk, False if skipped via fingerprint hit.
     """
     dst_st = _lstat_regular(dst)
@@ -1802,7 +1803,7 @@ def _copy_file_incremental(
             and prev[4] == dst_st.st_mtime_ns
             and prev[5] == dst_st.st_ino
             and prev[6] == extra_tag
-            and (expected_sha256 is None or _file_digest(dst) == expected_sha256)
+            and _file_digest(dst) == (expected_sha256 if expected_sha256 is not None else _file_digest(src))
         ):
             if out_fps is not None:
                 out_fps[rel_key] = list(prev)
@@ -5942,6 +5943,8 @@ def _verified_providers(
                 and prev_rec[5] == dst_st.st_size
                 and prev_rec[6] == dst_st.st_mtime_ns
                 and prev_rec[7] == dst_st.st_ino
+                and _file_digest(resolved_src) == spec.sha256
+                and _file_digest(dst) == spec.sha256
             ):
                 providers[spec.filename] = _ProviderPlan(
                     filename=spec.filename,
@@ -5971,6 +5974,7 @@ def _verified_providers(
                 and prev_rec[5] == dst_st.st_size
                 and prev_rec[6] == dst_st.st_mtime_ns
                 and prev_rec[7] == dst_st.st_ino
+                and _file_digest(dst) == spec.sha256
             ):
                 providers[spec.filename] = _ProviderPlan(
                     filename=spec.filename,
@@ -7643,7 +7647,7 @@ def deploy_to_steam(
                     f"Refusing to deploy {pmod.id} as a chainload proxy: {src_dll.name} is Dirt Town Native Mod Loader's "
                     "own runtime host and would bootstrap plugins twice."
                 )
-            p_sha = sha256_file(src_dll) if full_verify else cached_sha256_file(src_dll, now_ns=now_ns)
+            p_sha = _file_digest(src_dll)
             if (dll_rel.as_posix() == HOST_DLL_NAME and p_sha == _DTML_240_DLL_SHA256
                     and pmod.source_format != CHAINLOAD_ADAPTER_SOURCE_FORMAT):
                 reviewed_dtml = _reviewed_dtml_companions(pmod.root_dir, p_sha)
@@ -8303,6 +8307,7 @@ def deploy_to_steam(
                 new_deployed_fps,
                 full_verify=full_verify,
                 tag="proxy_version",
+                expected_sha256=payload_digest,
             )
             if (copied or prev_proxy_version_digests.get(target_dll_name) == payload_digest
                     or sha256_file(dst_dll) == payload_digest):
