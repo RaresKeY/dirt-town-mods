@@ -398,6 +398,7 @@ bool g_logged_loader_delay = false;
 dt_eng_mod::SettingsFile g_config_file;
 bool g_diagnostics_logging = false;
 dt_eng_diag::HealthLogGate g_health_log_gate{};
+dt_eng_diag::ReplaceLossLog g_replace_loss{};
 dt_eng_diag::StockSnapshot g_stock_snapshot{};
 char g_health_log[768]{};
 void* g_last_world = nullptr;
@@ -803,6 +804,7 @@ void publish_stock_mode() {
     const uint32_t mode = g_pool.settings.stock_mode;
     __atomic_store_n(&g_stock_mode_atomic, mode, __ATOMIC_RELEASE);
     if (mode == DT_ENG_STOCK_CUSTOM_ONLY) g_stock_readiness.clear_all();
+    if (mode != DT_ENG_STOCK_REPLACE || g_pool.settings.muted) g_replace_loss.previous_mask = 0u;
 }
 
 void clear_audio_stream_buffer();
@@ -1009,10 +1011,21 @@ void pump_audio_stream(float dt) {
 }
 
 void publish_stock_readiness() {
-    dt_eng_fallback::publish_stock_readiness(
+    const bool shutting_down = __atomic_load_n(&g_audio_shutting_down, __ATOMIC_ACQUIRE) != 0u;
+    const auto ready = dt_eng_fallback::publish_stock_readiness(
         g_stock_readiness, g_pool, g_output_health,
-        g_stock_mirror_handles, g_stock_mirror_keys, kMaxStockMirrors,
-        __atomic_load_n(&g_audio_shutting_down, __ATOMIC_ACQUIRE) != 0u);
+        g_stock_mirror_handles, g_stock_mirror_keys, kMaxStockMirrors, shutting_down);
+    if (shutting_down || g_pool.settings.stock_mode != DT_ENG_STOCK_REPLACE
+        || g_pool.runtime_muted || g_pool.settings.muted) {
+        g_replace_loss.previous_mask = 0u;
+        return;
+    }
+    if (g_api && g_api->log && g_replace_loss.lost_readiness(g_stock_snapshot, ready)
+        && g_replace_loss.allow(dt_control_settings::clock_ms())) {
+        g_replace_loss.format(g_health_log, g_stock_snapshot, ready, g_pool.has_active_output(), g_output_health);
+        g_api->log(DT_LOG_INFO, kLogTag, g_health_log);
+    }
+    g_replace_loss.previous_mask = ready;
 }
 
 // Inspect a MinGW libstdc++ std::string at AudioVoice + 0x10 safely under audio mutex.
@@ -1144,6 +1157,8 @@ void sync_stock_mirror_voices(float dt) {
     }
 
     uint32_t snap_n = 0u;
+    uintptr_t low_gain_keys[kMaxStockMirrors];
+    uint32_t low_gain_count = 0u;
     float stock_dist_ref = 18.0f;
     float stock_pan_width = 0.8f;
 
@@ -1181,8 +1196,13 @@ void sync_stock_mirror_voices(float dt) {
                 const float atten = dt_eng::isfinite_f(atten_sq) ? dt_eng::sqrtf_fast(atten_sq) : 0.0f;
                 // Keep mirror alive while audible & either running or spinning down so stop transitions fire cleanly.
                 const bool keep = !((!running && !(rpm >= 50.0f)) || (!in_cab && !(atten > 0.001f)));
-                if (g_diagnostics_logging) g_stock_snapshot.observe(rpm, running_f, running, in_cab, keep);
-                if (!keep) continue;
+                if (g_diagnostics_logging || g_pool.settings.stock_mode == DT_ENG_STOCK_REPLACE)
+                    g_stock_snapshot.observe(rpm, running_f, running, in_cab, keep);
+                if (!keep) {
+                    if (g_replace_loss.previous_mask && (running || rpm >= 50.0f))
+                        low_gain_keys[low_gain_count++] = key;
+                    continue;
+                }
 
                 float pan_sin = 0.0f;
                 if (!in_cab && atten_sq > 1e-6f) {
@@ -1203,12 +1223,27 @@ void sync_stock_mirror_voices(float dt) {
         g_audio_mutex_unlock(mutex_ptr);
     }
 
+    // Match exterior gain dropouts outside the audio lock, before a released
+    // slot can be reused by another machine. Only counts reach the log.
+    for (uint32_t i = 0; i < low_gain_count; ++i) {
+        for (uint32_t s = 0; s < kMaxStockMirrors; ++s) {
+            if (g_stock_mirror_keys[s] == low_gain_keys[i]) {
+                g_stock_snapshot.low_gain_mask |= 1u << s;
+                break;
+            }
+        }
+    }
+
     // Pass 1: Match existing mirror keys & mark active this frame.
     for (uint32_t i = 0; i < snap_n; ++i) {
         g_mirror_snap_slot[i] = -1;
         for (uint32_t s = 0; s < kMaxStockMirrors; ++s) {
             if (g_stock_mirror_handles[s] != 0u && g_stock_mirror_keys[s] == g_mirror_snaps[i].key) {
                 g_mirror_snap_slot[i] = static_cast<int32_t>(s);
+                g_stock_snapshot.continuing_mask |= 1u << s;
+                const auto& snap = g_mirror_snaps[i];
+                if (!snap.running && dt_eng::isfinite_f(snap.rpm) && snap.rpm >= 50.0f)
+                    g_stock_snapshot.coasting_mask |= 1u << s;
                 g_stock_mirror_seen_frame[s] = g_frame_seq;
                 if (g_stock_mirror_prof[s] != g_mirror_snaps[i].prof_id) {
                     request_bank_async_by_id(g_mirror_snaps[i].prof_id);
@@ -1346,6 +1381,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
 
     if (world != g_last_world) {
         g_last_world = world;
+        g_replace_loss.previous_mask = 0u;
         g_pool.reset_stock_mirrors();
         g_pool.reset_listener_velocity();
         clear_stock_mirror_slots();
@@ -1376,6 +1412,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         g_pending_audio_pump = false;
         g_stock_readiness.clear_all();
         clear_audio_stream_buffer();
+        g_replace_loss.previous_mask = 0u;
         g_stock_snapshot = {}; // No voice snapshot was read while the game is muted.
         log_audio_health();
     }
@@ -1722,6 +1759,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_output_log_gate.reset(1800u, 8u);
     g_bank_log_gate.reset(1800u, 24u);
     g_health_log_gate = {};
+    g_replace_loss = {};
     g_stock_snapshot = {};
     g_diagnostics_logging = false;
     // Custom vehicle packs run engine synthesis natively inside vehicle-framework; enabling

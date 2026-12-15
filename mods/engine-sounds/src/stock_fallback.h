@@ -324,7 +324,9 @@ struct StockReadinessTable {
 // Main-thread publication used by the runtime and host regression tests. Stock
 // attenuation is permitted only after usable mirror PCM has reached a draining
 // SDL stream; missing/failed/culled voices remain outside the readiness table.
-inline void publish_stock_readiness(
+// Return that same mask for main-thread diagnostics. clear_all() invalidates
+// the previous mask via output_ready without rewriting its bits.
+inline uint32_t publish_stock_readiness(
     StockReadinessTable& table, const dt_eng_mod::EngineVoicePool& pool,
     const SdlOutputHealth& output, const uint32_t* handles, const uintptr_t* keys,
     uint32_t count, bool shutting_down = false) {
@@ -333,7 +335,7 @@ inline void publish_stock_readiness(
         && pool.has_active_output() && output.is_producing_audio();
     if (!output_ok || !handles || !keys) {
         table.clear_all();
-        return;
+        return 0u;
     }
     if (count > kMaxStockVoices) count = kMaxStockVoices;
     uintptr_t ready_keys[kMaxStockVoices]{};
@@ -345,6 +347,7 @@ inline void publish_stock_readiness(
         }
     }
     table.publish(output_ok, ready_keys, mask);
+    return mask;
 }
 
 // Audio-thread stock attenuation state (accessed ONLY while Dirt Town's AudioManager mutex is held).

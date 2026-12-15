@@ -63,8 +63,11 @@ runs the production callbacks with synthetic hauler and dozer voice records,
 an unmatched neighboring voice, the shipped WAV files and a simulated draining
 SDL queue. It checks that stock audio plays during bank loading and that
 replacement PCM continues after the start sound ends, through steady idle
-in exterior and cab views, and under throttle. Muting the replacement restores
-the stock signal. Live vehicle data and physical playback need a game check.
+in exterior and cab views, and under throttle. It also checks loss and recovery
+when the running flag clears at idle RPM, exterior gain drops below the audible
+threshold or the SDL queue read fails. Stock audio returns as soon as the
+replacement loses readiness and stays available until playback resumes and
+drains. Live vehicle data and physical playback need a game check.
 
 ## 4. Bug Fix & Verification — No engine audio in Replace Stock
 
@@ -162,16 +165,35 @@ undercarriage assets and a delayed worker start.
 
 ## Audio issue diagnostics
 
-The startup log version is compiled from `mod.json`; the Win64 build regression checks the actual DLL message so diagnostic exports cannot silently report an older mod version.
+The startup log version comes from `mod.json`. The Win64 regression checks the actual DLL message.
 
-For an audio reproduction, close the game, set `diagnostics_logging = 1` in `<settings_dir>/settings.engine_sounds.toml`, then restart and reproduce the issue. This is off by default. It adds at most one `Audio health:` line every five seconds, capped at 60 lines per plugin session, including:
+Export diagnostics soon after an unexpected return to stock audio. By default
+the exported `logs/dt_mod_loader.log` tail can include a `Replace readiness lost`
+entry when a previously ready mirror becomes unavailable during Replace.
+The main thread emits at most one entry every five seconds and 12 per plugin
+session. Startup, mute, a stopped engine at rest and leaving Replace do not
+trigger an entry. The main thread matches machines before mirror slots can be
+reused, then records only fixed labels and numeric aggregates.
+
+- `gate` identifies the observed condition. `no-manager` and `no-lock` mean the
+  stock voice snapshot was unavailable. `low-gain` means the game supplied
+  negligible exterior stereo gain. `mixer-inactive`, `sdl-not-ready` and
+  `mirror-inactive` distinguish mixer, output stream and individual voice gates.
+- `prior_ready` and `ready` count voices eligible for stock attenuation before
+  and after the main-thread update. `lost_coasting` counts continuing mirrors
+  that lost readiness with the running flag clear and at least 50 RPM.
+  `lost_low_gain` counts previously ready machines rejected by the exterior
+  gain check. These observations can also occur during normal spin-down or
+  camera movement. Only a recording or live check can establish what was heard.
+
+For periodic snapshots, close the game, set `diagnostics_logging = 1` in `<settings_dir>/settings.engine_sounds.toml`, then restart and reproduce the issue. This is off by default. It adds at most one `Audio health:` line every five seconds, capped at 60 lines per plugin session, including:
 
 - Stock mode (`0` = Off/API only, `1` = Blend, `2` = Replace), user/runtime mute flags, whether the stock voice snapshot and mutex read succeeded.
 - Aggregate stock/matched/eligible/running/spinning/cab voice counts, maximum observed RPM/running target, and invalid numeric signal count. `running_max_milli = 1000` means the observed running target was `1.0`.
 - Mirror/mixed/ready counts, unique bank loading/loaded/failed counts, and replacement output open/drain/push/queue state and most recent failure stage. `ready` counts voices eligible for stock attenuation, not merely loaded WAV banks. A muted frame reports `snapshot = 0` because no new stock voice read occurred.
 
-These lines contain numeric aggregates only, with no player names, paths, or machine pointer identifiers. Set `diagnostics_logging = 0` and restart to disable them. Export diagnostics after reproducing. The publisher and the native regression suite share the same readiness function: unloaded/failed banks, missing/culled mirrors, unopened/not-yet-draining/failed output, user/runtime mute, shutdown and stale publication preserve stock audio.
+These snapshots contain numeric aggregates only, with no player names, paths, or machine pointer identifiers. Set `diagnostics_logging = 0` and restart to disable periodic snapshots. The publisher and native regression suite share the same readiness function. Unavailable banks, missing or culled mirrors, unavailable output, mute, shutdown and stale publication preserve stock audio.
 
-The [December 12 report](https://github.com/RaresKeY/dirt-town-mods/issues/3) on build `27314317` (start sound audible, idle sounds stock) remains unconfirmed by a live reproduction. Passing host DSP/readiness tests and correcting the logged version do not establish that this reported idle fault is fixed. A targeted check still needs the matching stock executable, the selected vehicle at idle in cab/exterior, and a diagnostic capture with this logging enabled.
+The [December 12 report](https://github.com/RaresKeY/dirt-town-mods/issues/3) on build `27314317` (start sound audible, idle sounds stock) still needs a live reproduction. In the simulated bridge, clearing the running flag while holding hauler or dozer idle RPM allows the stop tail to play before the mirror loses readiness. The stream still drains at that transition. The report needs a capture from the affected vehicle in cab and exterior views to establish whether that condition occurs in game.
 
 The Win64 builder keeps `-O2` and disables automatic loop unrolling to keep the DLL under the 256 KiB size limit on Clang 23. The mixer and its runtime settings are unchanged.

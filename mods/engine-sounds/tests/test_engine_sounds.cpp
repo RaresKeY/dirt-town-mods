@@ -230,6 +230,46 @@ static void test_opt_in_health_diagnostics() {
     std::printf("[PASS] Audio diagnostics opt-in, config round-trip, bounded rate and finite aggregate snapshots verified\n");
 }
 
+static void test_replace_loss_diagnostics() {
+    dt_eng_diag::ReplaceLossLog log{};
+    dt_eng_diag::StockSnapshot stock{};
+    stock.audio_present = stock.mutex_acquired = true;
+    stock.observe(750.0f, 1.0f, true, true, true);
+    stock.observe(750.0f, 0.0f, false, false, true);
+    stock.continuing_mask = 3u;
+    stock.coasting_mask = 2u;
+    assert(!log.lost_readiness(stock, 0u)); // No startup warning.
+    log.previous_mask = 3u;
+    assert(!log.lost_readiness(stock, 3u));
+    assert(log.lost_readiness(stock, 1u));
+    dt_eng_fallback::SdlOutputHealth output{};
+    output.stream_open = output.stream_draining = output.pushed_any = true;
+    char line[768];
+    log.format(line, stock, 1u, true, output);
+    assert(std::strstr(line, "gate=mirror-inactive prior_ready=2 ready=1"));
+    assert(std::strstr(line, "lost_coasting=1 lost_low_gain=0"));
+    stock.continuing_mask = 1u;
+    assert(!log.lost_readiness(stock, 1u)); // A different voice reused slot 1.
+    stock.low_gain_mask = 2u;
+    assert(log.lost_readiness(stock, 3u));
+    log.format(line, stock, 3u, true, output);
+    assert(std::strstr(line, "gate=low-gain") && std::strstr(line, "lost_low_gain=1"));
+    stock.low_gain_mask = 0u;
+    stock.mutex_acquired = false;
+    assert(log.lost_readiness(stock, 0u));
+    log.format(line, stock, 0u, false, output);
+    assert(std::strstr(line, "gate=no-lock"));
+    stock.audio_present = false;
+    log.format(line, stock, 0u, false, output);
+    assert(std::strstr(line, "gate=no-manager"));
+    for (uint32_t i = 0; i < log.kSessionLimit; ++i) {
+        const auto now = i * dt_eng_diag::HealthLogGate::kIntervalMs;
+        assert(log.allow(now));
+        assert(!log.allow(now + 1u));
+    }
+    assert(!log.allow(1000000u));
+}
+
 static void test_bank_worker_retries_without_consuming_queued_banks() {
     using namespace dt_eng_mod;
     static EngineVoicePool pool{};
@@ -299,6 +339,7 @@ static void test_bank_worker_retries_without_consuming_queued_banks() {
 
 int main() {
     test_opt_in_health_diagnostics();
+    test_replace_loss_diagnostics();
     test_bank_worker_retries_without_consuming_queued_banks();
     test_settings_keep_early_api_changes_and_retry_failed_replacement();
     test_settings_track_and_layer_overrides_are_independent();

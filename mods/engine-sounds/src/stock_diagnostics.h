@@ -5,7 +5,7 @@
 
 namespace dt_eng_diag {
 
-// Main-thread, opt-in aggregates only. Never store or log Machine* keys, paths,
+// Main-thread aggregates only. Never store or log Machine* keys, paths,
 // player names, or arbitrary strings from the stock game's voice vector.
 struct StockSnapshot {
     bool fresh = false;
@@ -20,6 +20,9 @@ struct StockSnapshot {
     uint32_t invalid_signals = 0u;
     uint32_t max_rpm = 0u;
     uint32_t max_running_milli = 0u;
+    uint32_t continuing_mask = 0u;
+    uint32_t coasting_mask = 0u;
+    uint32_t low_gain_mask = 0u;
 
     void observe(float rpm, float running_signal, bool is_running, bool cab, bool keep) {
         ++matched;
@@ -51,6 +54,59 @@ struct HealthLogGate {
         last_ms = now_ms;
         ++emitted;
         return true;
+    }
+};
+
+struct ReplaceLossLog {
+    static constexpr uint32_t kSessionLimit = 12u;
+    HealthLogGate gate{};
+    uint32_t previous_mask = 0u;
+
+    bool allow(uint64_t now_ms) {
+        return gate.emitted < kSessionLimit && gate.allow(true, now_ms);
+    }
+
+    // Only compare slots matched by machine before the sweep. A normal
+    // stop, despawn or slot reuse is not evidence that replacement failed.
+    bool lost_readiness(const StockSnapshot& stock, uint32_t ready) const {
+        if (!previous_mask) return false;
+        if (!stock.audio_present || !stock.mutex_acquired) return true;
+        return (previous_mask & (stock.low_gain_mask | (stock.continuing_mask & ~ready))) != 0u;
+    }
+
+    template<size_t N>
+    void format(char (&out)[N], const StockSnapshot& stock, uint32_t ready,
+                bool active_output, const dt_eng_fallback::SdlOutputHealth& output) const {
+        const auto lost = previous_mask & stock.continuing_mask & ~ready;
+        const char* cause = !stock.audio_present ? "no-manager"
+                          : !stock.mutex_acquired ? "no-lock"
+                          : !lost ? "low-gain"
+                          : !active_output ? "mixer-inactive"
+                          : !output.is_producing_audio() ? "sdl-not-ready"
+                          : "mirror-inactive";
+        out[0] = '\0';
+        dt_eng_mod::cstr_append(out, N, "Replace readiness lost: gate=");
+        dt_eng_mod::cstr_append(out, N, cause);
+        auto field = [&](const char* key, uint32_t value) {
+            dt_eng_mod::cstr_append(out, N, key);
+            dt_eng_mod::append_u32(out, N, value);
+        };
+        field(" prior_ready=", __builtin_popcount(previous_mask));
+        field(" ready=", __builtin_popcount(ready));
+        field(" matched=", stock.matched);
+        field(" eligible=", stock.eligible);
+        field(" running=", stock.running);
+        field(" spinning=", stock.spinning);
+        field(" rpm_max=", stock.max_rpm);
+        field(" cab=", stock.in_cab);
+        field(" lost_coasting=", __builtin_popcount(lost & stock.coasting_mask));
+        field(" lost_low_gain=", __builtin_popcount(previous_mask & stock.low_gain_mask));
+        field(" invalid=", stock.invalid_signals);
+        field(" active_output=", active_output);
+        field(" stream_open=", output.stream_open);
+        field(" draining=", output.stream_draining);
+        field(" pushed=", output.pushed_any);
+        field(" last_fail_stage=", static_cast<uint32_t>(output.last_fail_stage));
     }
 };
 

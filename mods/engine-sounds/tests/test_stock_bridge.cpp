@@ -7,7 +7,8 @@
 
 namespace dt_control_settings {
 bool file_missing(const char*) { return false; }
-uint64_t clock_ms() { return 0; }
+uint64_t now_ms;
+uint64_t clock_ms() { return now_ms; }
 }
 
 // Exercise the DLL callbacks with an in-memory stock audio manager and a draining SDL queue.
@@ -54,6 +55,20 @@ alignas(16) uint8_t voices[2 * 0x1B20]{};
 uint8_t* const matched = voices + 0x1B20;
 int queued, nonzero;
 float stock;
+bool queue_error;
+unsigned loss_count;
+std::string last_loss;
+
+void capture(uint32_t level, const char* tag, const char* message) {
+    std::string line(message);
+    assert(!line.starts_with("Audio health:"));
+    if (!line.starts_with("Replace readiness lost:")) return;
+    assert(level == DT_LOG_INFO && std::strcmp(tag, kLogTag) == 0);
+    ++loss_count;
+    last_loss = line;
+    assert(line.find("0x") == std::string::npos);
+    assert(line.find("hauler") == std::string::npos && line.find("dozer") == std::string::npos);
+}
 
 template<class T>
 T& field(uint8_t* p, size_t offset) { return *reinterpret_cast<T*>(p + offset); }
@@ -63,7 +78,12 @@ int WIN_ABI checked_mutex(void* lock) {
     return 0;
 }
 void WIN_ABI checked_unlock(void* lock) { checked_mutex(lock); }
-int WIN_ABI queue_size(void*) { return queued; }
+int WIN_ABI queue_size(void*) { return queue_error ? -1 : queued; }
+void* WIN_ABI reopen(uint32_t, const SdlAudioSpec*, void*, void*) {
+    queued = 0;
+    return &queued;
+}
+bool WIN_ABI resume(void*) { return true; }
 bool WIN_ABI put(void*, const void* src, int bytes) {
     const auto* samples = static_cast<const int16_t*>(src);
     for (int i = 0; i < bytes / 2; ++i) nonzero += samples[i] != 0;
@@ -85,6 +105,7 @@ float WIN_ABI mix_block(void* audio, int frames) {
 }
 
 void tick() {
+    dt_control_settings::now_ms += 21;
     nonzero = 0;
     queued = queued >= 4096 ? queued - 4096 : 0;
     DtCamera camera{};
@@ -111,10 +132,12 @@ void exercise_stock_bridge(const char* machine) {
     g_orig_sample_engine = reinterpret_cast<void*>(&sample_engine);
     g_orig_audio_mix_block = reinterpret_cast<void*>(&mix_block);
     g_audio_stream = &queued;
+    g_sdl_open_audio = reopen;
+    g_sdl_resume_audio = resume;
     g_sdl_get_queued = queue_size;
     g_sdl_put_audio = put;
     g_output_health.on_stream_opened();
-    g_diagnostics_logging = true;
+    assert(!g_diagnostics_logging);
 
     tick();
     assert(stock == 1.f && g_stock_snapshot.running == 0 && g_stock_snapshot.max_rpm == 250);
@@ -147,9 +170,77 @@ void exercise_stock_bridge(const char* machine) {
     tick();
     assert(g_stock_snapshot.max_rpm == 1500 && g_mirror_snaps[0].load == 0.8f);
     assert(stock == 0.f && nonzero > 0);
+    assert(loss_count == 0);
+
+    // RPM alone must not keep the stock signal suppressed after the stop tail.
+    field<float>(matched, 0x8C) = 0.f;
+    field<float>(matched, 0x80) = idle;
+    field<float>(matched, 0xFC) = 0.f;
+    tick();
+    assert(stock == 0.f && nonzero > 0 && loss_count == 0);
+    for (int i = 0; i < 120 && stock == 0.f; ++i) tick();
+    assert(stock == 1.f && loss_count == 1);
+    assert(last_loss.find("gate=mirror-inactive") != std::string::npos);
+    assert(last_loss.find("stream_open=1 draining=1 pushed=1 last_fail_stage=0") != std::string::npos);
+    assert(last_loss.find("prior_ready=1 ready=0 matched=1 eligible=1 running=0 spinning=1") != std::string::npos);
+    assert(last_loss.find("lost_coasting=1") != std::string::npos);
+    for (int i = 0; i < 300; ++i) tick();
+    assert(stock == 1.f && !nonzero && loss_count == 1);
+    field<float>(matched, 0xFC) = 1.f;
+    tick();
+    assert(stock == 0.f && nonzero > 0);
+
+    // Releasing an exterior voice at the gain threshold and bringing it back
+    // must not blame SDL. Rapid gain changes share a single log budget.
+    manager[0xEFCC] = 0;
+    for (int i = 0; i < 3; ++i) {
+        field<float>(matched, 0x6C) = field<float>(matched, 0x78) = 0.f;
+        tick();
+        assert(stock == 1.f && !nonzero && loss_count == 2);
+        assert(last_loss.find("gate=low-gain") != std::string::npos);
+        assert(last_loss.find("matched=1 eligible=0 running=1 spinning=1") != std::string::npos);
+        field<float>(matched, 0x6C) = field<float>(matched, 0x78) = 0.6f;
+        tick();
+        assert(stock == 0.f && nonzero > 0);
+    }
+    dt_control_settings::now_ms += dt_eng_diag::HealthLogGate::kIntervalMs;
+    queue_error = true;
+    tick();
+    assert(stock == 1.f && !nonzero && loss_count == 3);
+    assert(last_loss.find("gate=sdl-not-ready") != std::string::npos);
+    assert(last_loss.find("last_fail_stage=4") != std::string::npos);
+    queue_error = false;
+    for (uint32_t i = 0; i < dt_eng_fallback::kAudioRetryCooldownFrames; ++i) {
+        tick();
+        assert(stock == 1.f && !nonzero);
+    }
+    tick();
+    assert(stock == 1.f && nonzero > 0); // First push, no drain yet.
+    tick();
+    assert(stock == 0.f && nonzero > 0 && loss_count == 3);
+
+    dt_control_settings::now_ms += dt_eng_diag::HealthLogGate::kIntervalMs;
     manager[0x1AD0] = 1;
     tick();
-    assert(stock == 1.f && nonzero == 0);
+    assert(stock == 1.f && nonzero == 0 && loss_count == 3);
+    manager[0x1AD0] = 0;
+    tick();
+    assert(stock == 0.f && nonzero > 0);
+    g_pool.settings.stock_mode = DT_ENG_STOCK_BLEND;
+    publish_stock_mode();
+    tick();
+    assert(stock == 0.55f && nonzero > 0);
+    field<float>(matched, 0x6C) = field<float>(matched, 0x78) = 0.f;
+    tick();
+    assert(stock == 1.f && !nonzero && loss_count == 3);
+    field<float>(matched, 0x6C) = field<float>(matched, 0x78) = 0.6f;
+    g_pool.settings.stock_mode = DT_ENG_STOCK_REPLACE;
+    publish_stock_mode();
+    tick();
+    assert(stock == 0.f && nonzero > 0);
+    field<float>(matched, 0xFC) = field<float>(matched, 0x80) = 0.f;
+    tick();
+    assert(stock == 1.f && nonzero == 0 && loss_count == 3);
     release_owned_allocs();
 }
 }
@@ -161,6 +252,7 @@ int main(int argc, char** argv) {
     api.api_version = DT_HOST_API_VERSION;
     api.struct_size = sizeof(api);
     api.mod_dir = ".";
+    api.log = capture;
     api.build_id = argv[1];
     api.exe_sha256 = "unrecognized";
     api.resolve_rva = [](uint32_t) -> void* { return nullptr; };
