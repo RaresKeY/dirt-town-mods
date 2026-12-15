@@ -108,6 +108,8 @@ class TestLoader(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     core.deploy_to_steam(*args, profile_dir=profile)
                 if build == "27366926":
+                    label, report = core.inspect_mod_build_compatibility(game, [pinned], LOADER_DIR)
+                    self.assertFalse(core.offer_host_trial(label, report, []))
                     with self.assertRaisesRegex(ValueError, "Verify the game files"):
                         core.deploy_to_steam(*args, profile_dir=profile, try_unknown_host=True)
                     break

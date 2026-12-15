@@ -6156,6 +6156,8 @@ def inspect_mod_build_compatibility(
     steam_branch, steam_build = steam.detect_steam_branch(game_dir)
     label = format_build_label(detected_build, steam_branch) if detected_build else "Unrecognized executable"
     if not detected_build and steam_build:
+        if steam_build in {bid for bid, _ in KNOWN_STOCK_BUILDS.values()}:
+            label = "Executable mismatch. Verify game files in Steam."
         label += f" ({format_build_label(steam_build, steam_branch)})"
     return label, mod_build_compatibility(mods, exe_sha, detected_build, steam_branch, steam_build=steam_build)
 
