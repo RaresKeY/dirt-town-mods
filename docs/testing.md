@@ -49,4 +49,13 @@ DT_TEST_PRIVATE_DISPLAY=1 DISPLAY=:YOUR_PRIVATE_DISPLAY \
 | Multiplayer admission and protocol bounds | Verify matched real peers at the fourth/fifth and maximum-slot boundaries, departure/reconnect and full-session rejection. Synthetic callbacks cannot establish Steam transport behavior. |
 | Shader/material and GUI layout checks | Inspect the intended scene and preset or dialog at the target resolution. Compilation and screenshots of another scene cannot establish rendered parity. |
 
-For each live check retain a compact receipt: source revision, exact game build/hash, mod hashes, copied-profile identity without account IDs, scenario, expected/observed result, relevant log excerpt and only necessary screenshots. Record unavailable builds, hardware and real peers as unverified. Keep those limits in pre-release notes.
+### Native plugin smoke checks
+
+Use a fresh copy of the exact stock files and a disposable profile for each configuration. Disable Steam Cloud for the test account and verify the stock checksums before and after each run. Keep input confined to the private game window. Stop the sequence if the active window, executable, resolution or expected scene changes.
+
+1. Verify the host build ID and active plugin count. Open **UNIVERSAL MODS** on the title screen and check all pages. The stock **MODS** button opens official packages. The built-in manager replaces the legacy In-game Mod Control plugin.
+2. Load Flower Hill. For Engine Sounds, use Replace and record starter engagement, sustained idle, throttle, return to idle and engine shutdown on two stock vehicles. Check that replacement stays ready when the starter disengages above the running threshold. Check for zero voices after shutdown. Keep a separate listening check for the audible mix.
+3. Exercise standalone Materials without Vehicle Optimization, then with it. Verify the stock and optimized vertex layouts both reach gameplay without pipeline failures. Compare the same camera view for grass, dirt and gravel. Check Visual Overhaul and Heavy Shaders in separate runs.
+4. Test each upscaler separately with a verified local provider. Confirm the render and output sizes from logs across a quality switch. Record native fallback separately from active upscaling. Exit through the menu and verify a clean shutdown.
+
+For each live check retain a compact receipt covering source revision, exact game build/hash, mod hashes, copied-profile identity without account IDs, scenario, expected/observed result, relevant log excerpt and only necessary screenshots. Record unavailable builds, hardware and real peers as unverified. Keep those limits in release notes.

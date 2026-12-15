@@ -780,10 +780,10 @@ class TestLoader(unittest.TestCase):
 
         plugins, shader_packs = br.discover_release_specs(ROOT)
         plugin_slugs = {p.slug for p in plugins}
-        shader_slugs = {s.slug for s in shader_packs}
+        clean_dirs = {s.slug: s.clean_subdir for s in shader_packs}
         self.assertTrue({"core-optimizations", "multiplayer-optimizations", "dlss", "fsr"} <= plugin_slugs)
         self.assertNotIn("tow-optimization", plugin_slugs)
-        self.assertTrue({"materials"} <= shader_slugs)
+        self.assertEqual(clean_dirs["materials"], "shaders_clean")
 
         host_bytes = make_synthetic_win64_dll(b"HOST_BUNDLE")
         with tempfile.TemporaryDirectory() as td:
