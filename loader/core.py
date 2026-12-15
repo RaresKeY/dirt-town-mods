@@ -1,4 +1,4 @@
-"""Core operations for the Dirt Town Native Mod Loader (v0.7.1-rc3 desktop and CLI loader).
+"""Core operations for the Dirt Town Native Mod Loader (v0.7.1-rc4 desktop and CLI loader).
 
 Manages the version.dll runtime plugin host and multiple simultaneous standalone
 plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on disk.
@@ -72,6 +72,7 @@ from verify import (
     STAGING_BUILD_27267753,
     STOCK_EXE_27140130_SHA256,
     STOCK_EXE_27267753_SHA256,
+    STOCK_EXE_27397682_SHA256,
     STOCK_EXE_27366926_SHA256,
     STOCK_EXE_27314317_SHA256,
     STOCK_EXE_27290801_SHA256,
@@ -84,7 +85,7 @@ from verify import (
 )
 
 
-LOADER_VERSION = "0.7.1-rc3"
+LOADER_VERSION = "0.7.1-rc4"
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
 FOREIGN_RESTORE_FILENAME = ".dt-foreign-proxy-restore.json"
@@ -118,7 +119,7 @@ HOST_DLL_NAME = "version.dll"
 WINMM_DLL_NAME = "winmm.dll"
 # Older QH-400, Vehicle Framework and RIDGE 10 releases can corrupt avatar
 # state or omit the terrain normal. Check exact bytes even for renamed copies.
-_EXPANDED_AVATAR_EXES = frozenset((STOCK_EXE_27267753_SHA256, STOCK_EXE_27290801_SHA256, STOCK_EXE_27314317_SHA256, STOCK_EXE_27366926_SHA256))
+_EXPANDED_AVATAR_EXES = frozenset((STOCK_EXE_27267753_SHA256, STOCK_EXE_27290801_SHA256, STOCK_EXE_27314317_SHA256, STOCK_EXE_27366926_SHA256, STOCK_EXE_27397682_SHA256))
 _AVATAR_CRASH_DLLS = {
     193024: "688c468b77ece96456433a44855b62feda194f1ef841e44f23464c12ed6cc1e3",
     193536: "be322ae8b4e32b85fc98554d36e0db92c202d2f42bc7f9e442fd2c2b743f0561",
@@ -4755,6 +4756,7 @@ _GAME_COMMITS = {
     STOCK_EXE_27140130_SHA256: "32f1c090b71d",
     STOCK_EXE_SHA256: "9b728dc85f75",
     STOCK_EXE_27267753_SHA256: "48a77946f76f",
+    STOCK_EXE_27397682_SHA256: "2d4db417ddf2",
     STOCK_EXE_27366926_SHA256: "25c710534b58",
     STOCK_EXE_27314317_SHA256: "4b79ec0bbdee",
     STOCK_EXE_27290801_SHA256: "5c25db8fe242",

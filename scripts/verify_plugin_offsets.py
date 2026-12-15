@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from release_policy import HELD_RELEASE_MOD_IDS
 
 BUILD_SHAS: dict[str, str] = {
+    "27397682": "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef",
     "27366926": "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35",
     "27314317": "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd",
     "27290801": "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1",
@@ -53,6 +54,7 @@ HOST_MAX_POST_INIT = 256
 HOST_MAX_TX_WRITES_PER_PLUGIN = 256
 
 HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
+    "27397682": (0x1368947, 0x13A5810),
     "27366926": (0x12DB447, 0x1304E90),
     "27314317": (0x1273917, 0x129D750),
     "27290801": (0x1265017, 0x128EE50),
@@ -62,6 +64,14 @@ HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
 }
 
 HOST_MOD_SETTINGS_HOOKS: dict[str, tuple[tuple[str, int, int], ...]] = {
+    "27397682": (
+        ("render_site_0", 0x94119D, 0x18A4B70),
+        ("render_site_1", 0x976686, 0x18A4B70),
+        ("render_site_2", 0x9DC1A3, 0x18A4B70),
+        ("render_site_3", 0x9F3400, 0x18A4B70),
+        ("title_site", 0x1320E20, 0x1871580),
+        ("pause_end_card_site", 0x12F00A4, 0x13A3020),
+    ),
     "27366926": (
         ("render_site_0", 0x8F18DD, 0x1803730),
         ("render_site_1", 0x912CC6, 0x1803730),
@@ -349,12 +359,15 @@ class HookOp:
 _PROF_PREFIXES = ("p.", "g_gpu_prof->", "g_chain_net_prof->", "tbl->", "g_build->")
 
 
+OVERLAY_ONLY_BUILDS = frozenset({"27366926", "27397682"})
+
+
 def audited_mods_for_build(build_id: str) -> tuple[str, ...]:
-    return ("asset-overlay",) if build_id == "27366926" else AUDITED_MODS
+    return ("asset-overlay",) if build_id in OVERLAY_ONLY_BUILDS else AUDITED_MODS
 
 
 def audited_stacks(build_id: str) -> dict[str, tuple[str, ...]]:
-    if build_id == "27366926":
+    if build_id in OVERLAY_ONLY_BUILDS:
         return {"overlay": audited_mods_for_build(build_id)}
     return NON_CONFLICTING_STACKS
 
@@ -586,7 +599,7 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                     except Exception as exc:
                         parse_errors.append(f"{mod}/{fname} {helper_name}({argstr[:80]}): {exc}")
 
-    if build_id == "27366926":
+    if build_id in OVERLAY_ONLY_BUILDS:
         calls = {op.rva for op in ops if op.kind == "hook_call" and op.mod == "asset-overlay"}
         if len(calls) != 6 or len(host_hook_ops(build_id)) != 7:
             parse_errors.append("Expected six distinct overlay calls and seven host hooks")
@@ -1747,7 +1760,7 @@ def verify_exe(exe_path: Path, forced_build: str | None = None, allow_partial_sh
     errors.extend(check_other_plugin_collisions(ops))
 
     # Disassembly struct-offset contract checks
-    if build_id == "27366926":
+    if build_id in OVERLAY_ONLY_BUILDS:
         dis_notes = ["Host and Asset Overlay only. No vehicle or simulation contracts."]
     else:
         dis_errs, dis_notes = verify_disassembly_struct_contracts(pe, build_id, profiles)
@@ -1774,7 +1787,7 @@ def run_self_test() -> int:
             s_errs, _ = check_stack_overlaps_and_budget(ops, sname, smods, build_id=build_id)
             errs.extend(s_errs)
         errs.extend(check_other_plugin_collisions(ops))
-        if build_id != "27366926" and len(ops) < 200:
+        if build_id not in OVERLAY_ONLY_BUILDS and len(ops) < 200:
             errs.append(f"Expected >= 200 ops across all {len(audited_mods_for_build(build_id))} plugins for build {build_id}, got {len(ops)}")
         expected_profiles = {
             f"kOverlay{build_id}",
@@ -1800,7 +1813,7 @@ def run_self_test() -> int:
             f"vehicle-optimization:kBuild{build_id}",
             f"ridge10-glider:kBuild{build_id}",
         }
-        if build_id == "27366926":
+        if build_id in OVERLAY_ONLY_BUILDS:
             expected_profiles = {f"kOverlay{build_id}"}
         missing = sorted(expected_profiles - set(profiles.keys()))
         if missing:

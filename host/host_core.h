@@ -36,13 +36,14 @@ constexpr size_t kConfigCapacity = 65536;
 constexpr size_t kMaxTxWrites = 256;
 constexpr size_t kMaxTxChainUpdates = 128;
 
-#define DT_HOST_VERSION "0.7.1-rc3"
+#define DT_HOST_VERSION "0.7.1-rc4"
 constexpr char kHostVersion[] = DT_HOST_VERSION;
 constexpr char kIngameChoiceHeader[] = "# Base SHA-256: ";
 constexpr int32_t kVkF6 = 0x75;
 constexpr int32_t kVkF7 = 0x76;
 constexpr int32_t kVkF8 = 0x77;
 
+constexpr char kStockBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kStockBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kStockBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kStockBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
@@ -1363,6 +1364,8 @@ inline bool format_plugin_dll_path(
 inline const char* resolve_known_build_id(const char* exe_sha256) {
     if (!exe_sha256 || !exe_sha256[0])
         return "unknown";
+    if (cstr_eq(exe_sha256, kStockBuild27397682Sha))
+        return "27397682";
     if (cstr_eq(exe_sha256, kStockBuild27366926Sha))
         return "27366926";
     if (cstr_eq(exe_sha256, kStockBuild27314317Sha))
@@ -1409,7 +1412,7 @@ inline uint32_t translate_ui_render_call(
 
 inline bool is_known_build_id(const char* build_id) {
     return build_id != nullptr
-        && (cstr_eq(build_id, "27366926") || cstr_eq(build_id, "27314317") || cstr_eq(build_id, "27290801")
+        && (cstr_eq(build_id, "27397682") || cstr_eq(build_id, "27366926") || cstr_eq(build_id, "27314317") || cstr_eq(build_id, "27290801")
             || cstr_eq(build_id, "27267753")
             || cstr_eq(build_id, "27184849")
             || cstr_eq(build_id, "27140130"));
@@ -1417,7 +1420,7 @@ inline bool is_known_build_id(const char* build_id) {
 
 /* The newer title screen also has a stock Mods button for official packages. */
 inline const char* title_mods_button_label(const char* build_id) {
-    return (build_id && (cstr_eq(build_id, "27366926") || cstr_eq(build_id, "27314317") || cstr_eq(build_id, "27290801") || cstr_eq(build_id, "27267753")))
+    return (build_id && (cstr_eq(build_id, "27397682") || cstr_eq(build_id, "27366926") || cstr_eq(build_id, "27314317") || cstr_eq(build_id, "27290801") || cstr_eq(build_id, "27267753")))
         ? "UNIVERSAL MODS" : "MODS";
 }
 
@@ -1461,7 +1464,7 @@ constexpr AvatarCrashDll kAvatarCrashDlls[] = {
 };
 
 inline bool uses_expanded_avatar(const char* exe_sha) {
-    return exe_sha && (cstr_eq(exe_sha, kStockBuild27366926Sha) || cstr_eq(exe_sha, kStockBuild27314317Sha) || cstr_eq(exe_sha, kStockBuild27290801Sha) || cstr_eq(exe_sha, kStockBuild27267753Sha));
+    return exe_sha && (cstr_eq(exe_sha, kStockBuild27397682Sha) || cstr_eq(exe_sha, kStockBuild27366926Sha) || cstr_eq(exe_sha, kStockBuild27314317Sha) || cstr_eq(exe_sha, kStockBuild27290801Sha) || cstr_eq(exe_sha, kStockBuild27267753Sha));
 }
 
 inline const char* avatar_crash_digest(uint32_t size) {

@@ -2,8 +2,10 @@
 
 ## Status & Scope
 
-- **Version**: `0.7.1-rc3`
-- Public [27366926](../loader/stock-files-27366926.sha256) uses game commit `25c710534b58`. The loader verifies 139 stock files. Native coverage is limited to the runtime host and Asset & TOML Overlay 0.2.3. Other pinned plugins require their own ports. (`DT_HOST_API_VERSION = 1`)
+- **Version**: `0.7.1-rc4`
+- Staging 3 [27397682](../loader/stock-files-27397682.sha256) uses game commit `2d4db417ddf2`. Full verification checks 139 files. Native coverage is limited to the runtime host and Asset & TOML Overlay 0.2.4.
+- Both 27397682 and 27366926 pass the Graphics settings pointer in RBX at the tail call. The runtime validates the register before installing a graphics row.
+- Public [27366926](../loader/stock-files-27366926.sha256) uses game commit `25c710534b58`. The loader verifies 139 stock files. Native coverage is limited to the runtime host and Asset & TOML Overlay 0.2.4. Other pinned plugins require their own ports. (`DT_HOST_API_VERSION = 1`)
 - **Owning sources**: [sdk/dt_mod_api.h](../sdk/dt_mod_api.h), [host/host_core.h](../host/host_core.h), [host/host_mods_menu.h](../host/host_mods_menu.h), [host/host.cpp](../host/host.cpp), [host/version_proxy.S](../host/version_proxy.S), [host/sha256.h](../host/sha256.h), [host/version.def](../host/version.def), [host/kernel32.def](../host/kernel32.def), [host/build.py](../host/build.py), [host/tests/test_host_core.cpp](../host/tests/test_host_core.cpp).
 - **Purpose**: Provide a single lightweight DLL-proxy runtime host owned by Dirt Town Native Mod Loader so stock `dirttown.exe` is never modified on disk, any number of independent native plugins (`dt_mods/<id>/*.dll` or `mods/<id>/*.dll`) can load and compose cleanly at startup, and chainloaded third-party `version.dll` loaders retain full compatibility.
 

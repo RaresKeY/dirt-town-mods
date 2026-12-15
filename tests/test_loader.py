@@ -102,17 +102,17 @@ class TestLoader(unittest.TestCase):
             make_synthetic_plugin_zip(root / "mod.zip", "pinned", "Pinned", "test.dll", core.STOCK_EXE_SHA256)
             pinned = core.import_mod_zip(root / "mod.zip", data)
             acf = root / "appmanifest_5275590.acf"
-            for build in ("27397682", "99999999", "27366926"):
+            for build in ("99999998", "99999999", "27366926", "27397682"):
                 acf.write_text(f'"AppState" {{ "appid" "5275590" "buildid" "{build}" "UserConfig" {{ "BetaKey" "staging3" }} }}')
                 args = game, [pinned], kit, data, LOADER_DIR
                 with self.assertRaises(ValueError):
                     core.deploy_to_steam(*args, profile_dir=profile)
-                if build == "27366926":
+                if build in ("27366926", "27397682"):
                     label, report = core.inspect_mod_build_compatibility(game, [pinned], LOADER_DIR)
                     self.assertFalse(core.offer_host_trial(label, report, []))
                     with self.assertRaisesRegex(ValueError, "Verify the game files"):
                         core.deploy_to_steam(*args, profile_dir=profile, try_unknown_host=True)
-                    break
+                    continue
                 label, report = core.inspect_mod_build_compatibility(game, [pinned], LOADER_DIR)
                 self.assertIn(f"Staging3 {build}", label)
                 self.assertTrue(core.offer_host_trial(label, report, []))
@@ -657,6 +657,10 @@ class TestLoader(unittest.TestCase):
             ("27290801", "stock-files-27290801.sha256"),
             core.KNOWN_STOCK_BUILDS.values(),
         )
+        self.assertEqual(core.KNOWN_STOCK_BUILDS[core.STOCK_EXE_27397682_SHA256],
+                         ("27397682", "stock-files-27397682.sha256"))
+        self.assertEqual(core._GAME_COMMITS[core.STOCK_EXE_27397682_SHA256], "2d4db417ddf2")
+        self.assertIn(core.STOCK_EXE_27397682_SHA256, core._EXPANDED_AVATAR_EXES)
         self.assertEqual(core.KNOWN_STOCK_BUILDS[core.STOCK_EXE_27366926_SHA256],
                          ("27366926", "stock-files-27366926.sha256"))
         self.assertEqual(core._GAME_COMMITS[core.STOCK_EXE_27366926_SHA256], "25c710534b58")
@@ -670,6 +674,19 @@ class TestLoader(unittest.TestCase):
                 manifest = core.load_stock_manifest(LOADER_DIR, manifest_name)
                 self.assertEqual(manifest["dirttown.exe"], exe_sha)
                 self.assertEqual(core.detect_stock_build(exe_sha, LOADER_DIR), (build_id, manifest_name))
+
+    def test_staging3_27397682_overlay_scope(self):
+        digest = core.STOCK_EXE_27397682_SHA256
+        stock = core.load_stock_manifest(LOADER_DIR, "stock-files-27397682.sha256")
+        self.assertEqual(len(stock), 139)
+        self.assertEqual(stock["data.pack"], "33a5d5340f536eb57015924880b116720e0b58479eee9be055ba4ead196287b3")
+        self.assertEqual(core.expected_official_format_for_build("27397682", "staging3"), 2)
+        for path in (ROOT / "mods").glob("*/mod.json"):
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            with self.subTest(mod=manifest["id"]):
+                supported = manifest["id"] == "asset-overlay"
+                self.assertEqual(digest in manifest.get("supported_exe_sha256", []), supported)
+                self.assertEqual("27397682" in manifest.get("supported_steam_builds", []), supported)
 
     def test_public_27366926_overlay_scope(self):
         digest = core.STOCK_EXE_27366926_SHA256
