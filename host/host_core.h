@@ -2931,6 +2931,7 @@ struct ModSettingsPageRange {
 struct ModSettingsPagination {
     ModSettingsPageRange pages[kMaxModSettingsSections];
     size_t page_count;
+    bool estimated;
 };
 
 /* Pack registered MOD SETTINGS sections `[0..count)` across deterministic pages whose body height
@@ -2956,7 +2957,9 @@ inline ModSettingsPagination pack_mod_settings_pages(
     size_t page_start = 0;
     float used = 0.0f;
     for (size_t i = 0; i < count; ++i) {
-        const float h = (measured_units && measured_units[i] > 0.1f) ? measured_units[i] : default_units;
+        const bool measured = measured_units && measured_units[i] > 0.1f;
+        out.estimated |= !measured;
+        const float h = measured ? measured_units[i] : default_units;
         if (i == page_start) {
             used = h;
             continue;

@@ -99,7 +99,7 @@ startup, so saved checkbox changes take effect on the next launch.
 
 - **Unified UI Hooks & Mutual Exclusivity**: The built-in **MODS** panel and native **MOD SETTINGS** submenu share a single set of 6 UI call hooks (`render_sites[0..3]` respecting `should_hook_mod_settings_render_site()` to preserve `dirttown-vr.dll`'s site-1 caller check, `title_site`, and `pause_end_card_site`). Hooks are never installed twice, and opening either modal automatically closes the other.
 - **`[ui]` Configuration & Conflict-Free Hotkey**: Optional `[ui]` keys in `dt_mods.toml` control built-in UI behavior:
-  - `mods_menu = true | false` (default `true`): When `true`, `version.dll` provides the **MODS** button in the Main Menu and ESC Pause Menu plus the toggle hotkey, and supersedes legacy `dt_mods/ingame-control/` / `mods/ingame-control/` plugins via `should_skip_superseded_plugin()` (logged at `DT_LOG_INFO`) to avoid duplicate **MODS** buttons or a self-uncheck trap. When `false`, built-in **MODS** hooks are omitted unless a plugin registers `MOD SETTINGS`, and legacy `ingame-control` plugins load normally with full ABI v1 compatibility.
+  - `mods_menu = true | false` (default `true`): When `true`, `version.dll` provides **UNIVERSAL MODS** on newer title screens and **MODS** on older title screens and in the pause menu plus the toggle hotkey, and supersedes legacy `dt_mods/ingame-control/` / `mods/ingame-control/` plugins via `should_skip_superseded_plugin()` (logged at `DT_LOG_INFO`) to avoid duplicate **MODS** buttons or a self-uncheck trap. When `false`, built-in **MODS** hooks are omitted unless a plugin registers `MOD SETTINGS`, and legacy `ingame-control` plugins load normally with full ABI v1 compatibility.
   - `hotkey = "auto" | "f6" | "f7" | "f8" | "none"` (default `"auto"`): In `auto` mode, `resolve_mods_menu_hotkey_vk()` selects **`F8`** (`0x77`) whenever any third-party chainload DLL loaded successfully (avoiding collisions with community loaders that bind `F6`/`F10`, `Insert`/`F7`/`F5`, or `Insert`) and **`F6`** (`0x75`) when running standalone; `"none"` disables the keyboard shortcut (buttons only). The resolved hotkey is logged at startup and shown in the MODS panel hint bar.
   - `suppress_trust_warning = true | false` (default `false`): Suppresses the non-blocking amber trust notice banner and `Off -> On` status-bar reminder inside the in-game `Chainload` tab (also toggled via the in-game `"Don't warn again"` checkbox and persisted under `[ui]` in `dt_mods.ingame.toml`).
 - **Multiplayer Badges, Co-op Loadout Summary & Filtering**: `parse_plugin_manifest()` parses `"multiplayer"` (`{"scope", "note"}` or string shorthand, normalizing legacy `host_only`/`host_or_all`/`may_desync` to `AllPlayers` and `unsynced` to `SoloOnly`). Each mod row shows a calm MP badge (`Client`, `All Players`, `Solo`) alongside its live runtime status badge, a compact **Co-op Loadout** bar summarizes the live draft selection (`AllPlayers > SoloOnly > ClientOnly > Unknown`), and a **Filter** cycle button (`All` / `Client` / `All Players` / `Solo` / `Issues`) filters visible rows without mutating checkboxes of hidden mods.
@@ -120,12 +120,14 @@ outside Pause does not require a footer.
 
 Mod Settings groups each mod under a paper header and keeps section content
 above the pager and Close button. Pagination uses the available display
-height. Vehicle Framework presents controls and audio in distinct rows, and
+height. Before all registered sections have been measured the footer shows
+only the current page number. It adds the total once all heights are known.
+Vehicle Framework presents controls and audio in distinct rows, and
 the QH-400 auto-spawn explanation has its own line.
 
 The Mods and Chainload detail boxes reserve a fixed height for wrapped text
-so hovering entries does not move their controls. The Staging title screen
-uses **Universal Mods** for the loader button alongside the game's built-in
+so hovering entries does not move their controls. The newer Public and Staging title screens
+use **Universal Mods** for the loader button alongside the game's built-in
 Mods button.
 
 Paper buttons pass a zero extra-width adjustment on Staging builds

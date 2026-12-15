@@ -5,7 +5,7 @@
 >
 > **In-game Mod Control** is now built directly into `Dirt Town Native Mod Loader` (`runtime/version.dll`). Players using the current **Runtime Only** or **Desktop Mod Loader** do **not** need to download or install this standalone plugin anymore.
 >
-> The built-in host **MODS** menu (accessible from the **Main Menu**, **ESC Pause Menu**, and conflict-free **F6** standalone / **F7** automatically when chainloading — configurable via `[ui]` in `dt_mods.toml`) supersedes this package and adds built-in **MOD SETTINGS** coordination, Co-op compatibility tags/summary, a **Chainload** manager tab, one-click **Fix Deps**, missing-provider guidance, unextracted-ZIP hints, and one-click privacy-scrubbed **Export Diag** (`dt_diagnostics.txt`).
+> The built-in host **MODS** menu (**UNIVERSAL MODS** on newer title screens, **MODS** in the pause menu, **F6** standalone or **F8** when chainloading — configurable via `[ui]` in `dt_mods.toml`) supersedes this package and adds built-in **MOD SETTINGS** coordination, Co-op compatibility tags/summary, a **Chainload** manager tab, one-click **Fix Deps**, missing-provider guidance, unextracted-ZIP hints, and one-click privacy-scrubbed **Export Diag** (`dt_diagnostics.txt`).
 >
 > When running a current `version.dll`, any leftover `dt_mods/ingame-control/` or `mods/ingame-control/` folder is **automatically skipped** while the built-in menu is active. Only if you explicitly want to disable the built-in host menu and fall back to this legacy plugin, set the following in `dt_mods.toml` beside `dirttown.exe`:
 >

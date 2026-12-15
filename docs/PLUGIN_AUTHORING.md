@@ -316,7 +316,7 @@ mods/
   ```text
   WINEDLLOVERRIDES="version=n,b" %command%
   ```
-- **In-game management**: Press `F6` (or `F7` automatically when a third-party `version.dll` is chainloaded), or click **MODS** on the Main Menu / ESC Pause Menu.
+- **In-game management** uses `F6` standalone or `F8` when chainloading. Choose **UNIVERSAL MODS** on the title screen (**MODS** on older builds) or **MODS** in the pause menu.
 
 ### Logs & Diagnostics
 

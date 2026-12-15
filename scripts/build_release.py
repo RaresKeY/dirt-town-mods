@@ -427,7 +427,7 @@ def build_runtime_only_zip(
         "`runtime/version.dll` includes both the **MODS** manager menu and **MOD SETTINGS** built directly into the host "
         "— you do **not** need to install standalone `In-game Mod Control` anymore (any leftover legacy "
         "`dt_mods/ingame-control/` or `mods/ingame-control/` folder is automatically skipped while the built-in menu is active):\n\n"
-        "- **MODS menu & conflict-free hotkey:** Open **MODS** from the **Main Menu** or **ESC Pause Menu**, "
+        "- Choose **UNIVERSAL MODS** on the title screen (**MODS** on older builds), **MODS** in the pause menu, "
         "or press **F6** when running standalone (automatically switches to **F8** when chainloading a third-party "
         "`version.dll` loader so hotkeys do not collide with community F6/F7/F10 menus; `f6`/`f7`/`f8`/`none` configurable via `[ui]`).\n"
         "- **MOD SETTINGS:** Configure live plugin options directly from the **Main Menu** or **ESC Pause Menu**.\n"
@@ -450,7 +450,9 @@ def build_runtime_only_zip(
         "`ModLoaderNoticeBottom`, `ModLoaderVersion`, and `ModLoaderMachineDisplay` automatically.\n"
         "3. Extract each compatible native plugin's `mod.json` and DLL into `dt_mods/<id>/` (recommended whenever "
         "chainloading another loader so third-party `mods/` scanners never double-load native plugins) or "
-        "`mods/<id>/` when using this runtime alone, using the manifest's `id` as the folder name.\n"
+        "`mods/<id>/` when using this runtime alone, using the manifest's `id` as the folder name. "
+        "Include all runtime assets from the plugin ZIP. Use the desktop loader for shader packs so it can "
+        "apply the `.dxilpatch` files to the correct stock shaders.\n"
         "4. *(Optional)* Create or edit `dt_mods.toml` beside `dirttown.exe` to customize the built-in UI hotkey, "
         "disable the built-in **MODS** menu, set a custom chainload order, or toggle an auto-discovered "
         "`dt_chainload_*.dll` without deleting it:\n\n"
@@ -463,7 +465,7 @@ def build_runtime_only_zip(
         '   "dt_chainload_disabled.dll" = false\n'
         "   ```\n\n"
         '5. On Linux or Steam Deck using Proton, set the game\'s Steam launch option to `WINEDLLOVERRIDES="version=n,b" %command%`.\n'
-        "6. Launch Dirt Town. Open **MODS** (Main Menu, ESC Pause Menu, or `F6`/`F8`) to manage installed plugins, "
+        "6. Launch Dirt Town. Use **UNIVERSAL MODS** (`F6` standalone or `F8` when chainloading) to manage installed plugins, "
         "chainloads, and **Export Diag** (`dt_diagnostics.txt`), or check `dt_mod_loader.log`. "
         "Use **Apply** in the **MODS** menu and restart the game for checkbox or chainload changes to take effect.\n\n"
         "To remove this runtime, close the game, remove this `version.dll`, and rename any `dt_chainload_*.dll` "

@@ -166,12 +166,14 @@ class TestRuntimeBundleContract(unittest.TestCase):
             with zipfile.ZipFile(zip_path, "r") as zf:
                 readme = zf.read("README.md").decode("utf-8")
 
-        # Built-in MODS + MOD SETTINGS UI, conflict-free F6/F7 hotkey, [ui] config, and diagnostics.
+        # Built-in MODS + MOD SETTINGS UI, F6/F8 hotkeys, [ui] config, and diagnostics.
         for expected in (
             "**MODS**",
             "**MOD SETTINGS**",
             "F6",
-            "F7",
+            "F8",
+            "**UNIVERSAL MODS**",
+            "desktop loader for shader packs",
             "[ui]",
             "mods_menu",
             "hotkey",

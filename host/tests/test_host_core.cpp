@@ -1251,7 +1251,19 @@ static void test_mod_settings_pagination() {
     // 4 sections = 4*6.5 + 3*0.45 = 27.35 <= 31.5; 5 sections = 34.3 > 31.5 => [0,4), [4,8), [8,10)
     float unmeasured[10]{};
     const ModSettingsPagination ten = pack_mod_settings_pages(unmeasured, 10, 31.5f);
-    assert(ten.page_count == 3u);
+    assert(ten.page_count == 3u && ten.estimated);
+    assert(pack_mod_settings_pages(nullptr, 10, 31.5f).estimated);
+    float visiting[9] = {6, 9, 8, 6, 0, 0, 0, 0, 0};
+    const auto first_visit = pack_mod_settings_pages(visiting, 9, 31.5f);
+    assert(first_visit.page_count == 3 && first_visit.estimated);
+    visiting[4] = 23;
+    visiting[5] = 20;
+    visiting[6] = 23;
+    visiting[7] = 15;
+    assert(pack_mod_settings_pages(visiting, 9, 31.5f).estimated);
+    visiting[8] = 13;
+    const auto measured = pack_mod_settings_pages(visiting, 9, 31.5f);
+    assert(measured.page_count == 5 && !measured.estimated);
     assert(ten.pages[0].start == 0u && ten.pages[0].end == 4u);
     assert(ten.pages[1].start == 4u && ten.pages[1].end == 8u);
     assert(ten.pages[2].start == 8u && ten.pages[2].end == 10u);

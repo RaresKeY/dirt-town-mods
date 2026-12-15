@@ -1914,8 +1914,11 @@ void draw_mod_settings_menu() {
         char page_buf[32]{};
         cstr_copy(page_buf, sizeof(page_buf), "Page ");
         cstr_append_u32(page_buf, sizeof(page_buf), static_cast<uint32_t>(visible_page + 1u));
-        cstr_append(page_buf, sizeof(page_buf), " / ");
-        cstr_append_u32(page_buf, sizeof(page_buf), static_cast<uint32_t>(layout.page_count));
+        // Unvisited plugin sections have no measured height yet.
+        if (!layout.estimated) {
+            cstr_append(page_buf, sizeof(page_buf), " / ");
+            cstr_append_u32(page_buf, sizeof(page_buf), static_cast<uint32_t>(layout.page_count));
+        }
         const UiPoint page_pos = ui.cursor();
         const UiPoint page_text{page_pos.x, page_pos.y + safe_unit * 0.25f};
         float page_lbl_w = dt_host_ui::measure_text(ui, page_buf, safe_unit).x;
