@@ -85,6 +85,44 @@ constexpr MpGhostProfile kMpGhost27267753 = {
     {0xFFu, 0x15u, 0x6Du, 0x8Au, 0x59u, 0x01u},
 };
 
+constexpr MpGhostProfile kMpGhost27397682 = {
+    0x1CC2B00u, 0x1CC2AA0u, 0x12B3FA0u, 0x1CEE620u, 0x1DCE320u, 0x1B81400u,
+    0x2282EC8u, 0x2282EE0u, 0x2282EA0u,
+    0x8D1B50u, 0x8D7330u,
+    0x8D9B70u, 0xBF6244u, 0xC65119u,
+    0x8D3670u, 0xC0B652u, 0xC522D3u,
+    0x8D55D0u, 0xBF8E29u,
+    0x8DAED0u, 0xC205CCu,
+    0x8D6650u, 0xC18901u,
+    0x8D56E0u, 0xC0C50Bu,
+    0x8D7820u, 0xC27341u,
+    0xBFC8F0u, 0xC289F9u,
+    0xC0C050u, 0xC2A0E0u, 0xC0C162u, 0xC0C123u,
+    0xC68CE0u, 0xBF5E20u, 0xC42C73u,
+    0xC6AEFDu,
+    0xBF8450u, 0xBF8A00u,
+    {0xFFu, 0x15u, 0x9Du, 0x7Fu, 0x61u, 0x01u},
+};
+
+constexpr MpGhostProfile kMpGhost27366926 = {
+    0x1C0E800u, 0x1C0E7A0u, 0x122A7A0u, 0x1C395A0u, 0x1D102E0u, 0x1AD2EF0u,
+    0x21BCEC8u, 0x21BCEE0u, 0x21BCEA0u,
+    0x886960u, 0x88B5C0u,
+    0x88CC70u, 0xB90284u, 0xBFCE89u,
+    0x888080u, 0xBA46D2u, 0xBEA1D3u,
+    0x8894D0u, 0xB92EA9u,
+    0x88DFD0u, 0xBB94CCu,
+    0x889DE0u, 0xBB1941u,
+    0x8895E0u, 0xBA558Bu,
+    0x88FDE0u, 0xBC0621u,
+    0xB965F0u, 0xBC1D31u,
+    0xBA50D0u, 0xBC3528u, 0xBA51E2u, 0xBA51A3u,
+    0xC00A20u, 0xB8FE60u, 0xBDB473u,
+    0xC02C3Du,
+    0xB924D0u, 0xB92A80u,
+    {0xFFu, 0x15u, 0x5Du, 0xA2u, 0x5Bu, 0x01u},
+};
+
 constexpr MpGhostProfile kMpGhost27314317 = {
     0x1BA5B40u, 0x1BA5AE0u, 0x11CE430u, 0x1BCF4A0u, 0x1CA04A0u, 0x1A6A620u,
     0x2145E38u, 0x2145E50u, 0x2145E10u,
@@ -184,6 +222,7 @@ using SetGlobalCfgInt32Fn = uint8_t (DT_WIN_ABI *)(void*, int32_t, int32_t);
 using GetCfgValueFn = int32_t (DT_WIN_ABI *)(void*, int32_t, int32_t, intptr_t, int32_t*, void*, size_t*);
 using GetConnInfoFn = uint8_t (DT_WIN_ABI *)(void*, uint32_t, void*);
 
+using DeflateSpanFn = void (DT_WIN_ABI *)(StdVecU8**, const uint8_t*, size_t);
 using DeflateWrapperFn = uint64_t (DT_WIN_ABI *)(StdVecU8**, StdVecU8*, const StdVecU8*);
 using CompressRigidBodyFn = void (DT_WIN_ABI *)(StdVecU8**, const void*);
 
@@ -210,6 +249,7 @@ GetCfgValueFn g_steam_get_cfg_value = nullptr;
 bool g_steam_get_cfg_resolved = false;
 
 DeflateWrapperFn g_deflate_wrapper = nullptr;
+DeflateSpanFn g_deflate_span = nullptr;
 CompressRigidBodyFn g_compress_rigid_body = nullptr;
 
 SerializeVecFn g_stock_serialize_status = nullptr;
@@ -272,7 +312,7 @@ inline bool ensure_vec_append_capacity(StdVecU8* out, size_t add_bytes, size_t m
 }
 
 // Devirtualized SteamConnection::pendingBytes(ch) reading the exact verified queue sums
-// at conn + 0x138 + ch*8 and conn + 0x150 + ch*8 (identical on builds 27140130 & 27184849).
+// at conn + 0x138 + ch*8 and conn + 0x150 + ch*8 (verified on all supported builds).
 inline int64_t read_pending_bytes(void* conn, void* const* vtable, uint8_t ch) {
     if (g_steam_pending_bytes_fn != nullptr && vtable[0x48u / 8u] == g_steam_pending_bytes_fn) {
         const auto* raw = static_cast<const uint8_t*>(conn);
@@ -390,7 +430,7 @@ void DT_WIN_ABI hook_serialize_pkt30(const void* msg, StdVecU8* out) {
 // --- Zero-alloc stack-SoA Ghost Grain (0x0B) serializer ---
 
 void DT_WIN_ABI hook_serialize_ghost_0b(const void* msg_void, StdVecU8* out) {
-    if (!msg_void || !out || !g_deflate_wrapper) {
+    if (!msg_void || !out || (!g_deflate_wrapper && !g_deflate_span)) {
         if (g_stock_serialize_ghost)
             g_stock_serialize_ghost(msg_void, out);
         return;
@@ -422,9 +462,13 @@ void DT_WIN_ABI hook_serialize_ghost_0b(const void* msg_void, StdVecU8* out) {
     uint8_t soa[dt_mp_opt::kGhostSoaMaxBytes];
     const size_t soa_len = dt_mp_opt::transpose_ghost_aos_to_soa(grains_beg, grain_count, soa);
 
-    StdVecU8 soa_vec{soa, soa + soa_len, soa + sizeof(soa)};
     StdVecU8* out_ptr = out;
-    g_deflate_wrapper(&out_ptr, out, &soa_vec);
+    if (g_deflate_span) {
+        g_deflate_span(&out_ptr, soa, soa_len);
+    } else {
+        StdVecU8 soa_vec{soa, soa + soa_len, soa + sizeof(soa)};
+        g_deflate_wrapper(&out_ptr, out, &soa_vec);
+    }
 }
 
 // --- Single-pass cached-F16 Machine-State (0x05) serializer ---
@@ -440,7 +484,9 @@ void DT_WIN_ABI hook_serialize_mach_05(const uint8_t* msg, StdVecU8* out, int32_
     // pre-reserve the output vector and delegate to stock serializer for bit-exact wire framing.
     if (dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27267753
         || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27290801
-        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27314317) {
+        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27314317
+        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27366926
+        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27397682) {
         ensure_vec_append_capacity(out, dt_mp_opt::kMachPkt05ReserveBytes, dt_mp_opt::kMachPkt05ReserveBytes);
         if (g_stock_serialize_mach05)
             g_stock_serialize_mach05(msg, out, full_precision);
@@ -594,12 +640,12 @@ void DT_WIN_ABI hook_update_ghost_backoff(uint8_t* net) {
             continue;
 
         const int32_t lag_ms = *reinterpret_cast<const int32_t*>(peer + 0xA8u);
-        const int32_t cur_backoff = *reinterpret_cast<const int32_t*>(peer + 0x31Cu);
+        const int32_t cur_backoff = *reinterpret_cast<const int32_t*>(peer + dt_mp_opt::g_mp_ctx.net_off.peer_backoff);
         const uint32_t queued = (slot < dt_mp_opt::kMaxPlayers)
                               ? dt_mp_opt::g_mp_state.peer_queued_bytes[slot]
                               : 0u;
         const int32_t next = dt_mp_opt::next_ghost_backoff(cur_backoff, active_peers, lag_ms, queued);
-        *reinterpret_cast<int32_t*>(peer + 0x31Cu) = next;
+        *reinterpret_cast<int32_t*>(peer + dt_mp_opt::g_mp_ctx.net_off.peer_backoff) = next;
     }
 }
 
@@ -634,7 +680,8 @@ void broadcast_impl(uint8_t* net, const StdVecU8* packet, const uint8_t* exclude
 
     const double sim_hz = g_sim_hz ? static_cast<double>(*g_sim_hz) : 60.0;
     const dt_mp_opt::PacketMeta meta =
-        dt_mp_opt::classify_packet(pkt_data, pkt_len, g_p2p_relayable_table, sim_hz);
+        dt_mp_opt::classify_packet(pkt_data, pkt_len, g_p2p_relayable_table, sim_hz,
+                                   dt_mp_opt::g_mp_ctx.net_off.relay_table_size);
 
     const int32_t net_tick_div = *reinterpret_cast<const int32_t*>(net + no.tick_div);
 
@@ -740,7 +787,7 @@ void broadcast_impl(uint8_t* net, const StdVecU8* packet, const uint8_t* exclude
         if (run_ghost_rate_check && meta.is_ghost_batch) {
             if (lane == 2u) {
                 if (meta.has_ghost_tick) {
-                    const int32_t peer_div = *reinterpret_cast<const int32_t*>(peer + 0x31Cu);
+                    const int32_t peer_div = *reinterpret_cast<const int32_t*>(peer + dt_mp_opt::g_mp_ctx.net_off.peer_backoff);
                     const uint32_t stride = static_cast<uint32_t>(peer_div * net_tick_div);
                     if (stride != 0u && (meta.rounded_ghost_tick % stride) != 0u)
                         continue;
@@ -885,7 +932,9 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     if (!api)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27314317) ? kMpGhost27314317
+    const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpGhost27397682
+                            : (g_mp_ctx.build == MpGameBuild::Build27366926) ? kMpGhost27366926
+                            : (g_mp_ctx.build == MpGameBuild::Build27314317) ? kMpGhost27314317
                             : (g_mp_ctx.build == MpGameBuild::Build27290801) ? kMpGhost27290801
                             : (g_mp_ctx.build == MpGameBuild::Build27267753) ? kMpGhost27267753
                             : (g_mp_ctx.build == MpGameBuild::Build27184849) ? kMpGhost27184849
@@ -906,7 +955,11 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     g_iat_set_global_cfg_int32 = static_cast<void* const*>(api->resolve_rva(p.iat_set_global_cfg_int32));
     g_iat_get_conn_info = static_cast<void* const*>(api->resolve_rva(p.iat_get_connection_info));
 
-    g_deflate_wrapper = reinterpret_cast<DeflateWrapperFn>(api->resolve_rva(p.deflate_wrapper));
+    // Public 27366926 and Staging 3 pass a byte span in RDX/R8, replacing the two vector arguments.
+    const bool uses_span = g_mp_ctx.build == MpGameBuild::Build27366926 || g_mp_ctx.build == MpGameBuild::Build27397682;
+    void* deflater = api->resolve_rva(p.deflate_wrapper);
+    g_deflate_span = uses_span ? reinterpret_cast<DeflateSpanFn>(deflater) : nullptr;
+    g_deflate_wrapper = uses_span ? nullptr : reinterpret_cast<DeflateWrapperFn>(deflater);
     g_compress_rigid_body = reinterpret_cast<CompressRigidBodyFn>(api->resolve_rva(p.compress_rigid_body));
     dt_gso_ghost_cap_loop = api->resolve_rva(p.ghost_pkt_cap_loop);
 

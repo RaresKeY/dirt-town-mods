@@ -1,7 +1,7 @@
 /* Dirt Town Multiplayer Terrain Sync & Deflate Pipeline Rework (Worker C).
  *
- * Implements dt_mp_opt::init_mp_terrain_opt(const DtHostApi* api) for Steam builds
- * 27184849 & 27140130 as a freestanding Win64 compilation unit (zero CRT dependencies):
+ * Implements dt_mp_opt::init_mp_terrain_opt(const DtHostApi* api) for supported
+ * Steam builds as a freestanding Win64 compilation unit (zero CRT dependencies):
  *   1. Peer dirty-block eviction cap raised from 32 -> 256 at all 3 peer init sites.
  *   2. Persistent 320 KiB pooled miniz tdefl_compressor slot at write_deflated_payload
  *      (eliminates per-packet 319,352-byte malloc/free churn, 100% RFC-1950 bit-exact).
@@ -75,7 +75,7 @@ namespace dt_mp_opt {
 namespace {
 
 // ---------------------------------------------------------------------------
-// Verified Steam builds 27184849 & 27140130 RVAs
+// Verified Steam build profiles
 // ---------------------------------------------------------------------------
 
 struct MpTerrainProfile {
@@ -139,6 +139,40 @@ constexpr MpTerrainProfile kMpTerrain27267753 = {
     0xAFE3F0u, 0xAFEBD3u, 0xAFED2Cu,
     0xB04B13u, 0xB04BFFu,
     0x105C0u, 0x105C4u,
+    17u, 0x18u, 0x30u, 0x48u, 0x60u,
+};
+
+constexpr MpTerrainProfile kMpTerrain27397682 = {
+    0x1CC2B00u, 0x1CC2A80u,
+    0x192E990u, 0x192EB40u, 0x192ECF0u, 0x192ED80u, 0x192F020u,
+    0x89E600u, 0x8AD140u,
+    0x1BF1980u, 0x1BF1560u, 0x1C78C20u,
+    0xC069F0u, 0xC06FCEu, 0xC102A4u,
+    0x8D1BA2u,
+    0x8E4110u, 0xC11B5Fu, 0xC35F2Du, 0xC55935u,
+    0x8D2120u, 0xC19ECBu, 0x8D54DAu, 0xC4CF0Cu,
+    0x8D1E20u, 0xC1A1E6u, 0x8D544Au,
+    0xC1120Eu, 0xC112A7u, 0xC118DFu, 0xC11902u,
+    0xC12E30u, 0xC13613u, 0xC1376Cu,
+    0xC19913u, 0xC199FFu,
+    0x10050u, 0x10054u,
+    17u, 0x18u, 0x30u, 0x48u, 0x60u,
+};
+
+constexpr MpTerrainProfile kMpTerrain27366926 = {
+    0x1C0E800u, 0x1C0E780u,
+    0x188D550u, 0x188D700u, 0x188D8B0u, 0x188D940u, 0x188DBE0u,
+    0x852AC0u, 0x861600u,
+    0x1B430C0u, 0x1B42CA0u, 0x1BC5F60u,
+    0xB9FD10u, 0xBA02EEu, 0xBA92DCu,
+    0x8869B2u,
+    0x896DD0u, 0xBAAB9Fu, 0xBCF693u, 0xBED835u,
+    0x886F30u, 0xBB2F0Bu, 0x8893DAu, 0xBE4E0Cu,
+    0x886C30u, 0xBB3226u, 0x88934Au,
+    0xBAA24Eu, 0xBAA2E7u, 0xBAA91Fu, 0xBAA942u,
+    0xBABE70u, 0xBAC653u, 0xBAC7ACu,
+    0xBB2953u, 0xBB2A3Fu,
+    0xFF80u, 0xFF84u,
     17u, 0x18u, 0x30u, 0x48u, 0x60u,
 };
 
@@ -966,8 +1000,9 @@ uint8_t DT_WIN_ABI hook_enqueue_whole_block_dedup(
             : 0u;
     }
 
-    auto* terrain_set = reinterpret_cast<StdUnorderedSetU32*>(peer + 0x290u);
-    auto* water_set = reinterpret_cast<StdUnorderedSetU32*>(peer + 0x2C8u);
+    const auto& offsets = g_mp_ctx.net_off;
+    auto* terrain_set = reinterpret_cast<StdUnorderedSetU32*>(peer + offsets.peer_terrain_set);
+    auto* water_set = reinterpret_cast<StdUnorderedSetU32*>(peer + offsets.peer_terrain_set + 0x38u);
 
     // 1. Terrain whole-block already pending supersedes both terrain and water requests.
     if (uset_contains_u32(terrain_set, block_id))
@@ -989,9 +1024,9 @@ uint8_t DT_WIN_ABI hook_enqueue_whole_block_dedup(
             return 0u;
     }
 
-    // 3. O(1) lazy-resynced bitset membership test over active whole-block queue peer+0x130[head..end).
-    auto* queue_vec = reinterpret_cast<StdVecU32*>(peer + 0x130u);
-    const size_t head = *reinterpret_cast<const size_t*>(peer + 0x148u);
+    // 3. O(1) lazy-resynced bitset membership test over active whole-block queue [head..end).
+    auto* queue_vec = reinterpret_cast<StdVecU32*>(peer + offsets.peer_queue);
+    const size_t head = *reinterpret_cast<const size_t*>(peer + offsets.peer_queue + 0x18u);
     PeerWholeBlockBitset* slot = nullptr;
     if (g_whole_block_dedup.queue_contains(
             reinterpret_cast<uintptr_t>(peer),
@@ -1019,7 +1054,7 @@ uint8_t DT_WIN_ABI hook_enqueue_whole_block_dedup(
         slot,
         queue_vec->begin,
         queue_vec->end,
-        *reinterpret_cast<const size_t*>(peer + 0x148u),
+        *reinterpret_cast<const size_t*>(peer + offsets.peer_queue + 0x18u),
         block_id
     );
 
@@ -1051,7 +1086,9 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
     if (!api || !api->patch_bytes || !api->hook_call || !api->hook_jump)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const MpTerrainProfile& p = (g_mp_ctx.build == MpGameBuild::Build27314317) ? kMpTerrain27314317
+    const MpTerrainProfile& p = (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpTerrain27397682
+                              : (g_mp_ctx.build == MpGameBuild::Build27366926) ? kMpTerrain27366926
+                              : (g_mp_ctx.build == MpGameBuild::Build27314317) ? kMpTerrain27314317
                               : (g_mp_ctx.build == MpGameBuild::Build27290801) ? kMpTerrain27290801
                               : (g_mp_ctx.build == MpGameBuild::Build27267753) ? kMpTerrain27267753
                               : (g_mp_ctx.build == MpGameBuild::Build27184849) ? kMpTerrain27184849
@@ -1078,7 +1115,7 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
     reset_mp_terrain_session_caches();
     g_pkt0c_raw_scratch = {nullptr, nullptr, nullptr};
 
-    // 1. Raise peer dirty-block eviction cap (peer + 0x328: 32 -> 256) at all 3 verified init sites.
+    // 1. Raise peer dirty-block eviction cap (32 -> 256) at all 3 verified init sites.
     static constexpr uint8_t kCap32[4] = {0x20u, 0x00u, 0x00u, 0x00u};
     static constexpr uint8_t kCap256[4] = {0x00u, 0x01u, 0x00u, 0x00u};
     const uint32_t kDirtyCapSites[3] = {

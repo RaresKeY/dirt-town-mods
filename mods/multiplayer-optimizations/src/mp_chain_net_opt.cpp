@@ -50,6 +50,30 @@ constexpr MpChainNetProfile kMpChainNet27267753 = {
     8u,
 };
 
+constexpr MpChainNetProfile kMpChainNet27397682 = {
+    0xC2809Bu, 0xC280BBu,
+    0xE34EB1u, 0xE34F20u, 0xE34EC0u,
+    0x16F84u, 0x10B50u, 0xFECu,
+    0x420u, 0x28Cu, 0x294u,
+    {0x85u, 0xC0u, 0xB9u, 0x01u, 0x00u, 0x00u, 0x00u, 0x0Fu, 0x4Eu, 0xC1u, 0x41u, 0x8Bu,
+     0x8Eu, 0x84u, 0x6Fu, 0x01u, 0x00u, 0x29u, 0xD1u, 0x39u, 0xC8u, 0xB8u, 0x00u, 0x00u,
+     0x00u, 0xC0u, 0x0Fu, 0x4Eu, 0xD0u, 0x0Fu, 0x9Fu, 0xC1u},
+    {0x39u, 0x8Bu, 0x8Cu, 0x02u, 0x00u, 0x00u, 0x74u, 0x67u, 0x00u},
+    8u,
+};
+
+constexpr MpChainNetProfile kMpChainNet27366926 = {
+    0xBC20B8u, 0xBC20D8u,
+    0xDC5671u, 0xDC56E0u, 0xDC5680u,
+    0x16D44u, 0x10A90u, 0xFE4u,
+    0x420u, 0x28Cu, 0x294u,
+    {0x85u, 0xC0u, 0xB9u, 0x01u, 0x00u, 0x00u, 0x00u, 0x0Fu, 0x4Eu, 0xC1u, 0x41u, 0x8Bu,
+     0x8Eu, 0x44u, 0x6Du, 0x01u, 0x00u, 0x29u, 0xD1u, 0x39u, 0xC8u, 0xB8u, 0x00u, 0x00u,
+     0x00u, 0xC0u, 0x0Fu, 0x4Eu, 0xD0u, 0x0Fu, 0x9Fu, 0xC1u},
+    {0x39u, 0x8Bu, 0x8Cu, 0x02u, 0x00u, 0x00u, 0x74u, 0x67u, 0x00u},
+    8u,
+};
+
 constexpr MpChainNetProfile kMpChainNet27314317 = {
     0xB661B8u, 0xB661D8u,
     0xD693B1u, 0xD69420u, 0xD693C0u,
@@ -178,6 +202,7 @@ uint8_t DT_WIN_ABI dt_chain_eval_line_pull_gate(
 
 void dt_chain_host_lease_asm();
 void dt_chain_host_lease_27267753_asm();
+void dt_chain_host_lease_27397682_asm();
 void dt_chain_line_pull_owner_asm();
 void dt_chain_line_pull_owner_27267753_asm();
 
@@ -273,13 +298,12 @@ __asm__(
     "  jmp *dt_chain_line_pull_accept(%rip)\n"
     ".seh_endproc\n"
 
-    // Build 27267753 host soft-take lease timeout comparison (32 bytes @ 0xB143B8).
-    // Entry: %r14 = World*, %r12 = Machine*, %eax = stock_timeout_ticks, %edx = lease_tick.
-    // Outputs: %edx = new_lease_tick, %ecx = keep_flag (0/1), %eax = 0xC0000000.
-    ".globl dt_chain_host_lease_27267753_asm\n"
-    ".def dt_chain_host_lease_27267753_asm; .scl 2; .type 32; .endef\n"
-    ".seh_proc dt_chain_host_lease_27267753_asm\n"
-    "dt_chain_host_lease_27267753_asm:\n"
+    // Lease checks use r14 for the world and r12 (or rdi on Staging 3) for the machine.
+    ".macro emit_dt_chain_host_lease symbol, machine\n"
+    ".globl \\symbol\n"
+    ".def \\symbol; .scl 2; .type 32; .endef\n"
+    ".seh_proc \\symbol\n"
+    "\\symbol:\n"
     "  pushq %r8\n"
     "  .seh_pushreg %r8\n"
     "  pushq %r9\n"
@@ -299,7 +323,7 @@ __asm__(
     "  movups %xmm5, 0x70(%rsp)\n"
     "  movl %edx, %r9d\n"
     "  movl %eax, %r8d\n"
-    "  movq %r12, %rdx\n"
+    "  movq \\machine, %rdx\n"
     "  movq %r14, %rcx\n"
     "  call dt_chain_eval_lease_packed\n"
     "  movups 0x70(%rsp), %xmm5\n"
@@ -319,6 +343,9 @@ __asm__(
     "  movl $0xc0000000, %eax\n"
     "  jmp *dt_chain_lease_cont(%rip)\n"
     ".seh_endproc\n"
+    ".endm\n"
+    "emit_dt_chain_host_lease dt_chain_host_lease_27267753_asm, %r12\n"
+    "emit_dt_chain_host_lease dt_chain_host_lease_27397682_asm, %rdi\n"
 
     // Build 27267753 8-byte sender_slot == cur_owner gate in ChainApplyLinePull (@ 0xD21A71).
     // Entry: %rax = World*, %rbx = chain + end*4, %ecx = cur_owner.
@@ -375,10 +402,14 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
 
     g_chain_owner_history.reset();
 
-    const bool uses_staging_abi = g_mp_ctx.build == MpGameBuild::Build27314317
+    const bool uses_staging_abi = g_mp_ctx.build == MpGameBuild::Build27397682
+                               || g_mp_ctx.build == MpGameBuild::Build27366926
+                               || g_mp_ctx.build == MpGameBuild::Build27314317
                                || g_mp_ctx.build == MpGameBuild::Build27290801
                                || g_mp_ctx.build == MpGameBuild::Build27267753;
-    const MpChainNetProfile& p = (g_mp_ctx.build == MpGameBuild::Build27314317) ? kMpChainNet27314317
+    const MpChainNetProfile& p = (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpChainNet27397682
+                               : (g_mp_ctx.build == MpGameBuild::Build27366926) ? kMpChainNet27366926
+                               : (g_mp_ctx.build == MpGameBuild::Build27314317) ? kMpChainNet27314317
                                : (g_mp_ctx.build == MpGameBuild::Build27290801) ? kMpChainNet27290801
                                : uses_staging_abi ? kMpChainNet27267753
                                : (g_mp_ctx.build == MpGameBuild::Build27184849) ? kMpChainNet27184849
@@ -393,7 +424,8 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
         p.host_lease_cmp_site,
         p.exp_host_lease,
         sizeof(p.exp_host_lease),
-        reinterpret_cast<void*>(uses_staging_abi ? &dt_chain_host_lease_27267753_asm : &dt_chain_host_lease_asm),
+        reinterpret_cast<void*>(g_mp_ctx.build == MpGameBuild::Build27397682 ? &dt_chain_host_lease_27397682_asm
+                               : uses_staging_abi ? &dt_chain_host_lease_27267753_asm : &dt_chain_host_lease_asm),
         &cont_unused
     );
     if (rc != DT_MOD_OK) {

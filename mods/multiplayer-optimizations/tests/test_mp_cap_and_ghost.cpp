@@ -264,6 +264,30 @@ void stock_mach05_oracle(
     }
 }
 
+void test_build_layouts_and_relay_bounds() {
+    constexpr auto previous = net_offsets_for(MpGameBuild::Build27314317);
+    constexpr auto current = net_offsets_for(MpGameBuild::Build27366926);
+    constexpr auto staging = net_offsets_for(MpGameBuild::Build27397682);
+    static_assert(previous.peers_begin == 0x1440 && previous.peer_queue == 0x130);
+    static_assert(previous.peer_terrain_set == 0x290 && previous.peer_backoff == 0x31C);
+    static_assert(current.relay_table_size == 0x35 && staging.relay_table_size == 0x3A);
+    static_assert(kStockMaxDispatchOpcode == staging.relay_table_size);
+    for (const auto& offsets : {current, staging}) {
+        assert(offsets.peers_begin == 0x1460 && offsets.peers_end == 0x1468);
+        assert(offsets.tick_div == 0x15B8 && offsets.last_status_tick == 0x1618);
+        assert(offsets.stat_slot_base == 0x1798 && offsets.is_host == 0x1BBC);
+        assert(offsets.peer_queue == 0x140 && offsets.peer_terrain_set == 0x2A0 && offsets.peer_backoff == 0x32C);
+    }
+    for (const auto& offsets : {previous, current, staging}) {
+        std::vector<uint8_t> table(offsets.relay_table_size, 1u);
+        for (unsigned op = 0; op <= 255; ++op) {
+            const uint8_t packet = static_cast<uint8_t>(op);
+            const auto meta = classify_packet(&packet, 1u, table.data(), 60.0, offsets.relay_table_size);
+            assert(meta.p2p_relayable == (op >= 1u && op <= offsets.relay_table_size));
+        }
+    }
+}
+
 void test_fifth_peer_transitions() {
     struct Peer { uint64_t unused; int32_t slot; };
     Peer a{0, 1}, b{0, 2}, c{0, 3}, d{0, -1}, host{0, 0};
@@ -1155,6 +1179,7 @@ void run_microbenchmarks() {
 } // namespace
 
 int main() {
+    test_build_layouts_and_relay_bounds();
     test_fifth_peer_transitions();
     test_16p_tables_and_routing();
     test_16p_hold_pairs_and_steam_ids_readers();

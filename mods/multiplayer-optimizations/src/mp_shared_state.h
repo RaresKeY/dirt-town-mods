@@ -22,6 +22,10 @@
 
 namespace dt_mp_opt {
 
+constexpr char kBuild27397682Sha[] =
+    "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
+constexpr char kBuild27366926Sha[] =
+    "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27314317Sha[] =
     "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] =
@@ -39,6 +43,8 @@ enum class MpGameBuild : uint8_t {
     Build27267753 = 2,
     Build27290801 = 3,
     Build27314317 = 4,
+    Build27366926 = 5,
+    Build27397682 = 6,
 };
 
 constexpr uint32_t kMaxPlayers = 16u;
@@ -46,7 +52,7 @@ constexpr uint32_t kStockMaxPlayers = 8u;
 constexpr uint32_t kMaxExtBeds = 512u;
 
 // Stock-safe out-of-band extension opcodes (>= 0xE0: silently ignored by stock
-// NetRecvDispatch > 0x31 guard and replay reader with zero OOB writes or logs).
+// NetRecvDispatch opcode guard and replay reader with zero OOB writes or logs).
 constexpr uint8_t kExtOpP2pMask16 = 0xF1u;
 constexpr uint8_t kExtOpBedSeq16 = 0xF2u;
 constexpr uint8_t kExtProtoVersion = 1u;
@@ -102,7 +108,6 @@ struct MpSharedState {
     uint32_t ext_bed_count;
 };
 
-#ifndef DT_MP_OPT_HOST_TEST
 struct MpNetOffsets {
     size_t enabled_mask = 0x80u;
     size_t peers_begin = 0x1440u;
@@ -111,8 +116,31 @@ struct MpNetOffsets {
     size_t last_status_tick = 0x15F8u;
     size_t stat_slot_base = 0x1748u;
     size_t is_host = 0x1B6Cu;
+    size_t peer_queue = 0x130u;
+    size_t peer_terrain_set = 0x290u;
+    size_t peer_backoff = 0x31Cu;
+    uint8_t relay_table_size = 0x31u;
 };
 
+constexpr MpNetOffsets net_offsets_for(MpGameBuild build) {
+    switch (build) {
+        case MpGameBuild::Build27397682:
+        case MpGameBuild::Build27366926:
+            return {0x80u, 0x1460u, 0x1468u, 0x15B8u, 0x1618u, 0x1798u, 0x1BBCu,
+                    0x140u, 0x2A0u, 0x32Cu, static_cast<uint8_t>(build == MpGameBuild::Build27397682 ? 0x3Au : 0x35u)};
+        case MpGameBuild::Build27314317:
+        case MpGameBuild::Build27290801:
+        case MpGameBuild::Build27267753:
+            return {0x80u, 0x1440u, 0x1448u, 0x1598u, 0x15F8u, 0x1778u, 0x1B9Cu};
+        case MpGameBuild::Build27140130:
+            return {0x60u, 0x1418u, 0x1420u, 0x1558u, 0x15B0u, 0x1700u, 0x1B24u};
+        case MpGameBuild::Build27184849:
+            return {};
+    }
+    return {};
+}
+
+#ifndef DT_MP_OPT_HOST_TEST
 struct MpRuntimeContext {
     const DtHostApi* api = nullptr;
     uintptr_t game_base = 0;

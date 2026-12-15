@@ -2,16 +2,18 @@
   "schema": 2,
   "id": "multiplayer-optimizations",
   "name": "Dirt Town Multiplayer Optimizations & 16-Player Co-op",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "summary": "Reworked multiplayer networking pipeline and 16-player co-op expansion. Includes stock-safe 16-bit P2P link sync (0xF1), 16-slot bed deposit sequence sync (0xF2), terrain backpressure, pooled compression, adaptive ghost updates, higher send limits, cached connection info, and tow-chain ownership handoff. Requires Core Optimizations, which includes the optional tow-chain solver.",
   "multiplayer": {
     "scope": "all_players",
-    "note": "All players must install this mod for 5–16 player co-op; in standard 2–4 player lobbies it also works host-only or client-side with a stock-safe wire format (live 9–16p Steam sessions still pending full playtest)."
+    "note": "All players need matching Core and Multiplayer packages for 5–16 player co-op. The host or client can use the mod independently in 2–4 player lobbies. Live fifth-player and full-lobby verification is pending."
   },
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
   "supported_steam_builds": [
+    "27397682",
+    "27366926",
     "27314317",
     "27290801",
     "27267753",
@@ -19,6 +21,8 @@
     "27140130"
   ],
   "supported_exe_sha256": [
+    "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef",
+    "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35",
     "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd",
     "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1",
     "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f",

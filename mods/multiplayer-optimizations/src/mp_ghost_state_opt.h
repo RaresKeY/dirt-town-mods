@@ -104,7 +104,8 @@ inline PacketMeta classify_packet(
     const uint8_t* data,
     size_t len,
     const uint8_t* relayable_table,
-    double sim_hz
+    double sim_hz,
+    uint8_t relay_table_size = 0x31u
 ) {
     PacketMeta m{};
     if (!data || len == 0u)
@@ -146,7 +147,7 @@ inline PacketMeta classify_packet(
     }
 
     const uint8_t shifted = static_cast<uint8_t>(t - 1u);
-    if (shifted < 0x31u && relayable_table != nullptr)
+    if (shifted < relay_table_size && relayable_table != nullptr)
         m.p2p_relayable = (relayable_table[shifted] == 1u);
     return m;
 }

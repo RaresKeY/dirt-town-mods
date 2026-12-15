@@ -3,6 +3,8 @@
 
 Maps each EXE as data, calls the DLL's real dt_mod_init through a verifying
 callback host, and executes isolated before/after admission instructions.
+A test compressor checks the ghost serializer's call signature. On Public
+27366926 and Staging 3 the DLL's slot hooks also run on synthetic state.
 No game entry point, game imports, Steam session, or network traffic is used.
 This is not an end-to-end multiplayer qualification.
 """
@@ -91,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
         WINEDLLOVERRIDES="winemenubuilder.exe=d", XDG_RUNTIME_DIR=str(runtime_dir),
     )
     receipts = {
-        "scope": "Actual dt_mod_init callback and isolated machine-code admission guards; not live co-op.",
+        "scope": "Offline DLL initialization, isolated admission guards, ghost compression inputs and current-build slot hooks.",
         "dll": str(dll), "dll_sha256": digest(dll),
         "harness_sha256": digest(harness), "fixtures": [], "cases": [],
         "expected_cases": 4 * len(fixtures), "completed_cases": 0,
