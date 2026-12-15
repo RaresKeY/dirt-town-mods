@@ -83,6 +83,11 @@ BALANCE_READS = {
     "27267753": 0x86F2A1,
     "27184849": 0x7CF830,
 }
+VOICE_WRITERS = {
+    "27140130": 0xA0E2B0, "27184849": 0xA4AC70, "27267753": 0xA8BD70,
+    "27290801": 0xAC5400, "27314317": 0xADD240, "27366926": 0xB317E0,
+    "27397682": 0xB97A60,
+}
 MIX_WRAPPERS = {
     "27397682": (0xBA7863, 0xA0),
     "27366926": (0xB415E3, 0xA0),
@@ -1091,6 +1096,32 @@ def verify_disassembly_struct_contracts(
                         passed.append(label)
                 else:
                     passed.append(label)
+
+    # The starter clears at ignition. Continued playback depends on the target and idle reference.
+    if es_prof:
+        starter = int(es_prof["off_voice_starter"])
+        rpm = int(es_prof["off_voice_rpm"])
+        target = int(es_prof["off_voice_rpm_target"])
+        idle = int(es_prof["off_voice_idle_rpm"])
+        expect_dis(
+            "AudioVoice starter and RPM targets",
+            VOICE_WRITERS[build_id], 0x110,
+            [
+                ("idle reference", rf"vmovlps\s+%xmm0,\s*0x{idle:x}\(%rdx\)"),
+                ("target RPM", rf"vmovss\s+%xmm2,\s*0x{target:x}\(%rdx\)"),
+                ("starter target", rf"vmovss\s+%xmm0,\s*0x{starter:x}\(%rdx\)"),
+                ("cranking state", r"cmpb?\s+\$0x1,\s*%al"),
+                ("running state", r"cmpb?\s+\$0x2,\s*%al"),
+            ],
+        )
+        expect_dis(
+            "SampleEngine starter and RPM smoothing",
+            int(es_prof["sample_engine_target"]), 0x180,
+            [
+                (f"read {name}", rf"vmovss\s+0x{offset:x}\(%r[bd]x\),\s*%xmm\d+")
+                for name, offset in (("rpm", rpm), ("target RPM", target), ("idle reference", idle), ("starter", starter))
+            ] + [("write smoothed RPM", rf"vmovss\s+%xmm\d+,\s*0x{rpm:x}\(%r[bd]x\)")],
+        )
 
     if (staging or build_id == "27184849") and vf_prof and es_prof:
         bal_off = int(vf_prof["off_world_credits"])  # type: ignore[arg-type]

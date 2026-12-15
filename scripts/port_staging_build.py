@@ -2699,6 +2699,12 @@ def check_struct_offset_contracts(
         audit_field("MeshDraw", "vehicle-optimization:kBuild", "off_world_draws", md, 0x560, int(vopt["off_world_draws"]))  # type: ignore[arg-type]
 
     if es:
+        for field in ("off_voice_starter", "off_voice_rpm_target", "off_voice_idle_rpm"):
+            audit_field("AudioVoice::targets", "engine-sounds:kBuild", field,
+                        vpo.VOICE_WRITERS[prev_build], 0x110, int(es[field]))  # type: ignore[arg-type]
+        for field in ("off_voice_rpm", "off_voice_starter", "off_voice_rpm_target", "off_voice_idle_rpm"):
+            audit_field("SampleEngine", "engine-sounds:kBuild", field,
+                        int(es["sample_engine_target"]), 0x180, int(es[field]))  # type: ignore[arg-type]
         if prev_build in vpo.MIX_WRAPPERS:
             mrva, mlen = vpo.MIX_WRAPPERS[prev_build]
             audit_field("AudioManager::MixWrap", "engine-sounds:kBuild", "off_audio_mutex", mrva, mlen, int(es["off_audio_mutex"]))  # type: ignore[arg-type]

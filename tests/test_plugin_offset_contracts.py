@@ -1,4 +1,4 @@
-"""Check the Public audio contract against a synthetic instruction-boundary fixture."""
+"""Exercise current slot profiles and synthetic audio contracts without game files."""
 
 from pathlib import Path
 import shutil
@@ -8,6 +8,24 @@ import unittest
 from unittest.mock import patch
 
 from tests.test_port_staging_build import build_synthetic_pe64, vpo
+
+
+class CurrentProfileTests(unittest.TestCase):
+    def test_native_audit_includes_both_slot_layouts(self):
+        # The three service-only packs have no executable sites of their own.
+        expected = set(vpo.AUDITED_MODS) - {"baja-buggy", "s70-skidsteer", "tx240-trencher"}
+        for build, count in (("27366926", 30), ("27397682", 32)):
+            with self.subTest(build=build):
+                ops, _, errors = vpo.collect_plugin_ops(build)
+                self.assertEqual(errors, [])
+                self.assertEqual({op.mod for op in ops}, expected)
+                patches = [op.detail for op in ops if op.mod == "multiplayer-optimizations"
+                           and op.kind == "patch_bytes"]
+                self.assertEqual(len(patches), count)
+                self.assertIn("kExpV02WelcomeSlot", patches)
+                self.assertIn("kExpV02RosterWarning", patches)
+                for name in ("kExpRequestOwner", "kExpRequestSender"):
+                    self.assertEqual(name in patches, build == "27397682")
 
 
 @unittest.skipUnless(shutil.which("llvm-objdump") or shutil.which("objdump"),
@@ -48,6 +66,39 @@ class PublicAudioContractTests(unittest.TestCase):
             with patch.object(vpo.subprocess, "check_output", side_effect=fixture_disassembly):
                 errors, _ = vpo.verify_disassembly_struct_contracts(pe, "27184849", self.profiles)
         return [error for error in errors if "AudioVoice stereo gain smoothing" in error]
+
+    def test_idle_reference_starter_and_target_are_independent(self):
+        build = "27184849"
+        voice = self.profiles["engine-sounds:kBuild" + build]
+        raw, _ = build_synthetic_pe64(text=b"\xc3")
+        with tempfile.TemporaryDirectory(prefix="dt-voice-") as folder:
+            path = Path(folder) / "fixture.exe"
+            path.write_bytes(raw)
+            pe = vpo.PeImage(path)
+            writer = vpo.VOICE_WRITERS[build]
+            reader = voice["sample_engine_target"]
+            blocks = {
+                writer: ["vmovlps %xmm0, 0x270(%rdx)", "vmovss %xmm2, 0x58(%rdx)",
+                         "vmovss %xmm0, 0xd0(%rdx)", "cmpb $0x1, %al", "cmpb $0x2, %al"],
+                reader: ["vmovss 0x54(%rbx), %xmm1", "vmovss 0x58(%rbx), %xmm2",
+                         "vmovss 0x270(%rbx), %xmm3", "vmovss 0xd0(%rbx), %xmm4",
+                         "vmovss %xmm2, 0x54(%rbx)"],
+            }
+
+            def check(omit):
+                def listing(command, **kwargs):
+                    start = next(int(arg.split("=")[1], 16) for arg in command if arg.startswith("--start-address="))
+                    return "\n".join(line for line in blocks.get(start - pe.image_base, []) if line != omit)
+
+                with patch.object(vpo.subprocess, "check_output", side_effect=listing):
+                    errors, _ = vpo.verify_disassembly_struct_contracts(pe, build, self.profiles)
+                return [error for error in errors if "starter and RPM" in error]
+
+            self.assertEqual(check(None), [])
+            for block in blocks.values():
+                for instruction in block:
+                    with self.subTest(omitted=instruction):
+                        self.assertEqual(len(check(instruction)), 1)
 
     def test_public_gain_reads_start_at_an_instruction_boundary(self):
         self.assertEqual(self.audio_errors(), [])
