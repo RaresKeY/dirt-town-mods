@@ -143,6 +143,12 @@ struct PackEntry {
     uint8_t has_atlas;
 };
 
+enum VehicleInputs : uint8_t {
+    vehicle_standalone = 0,
+    vehicle_companion = 1,
+    vehicle_unavailable = 2,
+};
+
 struct MaterialState {
     uint32_t magic;
     uint32_t initialized;
@@ -153,7 +159,7 @@ struct MaterialState {
     uint8_t has_unified_procedural;
     uint8_t has_unified_atlas;
     QualityScalingMode quality_scaling;
-    uint8_t reserved1;
+    VehicleInputs vehicle_inputs;
     MaterialToggles toggles;
     uint32_t reload_count;
     uint32_t override_hits;
@@ -226,6 +232,7 @@ bool build_dir_shader_path(const char* base_dir, const char* subdir, const char*
                            char* out_path, size_t out_cap);
 bool build_pack_shader_path(const char* game_dir, const char* pack_id, const char* stem,
                             char* out_path, size_t out_cap);
+VehicleInputs select_vehicle_inputs(const char* mod_dir, bool has_companion, FileExistsFn file_exists, void* ctx);
 bool resolve_shader_override(const MaterialState& state, const char* stock_path,
                              char* out_path, size_t out_cap,
                              FileExistsFn file_exists, void* ctx);

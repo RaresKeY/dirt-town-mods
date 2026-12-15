@@ -965,6 +965,16 @@ void resolve_vehicle_opt_service() {
 
 void on_post_init(void*) {
     resolve_vehicle_opt_service();
+    auto& state = g_rt.core;
+    if (!state.has_unified_pbr)
+        return;
+    state.vehicle_inputs = select_vehicle_inputs(state.mod_dir, g_vehicle_opt_svc != nullptr, win_file_exists, nullptr);
+    if (state.vehicle_inputs == vehicle_unavailable)
+        log_msg(DT_LOG_WARN, "Vehicle shader set incomplete, keeping stock vehicles");
+    else
+        log_msg(DT_LOG_INFO, state.vehicle_inputs == vehicle_companion
+            ? "Vehicle vertex inputs supplied by Vehicle Optimization"
+            : "Vehicle vertex shaders using stock input layouts");
 }
 
 void ensure_bypass_texture(void* device, GpuAtlasRuntime& atlas) {
@@ -1429,6 +1439,7 @@ void scan_packs_and_load_config(RuntimeState& rt) {
             && win_file_exists(probe_path, nullptr);
 
         rt.core.has_unified_pbr = unified_pbr_count > 0 ? 1u : 0u;
+        rt.core.vehicle_inputs = select_vehicle_inputs(rt.core.mod_dir, false, win_file_exists, nullptr);
         rt.core.has_unified_procedural = unified_proc_count > 0 ? 1u : 0u;
         rt.core.has_unified_atlas = has_atlas ? 1u : 0u;
     }

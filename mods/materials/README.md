@@ -1,6 +1,6 @@
 # Dirt Town Materials & Shaders
 
-All-in-one visual overhaul plugin and shader pack (`materials.dll` + 32 1K PBR shaders (30 on Legacy) + 7 pure-HLSL procedural ground shaders + 20-layer 1K GPU PBR atlas `materials.dtmat`) for **Dirt Town** (Steam Builds `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849` and `27140130`). Loaded by the Dirt Town Native Mod Loader (`version.dll`, ABI v1).
+All-in-one visual overhaul plugin and shader pack (`materials.dll` + 32 1K PBR shaders (30 on Legacy) + 2 stock-input vehicle vertex variants + 7 pure-HLSL procedural ground shaders + 20-layer 1K GPU PBR atlas `materials.dtmat`) for **Dirt Town** (Steam Builds `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849` and `27140130`). Loaded by the Dirt Town Native Mod Loader (`version.dll`, ABI v1).
 
 ## What's Included in One Mod
 
@@ -22,8 +22,10 @@ Settings persist automatically to `<game_dir>/dt_materials.toml` and `settings.t
 
 ## Clean-Room & AI Media Disclosure
 
-- **Zero stock shader redistribution**: All modified DXIL shaders are distributed as verified `DTDP0001` bit-shifted delta patches (`patches/*.dxilpatch` and `patches_procedural/*.dxilpatch`) and reconstructed locally against your own Steam installation. Stock `shaders/*.dxil` files on disk are never overwritten.
+- **Zero stock shader redistribution**: All modified DXIL shaders are distributed as verified `DTDP0001` bit-shifted delta patches (`patches/*.dxilpatch`, `clean_patches/*.dxilpatch` and `patches_procedural/*.dxilpatch`) and reconstructed locally against your own Steam installation. Stock `shaders/*.dxil` files on disk are never overwritten.
 - **AI-assisted 1K texture tiles**: The 20-layer 1024×1024 `materials.dtmat` GPU PBR atlas uses AI-assisted seamless texture tiles baked into mipmapped albedo+height and tangent-normal+roughness+metallic arrays. The 7 procedural ground/soil shaders under `patches_procedural/` are 100% hand-authored HLSL math with zero AI-generated media.
+
+Standalone installations use the stock vertex layout for vehicle meshes and parts. The same vehicle material shaders still run. With Vehicle Optimization enabled, Materials automatically selects its companion UV and tangent inputs for baked bevels. Reinstall the entire pack when upgrading so the loader can reconstruct both variants from `clean_patches/`.
 
 ## Building From Source
 

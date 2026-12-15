@@ -8,7 +8,25 @@ stock digest, including the grass vertex and three terrain fragment shaders.
 
 ## Scope
 
-Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `materials.dll` + 32 PBR shaders (30 on Legacy) + 7 pure-HLSL procedural ground `.dxilpatch` deltas + single shared 20-layer 1K `materials.dtmat`) targeting Dirt Town on Staging builds `27397682`, `27314317`, `27290801`, and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`.
+Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `materials.dll` + 32 PBR shaders (30 on Legacy) + 2 stock-input vertex variants + 7 pure-HLSL procedural ground `.dxilpatch` deltas + single shared 20-layer 1K `materials.dtmat`) targeting Dirt Town on Staging builds `27397682`, `27314317`, `27290801`, and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`.
+
+## Vertex layouts and grass coverage
+
+The installer reconstructs `clean_patches/` into `shaders_clean/` for the
+standalone `mesh_vs` and `part_vs` variants. Their vertex inputs must match
+the stock shaders byte for byte. Their output signatures match the companion
+variants so the same PBR fragment shaders run with neutral baked data.
+After plugin initialization, Materials uses the extended inputs only when
+the Vehicle Optimization service is available. If either selected vertex
+shader or either shared `skin_vs` and `tube_vs` variant is absent, the
+vehicle group stays stock. Other categories remain available.
+
+On builds from `27267753` through `27397682`, `grass_fs` must shade and clip
+blades before the interaction grid bounds check. The in-grid and out-of-grid
+paths both receive the shaded color, preserving the game's interaction tint,
+decal color, normals and depth. This applies to Materials, Heavy and Visual
+Overhaul, including the latter's tileable grass mode without blade clipping.
+The earlier two builds retain a separate sky-fog output.
 
 ## Clean-Room Distribution Boundary
 

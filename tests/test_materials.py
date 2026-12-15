@@ -389,6 +389,42 @@ class TestMaterialsPipeline(unittest.TestCase):
             self.assertFalse((game_dir / "mods/materials").exists())
             self.assertFalse((game_dir / "dt_materials.toml").exists())
 
+    def test_standalone_vehicle_patches_require_stock_inputs_and_companion_outputs(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("dt_materials_build", ROOT / "mods/materials/build.py")
+        assert spec and spec.loader
+        build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build)
+
+        def shader(inputs, outputs):
+            return (struct.pack("<4s16x5I", b"DXBC", 1, 72, 2, 40, 56)
+                    + struct.pack("<4sI8s4sI8s", b"ISG1", 8, inputs, b"OSG1", 8, outputs))
+
+        with tempfile.TemporaryDirectory() as td:
+            stock, clean, pbr, out = (Path(td) / part for part in ("stock", "shaders_clean", "shaders", "out"))
+            for folder in (stock, clean, pbr):
+                folder.mkdir()
+            for name in ("mesh_vs.dxil", "part_vs.dxil"):
+                (stock / name).write_bytes(shader(b"stock", b"plain"))
+                (pbr / name).write_bytes(shader(b"extended", b"bake"))
+                (clean / name).write_bytes(shader(b"stock", b"bake"))
+            patches = build.build_clean_patches(stock, clean, out)
+            self.assertEqual([p.stem for p in patches], ["mesh_vs", "part_vs"])
+            for p in patches:
+                name = p.with_suffix(".dxil").name
+                target = dxilpatch.apply_dxil_patch((stock / name).read_bytes(), p.read_bytes())
+                self.assertEqual(target, (clean / name).read_bytes())
+            part = clean / "part_vs.dxil"
+            for bad, reason in ((shader(b"extended", b"bake"), "stock vertex inputs"),
+                                (shader(b"stock", b"plain"), "PBR vertex outputs"),
+                                (part.read_bytes()[:-1], "invalid ISG1")):
+                part.write_bytes(bad)
+                with self.assertRaisesRegex(ValueError, reason):
+                    build.build_clean_patches(stock, clean, out)
+            part.unlink()
+            with self.assertRaisesRegex(ValueError, "mesh_vs and part_vs"):
+                build.build_clean_patches(stock, clean, out)
+
     def test_material_build_py_validates_dtmat_v1_and_v2_bc7(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("dt_materials_build", ROOT / "mods/materials/build.py")

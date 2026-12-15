@@ -1148,6 +1148,19 @@ bool build_pack_shader_path(const char* game_dir, const char* pack_id, const cha
     return true;
 }
 
+VehicleInputs select_vehicle_inputs(const char* mod_dir, bool has_companion, FileExistsFn file_exists, void* ctx) {
+    // All four vertex shaders share the mesh fragment interface. Keep the set together on partial installs.
+    const char* primary = has_companion ? "shaders" : "shaders_clean";
+    char path[kMaxPathLen];
+    const char* stems[] = {"mesh_vs", "part_vs", "skin_vs", "tube_vs"};
+    for (size_t i = 0; i < 4; ++i) {
+        if (!file_exists || !build_dir_shader_path(mod_dir, i < 2 ? primary : "shaders", stems[i], path, sizeof(path))
+            || !file_exists(path, ctx))
+            return vehicle_unavailable;
+    }
+    return has_companion ? vehicle_companion : vehicle_standalone;
+}
+
 bool resolve_shader_override(const MaterialState& state, const char* stock_path,
                              char* out_path, size_t out_cap,
                              FileExistsFn file_exists, void* ctx) {
@@ -1158,7 +1171,7 @@ bool resolve_shader_override(const MaterialState& state, const char* stock_path,
     if (!extract_shader_stem(stock_path, stem, sizeof(stem)))
         return false;
 
-    // 1. Unified per-category toggle routing from this mod's own shaders/ and shaders_procedural/.
+    // 1. Unified per-category overrides, including stock-input vehicle vertex shaders.
     //    Disabled unified categories (mode_off) and unmatched/missing stems fall through cleanly
     //    to any active external third-party shader pack below.
     if (state.mod_dir[0] != '\0' && (state.has_unified_pbr || state.has_unified_procedural)) {
@@ -1166,7 +1179,15 @@ bool resolve_shader_override(const MaterialState& state, const char* stock_path,
         if (cat != scat_none) {
             const ShaderMode mode = mode_for_category(state.toggles, cat);
             if (mode == mode_pbr && state.has_unified_pbr) {
-                if (build_dir_shader_path(state.mod_dir, "shaders", stem, out_path, out_cap)
+                const char* subdir = "shaders";
+                if (cat == scat_vehicles) {
+                    if (state.vehicle_inputs == vehicle_unavailable)
+                        return false;
+                    if (state.vehicle_inputs == vehicle_standalone
+                        && (str_eq_ci(stem, "mesh_vs") || str_eq_ci(stem, "part_vs")))
+                        subdir = "shaders_clean";
+                }
+                if (build_dir_shader_path(state.mod_dir, subdir, stem, out_path, out_cap)
                     && file_exists(out_path, ctx))
                     return true;
             } else if (mode == mode_procedural && state.has_unified_procedural) {

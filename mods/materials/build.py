@@ -146,6 +146,34 @@ def build_shader_pack(stock_shaders_dir: Path, pack_dir: Path, out_dir: Path) ->
     return written, atlas
 
 
+def _signature(shader: Path, tag: bytes) -> bytes:
+    raw = shader.read_bytes()
+    if len(raw) >= 32 and raw[:4] == b"DXBC":
+        size, count = struct.unpack_from("<II", raw, 24)
+        if size == len(raw) and 32 + 4 * count <= size:
+            for (offset,) in struct.iter_unpack("<I", raw[32:32 + 4 * count]):
+                if offset + 8 <= size and raw[offset:offset + 4] == tag:
+                    length, = struct.unpack_from("<I", raw, offset + 4)
+                    if 8 <= length <= size - offset - 8:
+                        return raw[offset + 8:offset + 8 + length]
+    raise ValueError(f"Missing or invalid {tag.decode()} signature in {shader.name}")
+
+
+def build_clean_patches(stock_shaders_dir: Path, clean_shaders_dir: Path, out_dir: Path) -> list[Path]:
+    """Encode the two PBR vehicle vertex variants that use only stock vertex inputs."""
+    if {p.stem for p in clean_shaders_dir.glob("*.dxil")} != {"mesh_vs", "part_vs"}:
+        raise ValueError("Materials needs stock-input mesh_vs and part_vs in shaders_clean/")
+    for name in ("mesh_vs.dxil", "part_vs.dxil"):
+        clean = clean_shaders_dir / name
+        stock = stock_shaders_dir / name
+        companion = clean_shaders_dir.parent / "shaders" / name
+        if _signature(clean, b"ISG1") != _signature(stock, b"ISG1"):
+            raise ValueError(f"{name} must use the stock vertex inputs without Vehicle Optimization")
+        if _signature(clean, b"OSG1") != _signature(companion, b"OSG1"):
+            raise ValueError(f"{name} must match the PBR vertex outputs")
+    return _encode_shader_dir(stock_shaders_dir, clean_shaders_dir, out_dir)
+
+
 def build_procedural_patches(stock_shaders_dir: Path, proc_shaders_dir: Path, out_dir: Path) -> list[Path]:
     return _encode_shader_dir(stock_shaders_dir, proc_shaders_dir, out_dir)
 
@@ -155,6 +183,8 @@ def main() -> int:
     parser.add_argument("--out", type=Path, help="Output path for materials.dll")
     parser.add_argument("--stock-shaders", type=Path, help="Stock Dirt Town shaders/ directory")
     parser.add_argument("--target-pack", type=Path, help="Compiled PBR pack dir containing shaders/ and materials.dtmat")
+    parser.add_argument("--clean-shaders", type=Path, help="Stock-input vehicle vertex shaders/ directory")
+    parser.add_argument("--clean-out", type=Path, help="Output directory for stock-input vehicle .dxilpatch files")
     parser.add_argument("--procedural-shaders", type=Path, help="Compiled procedural shaders/ directory")
     parser.add_argument("--patches-out", type=Path, help="Output directory for PBR .dxilpatch files")
     parser.add_argument("--procedural-out", type=Path, help="Output directory for procedural .dxilpatch files")
@@ -165,6 +195,9 @@ def main() -> int:
     if args.stock_shaders and args.target_pack and args.patches_out:
         patches, atlas = build_shader_pack(args.stock_shaders, args.target_pack, args.patches_out)
         print(f"Encoded {len(patches)} PBR .dxilpatch files (atlas={atlas.stat().st_size} bytes)")
+    if args.stock_shaders and args.clean_shaders and args.clean_out:
+        clean = build_clean_patches(args.stock_shaders, args.clean_shaders, args.clean_out)
+        print(f"Encoded {len(clean)} stock-input vehicle vertex patches")
     if args.stock_shaders and args.procedural_shaders and args.procedural_out:
         proc = build_procedural_patches(args.stock_shaders, args.procedural_shaders, args.procedural_out)
         print(f"Encoded {len(proc)} procedural .dxilpatch files")

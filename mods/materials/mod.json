@@ -36,6 +36,7 @@
   },
   "shader_pack": {
     "patches_dir": "patches",
+    "clean_patches_dir": "clean_patches",
     "procedural_patches_dir": "patches_procedural",
     "atlas": "materials.dtmat",
     "priority": 100

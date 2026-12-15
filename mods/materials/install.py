@@ -182,6 +182,10 @@ def install(game_dir: Path) -> None:
 
     dst = game_dir / "mods" / MOD_ID
     stock_shaders = game_dir / "shaders"
+    clean = HERE / "clean_patches"
+    if {p.stem for p in clean.glob("*.dxilpatch")} != {"mesh_vs", "part_vs"}:
+        raise ValueError("Materials needs both stock-input vehicle vertex patches in clean_patches/")
+    n_clean = reconstruct_dir(clean, stock_shaders, dst / "shaders_clean", build_id)
     n_pbr = 0
     if (HERE / "patches").is_dir() and any((HERE / "patches").glob("*.dxilpatch")):
         n_pbr = reconstruct_dir(HERE / "patches", stock_shaders, dst / "shaders", build_id)
@@ -203,7 +207,7 @@ def install(game_dir: Path) -> None:
         dst_atlas.unlink()
 
     atlas_note = " + 1K atlas" if has_atlas else ""
-    print(f"Installed {MOD_ID} (build {build_id}, {n_pbr} PBR + {n_proc} procedural shaders{atlas_note}) -> {dst}")
+    print(f"Installed {MOD_ID} (build {build_id}, {n_pbr} PBR + {n_clean} stock-input vehicle + {n_proc} procedural shaders{atlas_note}) -> {dst}")
     if not (game_dir / "version.dll").is_file():
         print("Note: Install Dirt Town Native Mod Loader (version.dll) into the game folder to activate plugins.")
 
@@ -227,6 +231,7 @@ def status(game_dir: Path) -> None:
     bid = KNOWN_EXE_SHAS.get(sha256_file(exe))
     dst = game_dir / "mods" / MOD_ID
     pbr_count = len(list((dst / "shaders").glob("*.dxil"))) if (dst / "shaders").is_dir() else 0
+    clean_count = len(list((dst / "shaders_clean").glob("*.dxil")))
     proc_count = len(list((dst / "shaders_procedural").glob("*.dxil"))) if (dst / "shaders_procedural").is_dir() else 0
     atlas_state = "not present"
     atlas_path = dst / "materials.dtmat"
@@ -241,7 +246,7 @@ def status(game_dir: Path) -> None:
     print(f"dirttown.exe    : {'stock build ' + bid if bid else 'other build'}")
     print(f"Runtime host    : {'version.dll present' if (game_dir / 'version.dll').is_file() else 'missing (install Native Mod Loader)'}")
     print(f"Materials plugin: {'installed' if (dst / DLL_NAME).is_file() else 'not installed'}")
-    print(f"Reconstructed   : {pbr_count} PBR, {proc_count} procedural shaders")
+    print(f"Reconstructed   : {pbr_count} PBR, {clean_count} stock-input vehicle, {proc_count} procedural shaders")
     print(f"GPU atlas       : {atlas_state}")
 
 

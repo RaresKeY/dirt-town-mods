@@ -54,6 +54,46 @@ void test_painted_glass_classification() {
     EXPECT_EQ(classify_shader_stem("sky_fs"), scat_none);
 }
 
+void test_vehicle_vertex_layout_selection() {
+    MaterialState st{};
+    reset_state(st);
+    str_copy(st.mod_dir, sizeof(st.mod_dir), "materials");
+    st.has_unified_pbr = 1u;
+    const char* paths[] = {
+        "materials/shaders/mesh_vs.dxil", "materials/shaders/part_vs.dxil",
+        "materials/shaders/skin_vs.dxil", "materials/shaders/tube_vs.dxil",
+        "materials/shaders/mesh_glass_paint_over_fs.dxil", "materials/shaders/tree_fs.dxil",
+        "materials/shaders_clean/mesh_vs.dxil", "materials/shaders_clean/part_vs.dxil",
+    };
+    AllowList files{paths, sizeof(paths) / sizeof(paths[0])};
+    char out[kMaxPathLen];
+    auto resolves = [&](const char* path, const char* expected) {
+        const bool ok = resolve_shader_override(st, path, out, sizeof(out), list_exists, &files);
+        EXPECT_TRUE(expected ? ok && str_eq(out, expected) : !ok && out[0] == '\0');
+    };
+    st.vehicle_inputs = select_vehicle_inputs(st.mod_dir, false, list_exists, &files);
+    EXPECT_EQ(st.vehicle_inputs, vehicle_standalone);
+    resolves("shaders/mesh_vs.dxil", paths[6]);
+    resolves("shaders/part_vs.dxil", paths[7]);
+    resolves("shaders/skin_vs.dxil", paths[2]);
+    resolves("shaders/tube_vs.dxil", paths[3]);
+    resolves("shaders/mesh_glass_paint_over_fs.dxil", paths[4]);
+    st.toggles.vehicles = mode_off;
+    resolves("shaders/mesh_vs.dxil", nullptr);
+    st.toggles.vehicles = mode_pbr;
+    --files.count;
+    st.vehicle_inputs = select_vehicle_inputs(st.mod_dir, false, list_exists, &files);
+    EXPECT_EQ(st.vehicle_inputs, vehicle_unavailable);
+    resolves("shaders/mesh_vs.dxil", nullptr);
+    resolves("shaders/mesh_glass_paint_over_fs.dxil", nullptr);
+    resolves("shaders/tree_fs.dxil", paths[5]);
+    st.vehicle_inputs = select_vehicle_inputs(st.mod_dir, true, list_exists, &files);
+    EXPECT_EQ(st.vehicle_inputs, vehicle_companion);
+    resolves("shaders/mesh_vs.dxil", paths[0]);
+    resolves("shaders/part_vs.dxil", paths[1]);
+    resolves("shaders/mesh_glass_paint_over_fs.dxil", paths[4]);
+}
+
 void test_external_pack_fallthrough_and_atlas() {
     MaterialState st{};
     reset_state(st);
@@ -308,6 +348,7 @@ void test_psv0_resource_parser() {
 
 int main() {
     test_painted_glass_classification();
+    test_vehicle_vertex_layout_selection();
     test_external_pack_fallthrough_and_atlas();
     test_utf8_wide_roundtrip();
     test_quality_scaling_and_material_params();
