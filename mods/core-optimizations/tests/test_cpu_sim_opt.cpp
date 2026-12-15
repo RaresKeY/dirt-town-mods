@@ -542,10 +542,12 @@ void test_model_part_cache() {
     CHECK(cache.lookup(&fake_model, beg1, end1, kLitChassis) == 0);
     CHECK(cache.lookup(&fake_model, beg1, end1, kLitBoom) == 1);
     CHECK(cache.lookup(&fake_model, beg1, end1, kLitStick) == 2);
-    CHECK(cache.lookup(&fake_model, beg1, end1, kLitBucket) == 3);
     CHECK(cache.lookup(&fake_model, beg1, end1, kLitWheel) == 4);
     CHECK(cache.lookup(&fake_model, beg1, end1, kLitMissing) == -1);
+    // Prime the measured key last. Any other positive lookup can evict it in this direct map.
+    CHECK(cache.lookup(&fake_model, beg1, end1, kLitBucket) == 3);
     const uint64_t misses_after_prime = cache.misses;
+    CHECK(misses_after_prime == 6u);
     for (int i = 0; i < 10; ++i) {
         CHECK(cache.lookup(&fake_model, beg1, end1, kLitBucket) == 3);
     }
@@ -601,6 +603,42 @@ void test_model_part_cache() {
     CHECK(cache.lookup(&fake_model, beg1, beg1, nullptr) == -1);
 
     std::printf("[PASS] test_model_part_cache\n");
+}
+
+void test_model_part_cache_collision() {
+    // More distinct suffixes than slots guarantee a collision for any address layout.
+    int model = 0;
+    char arena[kModelPartCacheSlots + 2]{};
+    std::memset(arena, 'x', sizeof(arena) - 1);
+    const char* seen[kModelPartCacheSlots]{};
+    const char* first = nullptr;
+    const char* second = nullptr;
+    for (size_t i = 0; i <= kModelPartCacheSlots; ++i) {
+        const char* name = arena + i;
+        const uint32_t slot = ModelPartCache::slot_index(&model, name);
+        CHECK(slot < kModelPartCacheSlots);
+        if (seen[slot]) {
+            first = seen[slot];
+            second = name;
+            break;
+        }
+        seen[slot] = name;
+    }
+    CHECK(first && second);
+    const ModelPartEntry parts[] = {
+        {first, std::strlen(first), {}},
+        {second, std::strlen(second), {}},
+    };
+    ModelPartCache cache;
+    cache.reset(reinterpret_cast<uintptr_t>(arena), sizeof(arena));
+    CHECK(cache.lookup(&model, parts, parts + 2, first) == 0);
+    CHECK(cache.lookup(&model, parts, parts + 2, second) == 1);
+    CHECK(cache.lookup(&model, parts, parts + 2, second) == 1);
+    CHECK(cache.misses == 2u && cache.hits == 1u);
+    CHECK(cache.lookup(&model, parts, parts + 2, first) == 0);
+    CHECK(cache.lookup(&model, parts, parts + 2, first) == 0);
+    CHECK(cache.misses == 3u && cache.hits == 2u);
+    std::printf("[PASS] test_model_part_cache_collision\n");
 }
 
 // ============================================================================
@@ -888,6 +926,7 @@ int main() {
     test_shadow_edit_index_oracle();
     test_soil_stencil_cache();
     test_model_part_cache();
+    test_model_part_cache_collision();
     test_save_reserve();
     run_benchmarks();
     std::printf("\nAll cpu_sim_opt tests passed.\n");
