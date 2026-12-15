@@ -2676,7 +2676,7 @@ def check_struct_offset_contracts(
             audit_field("GrainSystem::waitReadback", "kGrainGpu", lbl, wr, 0x400, val)
 
     if cap:
-        audit_field("RebuildRosterTrees", "kMpCap", "off_world_local_slot", int(cap["rebuild_roster_trees"]), 0x350, int(cap["off_world_local_slot"]))  # type: ignore[arg-type]
+        audit_field("RebuildRosterTrees", "kMpCap", "off_world_local_slot", int(cap["rebuild_roster_trees"]), vpo.roster_window(prev_build), int(cap["off_world_local_slot"]))  # type: ignore[arg-type]
 
     if ghost:
         spb = int(ghost["steam_pending_bytes_fn"])  # type: ignore[arg-type]
@@ -2685,15 +2685,13 @@ def check_struct_offset_contracts(
 
     if out:
         audit_field("runFullscreenPass", "outlines:kBuild", "off_is_mirror_pass", int(out["outline_call_target"]), 0x260, int(out["off_is_mirror_pass"]))  # type: ignore[arg-type]
-        post_starts = {"27290801": 0xBD3730, "27267753": 0xB997B0, "27184849": 0xC11570, "27140130": 0xBCBC90}
-        if prev_build in post_starts:
+        if prev_build in vpo.POST_CHAIN_STARTS:
             for fld in ("off_lit_tex", "off_nd_tex", "off_outlined_tex", "off_point_sampler"):
-                audit_field("PostChain", "outlines:kBuild", fld, post_starts[prev_build], 0xB0, int(out[fld]))  # type: ignore[arg-type]
+                audit_field("PostChain", "outlines:kBuild", fld, vpo.POST_CHAIN_STARTS[prev_build], 0xB0, int(out[fld]))  # type: ignore[arg-type]
 
     if qh:
-        vol_sliders = {"27290801": 0x1264520, "27267753": 0x1222160, "27184849": 0x12D9184, "27140130": 0x1266D60}
-        if prev_build in vol_sliders:
-            audit_field("SoundUI::volume", "qh400-helicopter:kBuild", "off_settings_volume", vol_sliders[prev_build], 0x68, int(qh["off_settings_volume"]))  # type: ignore[arg-type]
+        if prev_build in vpo.VOLUME_SLIDERS:
+            audit_field("SoundUI::volume", "qh400-helicopter:kBuild", "off_settings_volume", vpo.VOLUME_SLIDERS[prev_build], 0x68, int(qh["off_settings_volume"]))  # type: ignore[arg-type]
 
     if vopt:
         md = int(vopt["mesh_draw_target"])  # type: ignore[arg-type]
@@ -2701,16 +2699,13 @@ def check_struct_offset_contracts(
         audit_field("MeshDraw", "vehicle-optimization:kBuild", "off_world_draws", md, 0x560, int(vopt["off_world_draws"]))  # type: ignore[arg-type]
 
     if es:
-        mix_wraps = {"27290801": (0xAD51E3, 0xA0), "27267753": (0xA9BB33, 0xA0), "27184849": (0xA5C020, 0x80)}
-        if prev_build in mix_wraps:
-            mrva, mlen = mix_wraps[prev_build]
+        if prev_build in vpo.MIX_WRAPPERS:
+            mrva, mlen = vpo.MIX_WRAPPERS[prev_build]
             audit_field("AudioManager::MixWrap", "engine-sounds:kBuild", "off_audio_mutex", mrva, mlen, int(es["off_audio_mutex"]))  # type: ignore[arg-type]
-        muted_rvas = {"27290801": 0xAD0CC0, "27267753": 0xA97610, "27184849": 0xA59000}
-        if prev_build in muted_rvas:
-            audit_field("AudioManager::MixBlock", "engine-sounds:kBuild", "off_audio_muted", muted_rvas[prev_build], 0x30, int(es["off_audio_muted"]))  # type: ignore[arg-type]
-        voice_rvas = {"27290801": (0xAD2A6D, 0x68), "27267753": (0xA993BD, 0x68), "27184849": (0xA5A2D8, 0x48)}
-        if prev_build in voice_rvas:
-            vrva, vlen = voice_rvas[prev_build]
+        if prev_build in vpo.MUTED_READS:
+            audit_field("AudioManager::MixBlock", "engine-sounds:kBuild", "off_audio_muted", vpo.MUTED_READS[prev_build], 0x30, int(es["off_audio_muted"]))  # type: ignore[arg-type]
+        if prev_build in vpo.VOICE_SMOOTHING:
+            vrva, vlen = vpo.VOICE_SMOOTHING[prev_build]
             audit_field("AudioVoice::smooth", "engine-sounds:kBuild", "off_voice_aim_l", vrva, vlen, int(es["off_voice_aim_l"]))  # type: ignore[arg-type]
             audit_field("AudioVoice::smooth", "engine-sounds:kBuild", "off_voice_aim_r", vrva, vlen, int(es["off_voice_aim_r"]))  # type: ignore[arg-type]
             audit_field("AudioVoice::smooth", "engine-sounds:kBuild", "voice_stride", vrva, vlen, int(es["voice_stride"]), is_immediate=True)  # type: ignore[arg-type]
@@ -2718,11 +2713,10 @@ def check_struct_offset_contracts(
     if vf:
         audit_field("World::computeSiteSignature", "vehicle-framework:kBuild", "off_world_site_dir", int(vf["world_compute_site_sig"]), 0x30, int(vf["off_world_site_dir"]))  # type: ignore[arg-type]
         audit_field("AvatarWorldStep", "vehicle-framework:kBuild", "off_avatar_anim_timer", int(vf["avatar_world_step_target"]), 0x320, int(vf["off_avatar_anim_timer"]))  # type: ignore[arg-type]
-        bal_rvas = {"27290801": 0x8A6839, "27267753": 0x86F2A1, "27184849": 0x7CF830}
-        if prev_build in bal_rvas:
-            audit_field("World::balance", "vehicle-framework:kBuild", "off_world_credits", bal_rvas[prev_build], 0x28, int(vf["off_world_credits"]))  # type: ignore[arg-type]
+        if prev_build in vpo.BALANCE_READS:
+            audit_field("World::balance", "vehicle-framework:kBuild", "off_world_credits", vpo.BALANCE_READS[prev_build], 0x28, int(vf["off_world_credits"]))  # type: ignore[arg-type]
         if "grain_set_tools_site" in vf:
-            audit_field("World::step(setTools)", "vehicle-framework:kBuild", "off_world_grains", int(vf["grain_set_tools_site"]), 0x2C, int(vf["off_world_grains"]), anchor_offset=-0x24, is_site=True)  # type: ignore[arg-type]
+            audit_field("World::step(setTools)", "vehicle-framework:kBuild", "off_world_grains", int(vf["grain_set_tools_site"]), 0x2C, int(vf["off_world_grains"]), anchor_offset=-vpo.SET_TOOLS_BACKTRACK.get(prev_build, 0x24), is_site=True)  # type: ignore[arg-type]
         if gpu and "call_wait_readback_a" in gpu and "off_world_tool_forces" in vf:
             cwa = int(gpu["call_wait_readback_a"])  # type: ignore[arg-type]
             audit_field("World::harvestGrains", "vehicle-framework:kBuild", "off_world_tool_forces", cwa, 0xC0, int(vf["off_world_tool_forces"]), anchor_offset=-0x76, is_site=True)  # type: ignore[arg-type]
@@ -2736,13 +2730,13 @@ def check_struct_offset_contracts(
             audit_field("World::wakeTreeOnRoots", "vehicle-framework:kBuild", "off_world_trees", wtr, 0x110, int(vf["off_world_trees"]))  # type: ignore[arg-type]
             audit_field("World::wakeTreeOnRoots", "vehicle-framework:kBuild", "off_world_species", wtr, 0x110, int(vf["off_world_species"]))  # type: ignore[arg-type]
         if "off_world_machine_active" in vf:
-            audit_field("AvatarPosePrep", "vehicle-framework:kBuild", "off_world_machine_active", int(vf["avatar_pose_prep_target"]), 0x5400, int(vf["off_world_machine_active"]))  # type: ignore[arg-type]
+            audit_field("AvatarPosePrep", "vehicle-framework:kBuild", "off_world_machine_active", int(vf["avatar_pose_prep_target"]), vpo.pose_window(prev_build), int(vf["off_world_machine_active"]))  # type: ignore[arg-type]
         if "world_sample_grade_area" in vf:
             sga = int(vf["world_sample_grade_area"])  # type: ignore[arg-type]
             for fld in ("off_world_grade_surfaces", "off_world_grade_cfg", "off_world_on_grade_tol"):
                 audit_field("World::sampleGradeArea", "vehicle-framework:kBuild", fld, sga, 0x460, int(vf[fld]))  # type: ignore[arg-type]
-        if prev_build in ("27267753", "27290801") and chain:
-            wc_rva, cs_rva = {"27290801": (0xCE15DA, 0x12FC6BA), "27267753": (0xCA6CBA, 0x12BD13A)}[prev_build]
+        if prev_build in vpo.CHAIN_TABLES and chain:
+            wc_rva, cs_rva = vpo.CHAIN_TABLES[prev_build]
             audit_field("World::chains", "kMpChainNet", "off_world_chains_beg", wc_rva, 0x58, int(chain["off_world_chains_beg"]))  # type: ignore[arg-type]
             audit_field("ChainSolver", "vehicle-framework:kBuild", "off_chain_solver_entries", cs_rva, 0x30, int(vf["off_chain_solver_entries"]))  # type: ignore[arg-type]
             audit_field("ChainSolver", "vehicle-framework:kBuild", "chain_solver_entry_stride", cs_rva, 0x30, int(vf["chain_solver_entry_stride"]), is_immediate=True)  # type: ignore[arg-type]
