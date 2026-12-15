@@ -31,7 +31,7 @@ def build_plugin_dll(output_dll: Path) -> Path:
         )
         subprocess.run(
             [
-                "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
+                "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2", "-fno-unroll-loops",
                 "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
                 f"-I{sdk_dir}", f"-I{SRC_DIR}", version_define,
                 "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",

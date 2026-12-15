@@ -158,3 +158,5 @@ For an audio reproduction, close the game, set `diagnostics_logging = 1` in `<se
 These lines contain numeric aggregates only, with no player names, paths, or machine pointer identifiers. Set `diagnostics_logging = 0` and restart to disable them. Export diagnostics after reproducing. The publisher and the native regression suite share the same readiness function: unloaded/failed banks, missing/culled mirrors, unopened/not-yet-draining/failed output, user/runtime mute, shutdown and stale publication preserve stock audio.
 
 The [December 12 report](https://github.com/RaresKeY/dirt-town-mods/issues/3) on build `27314317` (start sound audible, idle sounds stock) remains unconfirmed by a live reproduction. Passing host DSP/readiness tests and correcting the logged version do not establish that this reported idle fault is fixed. A targeted check still needs the matching stock executable, the selected vehicle at idle in cab/exterior, and a diagnostic capture with this logging enabled.
+
+The Win64 builder keeps `-O2` and disables automatic loop unrolling to keep the DLL under the 256 KiB size limit on Clang 23. The mixer and its runtime settings are unchanged.
