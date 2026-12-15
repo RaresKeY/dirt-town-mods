@@ -11,6 +11,7 @@ import tempfile
 
 MOD_DIR = Path(__file__).resolve().parent
 SRC_DIR = MOD_DIR / "src"
+DLL_LIMIT_BYTES = 256 * 1024
 
 
 def build_plugin_dll(output_dll: Path) -> Path:
@@ -20,7 +21,7 @@ def build_plugin_dll(output_dll: Path) -> Path:
     output_dll.parent.mkdir(parents=True, exist_ok=True)
     sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else MOD_DIR.parent.parent / "sdk"
 
-    with tempfile.TemporaryDirectory(prefix="dt-engine-sounds-dll-") as td:
+    with tempfile.TemporaryDirectory(prefix="dt-engine-sounds-dll-", dir=output_dll.parent) as td:
         work = Path(td)
         k32_lib = work / "kernel32.lib"
         obj = work / "plugin_main.obj"
@@ -29,27 +30,34 @@ def build_plugin_dll(output_dll: Path) -> Path:
             ["llvm-dlltool", "-m", "i386:x86-64", "-d", str(SRC_DIR / "kernel32.def"), "-l", str(k32_lib)],
             check=True,
         )
-        subprocess.run(
-            [
-                "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2", "-fno-unroll-loops",
-                "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
-                f"-I{sdk_dir}", f"-I{SRC_DIR}", version_define,
-                "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
-                "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
-                "-c", str(SRC_DIR / "plugin_main.cpp"), "-o", str(obj),
-            ],
-            check=True,
-        )
-        subprocess.run(
-            [
-                "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
-                "/machine:x64", "/timestamp:0",
-                f"/out:{output_dll}",
-                str(obj), str(k32_lib),
-            ],
-            check=True,
-        )
-    return output_dll
+        # Some Clang versions duplicate the string builders at every diagnostic call site.
+        candidate = work / output_dll.name
+        for extra_flags in ((), ("-DDT_ENGINE_COMPACT_LOGS=1",)):
+            subprocess.run(
+                [
+                    "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2", "-fno-unroll-loops",
+                    *extra_flags,
+                    "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
+                    f"-I{sdk_dir}", f"-I{SRC_DIR}", version_define,
+                    "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+                    "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
+                    "-c", str(SRC_DIR / "plugin_main.cpp"), "-o", str(obj),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
+                    "/machine:x64", "/timestamp:0",
+                    f"/out:{candidate}",
+                    str(obj), str(k32_lib),
+                ],
+                check=True,
+            )
+            if candidate.stat().st_size < DLL_LIMIT_BYTES:
+                candidate.replace(output_dll)
+                return output_dll
+        raise RuntimeError(f"Engine Sounds DLL must be smaller than {DLL_LIMIT_BYTES} bytes")
 
 
 def main() -> int:

@@ -44,6 +44,9 @@ private:
     uint8_t early_changes_ = 0u;
 };
 
+#if defined(DT_ENGINE_COMPACT_LOGS)
+[[gnu::noinline]]
+#endif
 inline bool cstr_append(char* dst, size_t cap, const char* src) {
     size_t pos = 0;
     while (pos < cap && dst[pos]) ++pos;
@@ -58,6 +61,9 @@ inline bool cstr_append(char* dst, size_t cap, const char* src) {
     return true;
 }
 
+#if defined(DT_ENGINE_COMPACT_LOGS)
+[[gnu::noinline]]
+#endif
 inline void append_u32(char* dst, size_t cap, uint32_t v) {
     char tmp[16];
     size_t n = 0;

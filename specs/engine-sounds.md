@@ -220,4 +220,9 @@ returned to rest. A native regression verifies that this low-speed shutdown
 restores stock audio quietly, while failed cranking at the same speed still
 produces a diagnostic.
 
-The Win64 builder keeps `-O2` and disables automatic loop unrolling to keep the DLL under the 256 KiB size limit on Clang 23. The mixer and its runtime settings are unchanged.
+The Win64 builder uses `-O2` and disables automatic loop unrolling.
+If the DLL reaches 256 KiB, the builder links again with inlining disabled
+only for the two string formatting helpers `cstr_append` and `append_u32`.
+This avoids duplicated diagnostic code while keeping the mixer optimized.
+Only a DLL strictly below the limit replaces the output. Compiler and linker
+failures stop the build immediately.
