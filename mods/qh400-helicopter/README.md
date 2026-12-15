@@ -1,6 +1,6 @@
 # Dirt Town Quartz QH-400 Utility Helicopter
 
-Standalone native runtime plugin (`qh400_heli.dll`) for **Dirt Town** (Steam App `5275590`, Builds `27314317`, `27290801`, `27267753`, `27184849` and `27140130`) loaded by **Dirt Town Native Mod Loader (`version.dll` / `DtHostApi` v1)**. Stock `dirttown.exe` is never modified on disk.
+Standalone native runtime plugin (`qh400_heli.dll`) for **Dirt Town** (Steam App `5275590`, Builds `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849` and `27140130`) loaded by **Dirt Town Native Mod Loader (`version.dll` / `DtHostApi` v1)**. Stock `dirttown.exe` is never modified on disk.
 
 ![Quartz QH-400 Utility Helicopter live in Dirt Town](qh400-showcase.png)
 
@@ -44,7 +44,7 @@ Customize every Keyboard, Mouse button, Gamepad button, Trigger, or Stick direct
 
 ## Install
 
-1. Open **Dirt Town Native Mod Loader**, click **Import Mod ZIP…**, and select `dirt-town-qh400-helicopter-0.1.0-b27140130.zip`.
+1. Open **Dirt Town Native Mod Loader**, click **Import Mod ZIP…**, and select the QH-400 ZIP from the same release as your loader.
 2. Check **Dirt Town Quartz QH-400 Utility Helicopter** alongside any other plugins you want active, then click **Apply to Steam**.
 3. On Linux / Steam Deck, **Dirt Town Native Mod Loader** configures Proton's `user.reg` (`version=native,builtin`) automatically; keep `WINEDLLOVERRIDES="version=n,b" %command%` only as a manual fallback if needed.
 
@@ -60,5 +60,5 @@ python3 mods/qh400-helicopter/build.py --dxc /path/to/dxc --out dist/qh400_heli.
 
 ## Known Limits
 
-- Dynamic ground shadows into Dirt Town's cascaded shadow map are not yet wired (the helicopter uses a terrain-conforming contact shadow plus a Jolt Kinematic `StaticCompoundShape` for tow chains and collision).
+- The helicopter draws into the main and cab shadow passes when their depth format matches. It also draws a terrain-conforming contact shadow.
 - Tested on Linux with Steam Proton (NVIDIA RTX 2080 Ti) on stock Dirt Town Steam Builds `27184849` and `27140130`; native Windows live D3D12 verification is planned.

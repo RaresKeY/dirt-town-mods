@@ -86,7 +86,7 @@ static_assert(offsetof(DtIkTarget, elbow_pole_dir) == 0x90);
 static_assert(offsetof(DtIkTarget, force_enable) == 0xA8);
 static_assert(offsetof(DtIkTarget, extra_d0) == 0xD0);
 
-// Exact 0x3F8-byte Dirt Town DtSeatPoseOut struct returned by Machine::vtable[+0x118].
+// The pose payload occupies 0x3F8 bytes. The build profile selects the machine slot.
 struct alignas(16) DtSeatPoseOut {
     float r0[4];                  // +0x000: seat +X (avatar left) in world space
     float r1[4];                  // +0x010: seat +Y (avatar up) in world space

@@ -2,7 +2,9 @@
 
 The standalone **STRATA TX240 Tracked Rock Trencher** pack and Vehicle
 Framework manifests declare Dirt Town Steam App `5275590` builds
-`27290801`, `27267753`, `27184849`, and `27140130`.
+`27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849`, and `27140130`.
+The pack registers through the shared vehicle service. Use the matching
+Vehicle Framework for terrain queries on your installed build.
 
 ## Architecture & Packaging
 
@@ -63,8 +65,8 @@ loaded DLL hashes and crash stack remain unknown.
 The Vehicle Framework host regression test selects the unlocked TX240,
 rejects a flooded pad, deploys on dry ground, blocks recall and stow while
 occupied, then checks relocation, serialized save reload and stow. It passes
-under ASan and UBSan with both the four-argument Public terrain callback and
-the five-argument Staging callback writing an aligned normal on every probe.
+under ASan and UBSan with both the four-argument terrain callback for `27184849` and
+the five-argument callback for newer builds writing an aligned normal on every probe.
 The test uses simulated terrain and does not exercise the live UI or Jolt.
 
 - [ ] **Reproduce the card click and verify the later Staging fixes.** On a

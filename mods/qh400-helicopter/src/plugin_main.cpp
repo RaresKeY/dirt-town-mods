@@ -1,7 +1,7 @@
 /* Dirt Town Quartz QH-400 Utility Helicopter — Standalone Runtime Plugin (qh400_heli.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590, Builds 27314317, 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
+ * Targets Steam App 5275590, Builds 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  */
 
 #include "dt_avatar_tools.h"
@@ -108,6 +108,8 @@ namespace {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
+constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
@@ -217,6 +219,60 @@ struct Qh400BuildTable {
     uint32_t mesh_draw_cab_shadow_site;
     uint32_t mesh_draw_target;
     uint32_t off_vtable_get_seat_pose;
+};
+
+constexpr Qh400BuildTable kBuild27397682 = {
+    0xCA7FA4u, 0xD25AA0u, 0xD269F0u, true, 0x474340u, 0x5B3820u, 0x7DEC70u, 0xB89460u, 0x14u, 0x1CEE5B0u,
+    0x102920, 0x1F9EC0u, 0x102BC0, 0x136B780u, 0x13E21F0u, 0x13A40F0u, 0x136B930u,
+    0x975497u, 0x9425C0u, 0xCC9B5Cu, 0xCAF530u,
+    {0x94119Du, 0x976686u, 0x9DC1A3u, 0x9F3400u}, 0x18A4B70u,
+    0x4D145Eu, 0x4CE020u, 0x110F3E0u, 0x5D58u,
+    0x11F319Fu, 0xDDF300u, 0x11F31A7u, 0xDE18A0u, 0x11F43E0u, 0xEB4D30u, 0x11F3390u, 0xD4EAE0u,
+    0xD4EC6Du, 0x5BD1A0u, 0x5C03F9u, 0x5BBAE0u, 0xD4ECB7u,
+    0x12E749Eu, 0x12D6B00u, 0x12D70E6u, 0x12D7277u, 0x12D765Eu,
+    0x12DDEB3u, 0x136C2C0u, 0x12F2C36u, 0x13B01F0u,
+    0x12E7BB0u, 0x1DB00u,
+    0x4A90u, 0x12120u, 0x15170u, 0x15240u, 0x1563Cu, 0x15640u, 0x15650u, 0x15848u, 0x156F4u, 0x156F8u, 0x7200u,
+    0xFE8u, 0x10E0u, 0x11A0u, 0x60u,
+    0x10BD8u, 0x10B50u, 0x5E0u, 0xB8u, 0x1C0u, 0x420u,
+    0x46ED60u, 0x470640u, 0x471130u, 0x476940u, 0x47C780u, 0x478490u,
+    0x1797CE0u, 0x1A8E050u, 0x1A63DD0u,
+    0x1EDFD30u, 0x1EDFC60u, 0x1EDF1B0u,
+    0x1CC2B90u, 0x1CC2AB0u,
+    0xE5393Cu, 0xE52F70u,
+    0xE27110u, 4u, {0xE3B10Eu, 0xE3B28Fu, 0xE3B37Du, 0xE3C9B4u},
+    0xE56DC0u, {0xE578BCu, 0xE57D5Cu, 0xE599F9u, 0xE59A10u, 0xE5AAA7u, 0xE5AABEu, 0xE605DAu, 0xE60F87u, 0xE65070u, 0u},
+    0x1CDC900u, 0x1CEE610u, 0x1778u,
+    0x474960u, 0x17222A0u,
+    0xCCC0E3u, 0xCCC396u, 0xC9F810u,
+    0x158u,
+};
+
+constexpr Qh400BuildTable kBuild27366926 = {
+    0xC3FB24u, 0xCBC380u, 0xCBD2D0u, true, 0x43CDC0u, 0x578A20u, 0x794E30u, 0xB23860u, 0x14u, 0x1C39530u,
+    0x615E0, 0x144E80u, 0x61780, 0x12DE280u, 0x13418B0u, 0x1303770u, 0x12DE430u,
+    0x911B58u, 0x8F2980u, 0xC61804u, 0xC470B0u,
+    {0x8F18DDu, 0x912CC6u, 0x9764A3u, 0x98D5B0u}, 0x1803730u,
+    0x4997EEu, 0x4962C0u, 0x108A600u, 0x5CF0u,
+    0x116913Fu, 0xD711C0u, 0x1169147u, 0xD73760u, 0x116A2E0u, 0xE3BD30u, 0x1169328u, 0xCE5960u,
+    0xCE5AEDu, 0x5823A0u, 0x5855F9u, 0x580CE0u, 0xCE5B37u,
+    0x125D4EEu, 0x124C4C0u, 0x124CAA6u, 0x124CC37u, 0x124D01Cu,
+    0x12538FCu, 0x12DEDC0u, 0x1269E56u, 0x130F940u,
+    0x125DC00u, 0x1D980u,
+    0x4A20u, 0x11FF0u, 0x15040u, 0x15110u, 0x154ECu, 0x154F0u, 0x15500u, 0x15708u, 0x155B4u, 0x155B8u, 0x71E0u,
+    0xFE0u, 0x10C0u, 0x1180u, 0x60u,
+    0x10B18u, 0x10A90u, 0x5C0u, 0xB8u, 0x1C0u, 0x420u,
+    0x437A20u, 0x439300u, 0x439DF0u, 0x43F3A0u, 0x445180u, 0x440EF0u,
+    0x16F69A0u, 0x19E9C50u, 0x19BFB50u,
+    0x1E20C10u, 0x1E20B40u, 0x1E20080u,
+    0x1C0E890u, 0x1C0E7B0u,
+    0xDE40FCu, 0xDE3730u,
+    0xDB7B10u, 4u, {0xDCB8CEu, 0xDCBA4Fu, 0xDCBB3Du, 0xDCD174u},
+    0xDE7580u, {0xDE807Cu, 0xDE851Cu, 0xDEA329u, 0xDEA33Fu, 0xDEB387u, 0xDEB39Eu, 0xDF0E5Au, 0xDF1807u, 0xDF58F0u, 0u},
+    0x1C27900u, 0x1C39590u, 0x1758u,
+    0x43D3E0u, 0x1680F60u,
+    0xC638ACu, 0xC63F4Du, 0xC373A0u,
+    0x148u,
 };
 
 constexpr Qh400BuildTable kBuild27314317 = {
@@ -3574,7 +3630,11 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || !DT_HOST_HAS_FIELD(api, find_rdata_string_xref))
         return DT_MOD_ERR_INVALID_ARG;
 
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27314317Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27397682Sha)) {
+        g_build = &kBuild27397682;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27366926Sha)) {
+        g_build = &kBuild27366926;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27314317Sha)) {
         g_build = &kBuild27314317;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
         g_build = &kBuild27290801;
@@ -3585,7 +3645,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         g_build = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27314317, 27290801, 27267753, 27184849, or 27140130); skipping QH-400");
+        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping QH-400");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
@@ -3714,6 +3774,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_ui.pop_id              = reinterpret_cast<decltype(g_ui.pop_id)>(api->resolve_rva(0x1799CB0u + id));
     g_ui.dummy               = reinterpret_cast<decltype(g_ui.dummy)>(api->resolve_rva(0x17FED90u + id));
     g_ui.paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
+        g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
         g_build == &kBuild27314317 || g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui.header              = reinterpret_cast<decltype(g_ui.header)>(api->resolve_rva(g_build->ui_header));
     g_ui.checkbox            = reinterpret_cast<decltype(g_ui.checkbox)>(api->resolve_rva(0x180F220u + id));
