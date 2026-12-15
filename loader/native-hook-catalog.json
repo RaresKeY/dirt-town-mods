@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "release": "v0.7.0",
+  "release": "v0.7.1-rc2",
   "builds": {
     "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee": {
       "build_id": "27140130",
@@ -36,7 +36,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "c804d247c9c8fef238d9acab5439dba4b975a3b4a53f4e95614855ae056d6df2",
+          "dll_sha256": "af0757e634b38ac5f5f3380148e3ae8bbc8a349e7b5c35687f717d2690d9ffd0",
           "sites": [
             [
               7923954,
@@ -83,7 +83,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "e0e1fa4004d104d5f8631fbd5d0f9d01dcfc5435557ee33d035a2ecd12667923",
+          "dll_sha256": "ba58c5d9baee973f5be99982c4637f82925892f3c56b6d23742784699273e9a3",
           "sites": [
             [
               19715702,
@@ -786,7 +786,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "6ffbcfc9e48885d7368e3e83a2c7c667f4faf0cf9d2ab39f51c05bf7f9a268f5",
+          "dll_sha256": "48a991566a4bce23470883356391ddc48a9c2e7f57859fbb3c751c696e89cd00",
           "sites": [
             [
               7962340,
@@ -2246,17 +2246,6 @@
             ]
           ]
         },
-        "resolution-picker": {
-          "dll_sha256": "128e5c0169e4b060379019e261c6a6d71fcde27eb198793d0422e4011c4aab06",
-          "sites": [
-            [
-              10386191,
-              5,
-              "hook_call",
-              "4e3e66dc2090772f0e469d8afae1c8a446b18a3550d0b3cb5883a773373d6d46"
-            ]
-          ]
-        },
         "ridge10-glider": {
           "dll_sha256": "595c90bfc21822035acca62dde2525cc1662affb0b136f20863c25c91f9dcd52",
           "sites": [
@@ -2857,7 +2846,7 @@
           ]
         },
         "visual-overhaul": {
-          "dll_sha256": "8295fa277142101e2b369f60d99e8d519442ad2a1ba75932c3734d2972661672",
+          "dll_sha256": "c9ded92f0d139eba47e318fa1ba17087f6e67cf0df70a74ba2f88116bce9c8b7",
           "sites": [
             [
               7923954,
@@ -3023,7 +3012,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "c804d247c9c8fef238d9acab5439dba4b975a3b4a53f4e95614855ae056d6df2",
+          "dll_sha256": "af0757e634b38ac5f5f3380148e3ae8bbc8a349e7b5c35687f717d2690d9ffd0",
           "sites": [
             [
               8952553,
@@ -3070,7 +3059,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "e0e1fa4004d104d5f8631fbd5d0f9d01dcfc5435557ee33d035a2ecd12667923",
+          "dll_sha256": "ba58c5d9baee973f5be99982c4637f82925892f3c56b6d23742784699273e9a3",
           "sites": [
             [
               19652246,
@@ -3623,7 +3612,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "6ffbcfc9e48885d7368e3e83a2c7c667f4faf0cf9d2ab39f51c05bf7f9a268f5",
+          "dll_sha256": "48a991566a4bce23470883356391ddc48a9c2e7f57859fbb3c751c696e89cd00",
           "sites": [
             [
               9053736,
@@ -5167,17 +5156,6 @@
             ]
           ]
         },
-        "resolution-picker": {
-          "dll_sha256": "128e5c0169e4b060379019e261c6a6d71fcde27eb198793d0422e4011c4aab06",
-          "sites": [
-            [
-              11240511,
-              5,
-              "hook_call",
-              "6ca42527415112b474d9292d60c1820d8f3d0cdff708e076e65233689927cb83"
-            ]
-          ]
-        },
         "ridge10-glider": {
           "dll_sha256": "595c90bfc21822035acca62dde2525cc1662affb0b136f20863c25c91f9dcd52",
           "sites": [
@@ -5766,7 +5744,7 @@
           ]
         },
         "visual-overhaul": {
-          "dll_sha256": "8295fa277142101e2b369f60d99e8d519442ad2a1ba75932c3734d2972661672",
+          "dll_sha256": "c9ded92f0d139eba47e318fa1ba17087f6e67cf0df70a74ba2f88116bce9c8b7",
           "sites": [
             [
               8952553,
@@ -5932,7 +5910,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "c804d247c9c8fef238d9acab5439dba4b975a3b4a53f4e95614855ae056d6df2",
+          "dll_sha256": "af0757e634b38ac5f5f3380148e3ae8bbc8a349e7b5c35687f717d2690d9ffd0",
           "sites": [
             [
               8123922,
@@ -5979,7 +5957,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "e0e1fa4004d104d5f8631fbd5d0f9d01dcfc5435557ee33d035a2ecd12667923",
+          "dll_sha256": "ba58c5d9baee973f5be99982c4637f82925892f3c56b6d23742784699273e9a3",
           "sites": [
             [
               20186006,
@@ -6688,7 +6666,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "6ffbcfc9e48885d7368e3e83a2c7c667f4faf0cf9d2ab39f51c05bf7f9a268f5",
+          "dll_sha256": "48a991566a4bce23470883356391ddc48a9c2e7f57859fbb3c751c696e89cd00",
           "sites": [
             [
               8164150,
@@ -8190,17 +8168,6 @@
             ]
           ]
         },
-        "resolution-picker": {
-          "dll_sha256": "128e5c0169e4b060379019e261c6a6d71fcde27eb198793d0422e4011c4aab06",
-          "sites": [
-            [
-              10631983,
-              5,
-              "hook_call",
-              "a0717075df90949a06470d922d0e9e273877a206bf81f7c3629c475d26612629"
-            ]
-          ]
-        },
         "ridge10-glider": {
           "dll_sha256": "595c90bfc21822035acca62dde2525cc1662affb0b136f20863c25c91f9dcd52",
           "sites": [
@@ -8807,7 +8774,7 @@
           ]
         },
         "visual-overhaul": {
-          "dll_sha256": "8295fa277142101e2b369f60d99e8d519442ad2a1ba75932c3734d2972661672",
+          "dll_sha256": "c9ded92f0d139eba47e318fa1ba17087f6e67cf0df70a74ba2f88116bce9c8b7",
           "sites": [
             [
               8123922,
@@ -8973,7 +8940,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "c804d247c9c8fef238d9acab5439dba4b975a3b4a53f4e95614855ae056d6df2",
+          "dll_sha256": "af0757e634b38ac5f5f3380148e3ae8bbc8a349e7b5c35687f717d2690d9ffd0",
           "sites": [
             [
               9050345,
@@ -9020,7 +8987,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "e0e1fa4004d104d5f8631fbd5d0f9d01dcfc5435557ee33d035a2ecd12667923",
+          "dll_sha256": "ba58c5d9baee973f5be99982c4637f82925892f3c56b6d23742784699273e9a3",
           "sites": [
             [
               19711894,
@@ -9573,7 +9540,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "6ffbcfc9e48885d7368e3e83a2c7c667f4faf0cf9d2ab39f51c05bf7f9a268f5",
+          "dll_sha256": "48a991566a4bce23470883356391ddc48a9c2e7f57859fbb3c751c696e89cd00",
           "sites": [
             [
               9151528,
@@ -11117,17 +11084,6 @@
             ]
           ]
         },
-        "resolution-picker": {
-          "dll_sha256": "128e5c0169e4b060379019e261c6a6d71fcde27eb198793d0422e4011c4aab06",
-          "sites": [
-            [
-              11338367,
-              5,
-              "hook_call",
-              "ffbb790b6642ab93a03a190b2359e6e5da32e46fdf494b2520d393b9ddc8dee9"
-            ]
-          ]
-        },
         "ridge10-glider": {
           "dll_sha256": "595c90bfc21822035acca62dde2525cc1662affb0b136f20863c25c91f9dcd52",
           "sites": [
@@ -11716,7 +11672,7 @@
           ]
         },
         "visual-overhaul": {
-          "dll_sha256": "8295fa277142101e2b369f60d99e8d519442ad2a1ba75932c3734d2972661672",
+          "dll_sha256": "c9ded92f0d139eba47e318fa1ba17087f6e67cf0df70a74ba2f88116bce9c8b7",
           "sites": [
             [
               9050345,
@@ -11882,7 +11838,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "c804d247c9c8fef238d9acab5439dba4b975a3b4a53f4e95614855ae056d6df2",
+          "dll_sha256": "af0757e634b38ac5f5f3380148e3ae8bbc8a349e7b5c35687f717d2690d9ffd0",
           "sites": [
             [
               8718761,
@@ -11929,7 +11885,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "e0e1fa4004d104d5f8631fbd5d0f9d01dcfc5435557ee33d035a2ecd12667923",
+          "dll_sha256": "ba58c5d9baee973f5be99982c4637f82925892f3c56b6d23742784699273e9a3",
           "sites": [
             [
               19392982,
@@ -12482,7 +12438,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "6ffbcfc9e48885d7368e3e83a2c7c667f4faf0cf9d2ab39f51c05bf7f9a268f5",
+          "dll_sha256": "48a991566a4bce23470883356391ddc48a9c2e7f57859fbb3c751c696e89cd00",
           "sites": [
             [
               8820342,
@@ -14032,17 +13988,6 @@
             ]
           ]
         },
-        "resolution-picker": {
-          "dll_sha256": "128e5c0169e4b060379019e261c6a6d71fcde27eb198793d0422e4011c4aab06",
-          "sites": [
-            [
-              11005375,
-              5,
-              "hook_call",
-              "2211814abecdf03ee811628dccff7a69466bc9f7d5ffb83259961c37b0538244"
-            ]
-          ]
-        },
         "ridge10-glider": {
           "dll_sha256": "595c90bfc21822035acca62dde2525cc1662affb0b136f20863c25c91f9dcd52",
           "sites": [
@@ -14631,7 +14576,7 @@
           ]
         },
         "visual-overhaul": {
-          "dll_sha256": "8295fa277142101e2b369f60d99e8d519442ad2a1ba75932c3734d2972661672",
+          "dll_sha256": "c9ded92f0d139eba47e318fa1ba17087f6e67cf0df70a74ba2f88116bce9c8b7",
           "sites": [
             [
               8718761,
@@ -14758,6 +14703,129 @@
               7,
               "hook_sdl_thunk",
               "d76c7ec3e99f4688b855a4a8a093ff246f8f1a373c4a497533cc622ef5e608ee"
+            ]
+          ]
+        }
+      }
+    },
+    "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35": {
+      "build_id": "27366926",
+      "host_call_roles": {
+        "graphics_tail": [
+          19772487,
+          "af29065df509288b2d235682190dc38bb62712409e40482fe84fd0fd657d7c37"
+        ],
+        "render_site_0": [
+          9378013,
+          "f2f79f14a59e54225e3ab40cd04a8f6e76032614080e36c277d66232d20c5074"
+        ],
+        "render_site_1": [
+          9514182,
+          "f2f79f14a59e54225e3ab40cd04a8f6e76032614080e36c277d66232d20c5074"
+        ],
+        "render_site_2": [
+          9921699,
+          "f2f79f14a59e54225e3ab40cd04a8f6e76032614080e36c277d66232d20c5074"
+        ],
+        "render_site_3": [
+          10016176,
+          "f2f79f14a59e54225e3ab40cd04a8f6e76032614080e36c277d66232d20c5074"
+        ],
+        "title_site": [
+          19488472,
+          "1add04ebd3bcd3c5baeb5d951948e0280afe24fc6c52597d145fcb4207b63786"
+        ],
+        "pause_end_card_site": [
+          19296868,
+          "1301525ee5efc310831c4dbee250c2347403ecc7ccec9233c6b915ce144f2216"
+        ]
+      },
+      "mods": {
+        "<host>": {
+          "dll_sha256": "af0757e634b38ac5f5f3380148e3ae8bbc8a349e7b5c35687f717d2690d9ffd0",
+          "sites": [
+            [
+              9378013,
+              5,
+              "hook_call",
+              "f2f79f14a59e54225e3ab40cd04a8f6e76032614080e36c277d66232d20c5074"
+            ],
+            [
+              9514182,
+              5,
+              "hook_call",
+              "f2f79f14a59e54225e3ab40cd04a8f6e76032614080e36c277d66232d20c5074"
+            ],
+            [
+              9921699,
+              5,
+              "hook_call",
+              "f2f79f14a59e54225e3ab40cd04a8f6e76032614080e36c277d66232d20c5074"
+            ],
+            [
+              10016176,
+              5,
+              "hook_call",
+              "f2f79f14a59e54225e3ab40cd04a8f6e76032614080e36c277d66232d20c5074"
+            ],
+            [
+              19296868,
+              5,
+              "hook_call",
+              "1301525ee5efc310831c4dbee250c2347403ecc7ccec9233c6b915ce144f2216"
+            ],
+            [
+              19488472,
+              5,
+              "hook_call",
+              "1add04ebd3bcd3c5baeb5d951948e0280afe24fc6c52597d145fcb4207b63786"
+            ],
+            [
+              19772487,
+              5,
+              "hook_call",
+              "af29065df509288b2d235682190dc38bb62712409e40482fe84fd0fd657d7c37"
+            ]
+          ]
+        },
+        "asset-overlay": {
+          "dll_sha256": "ba58c5d9baee973f5be99982c4637f82925892f3c56b6d23742784699273e9a3",
+          "sites": [
+            [
+              20135766,
+              5,
+              "hook_call",
+              "cd52968256933278914cde1157d4cf4fc5fc946bdfb0d0a72d3b90ae39dfc742"
+            ],
+            [
+              20136182,
+              5,
+              "hook_call",
+              "49f670df35406da95664ec3fbb320f88be30343c4aa925e154462aac8c97e0b9"
+            ],
+            [
+              20136622,
+              5,
+              "hook_call",
+              "49f670df35406da95664ec3fbb320f88be30343c4aa925e154462aac8c97e0b9"
+            ],
+            [
+              20136875,
+              5,
+              "hook_call",
+              "cd52968256933278914cde1157d4cf4fc5fc946bdfb0d0a72d3b90ae39dfc742"
+            ],
+            [
+              20143713,
+              5,
+              "hook_call",
+              "6b1ad3f8f7e2842f286aeebedb5eeb3f45cde7677bb6d98f1b3c01aee43cf838"
+            ],
+            [
+              20147689,
+              5,
+              "hook_call",
+              "9f2c0a36a0c3fec54db76eec4c7777147965b87310dcbe5deb01dfd9fbe0fb1a"
             ]
           ]
         }
