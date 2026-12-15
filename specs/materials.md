@@ -1,22 +1,22 @@
 # Unified Materials & Shaders Spec (`mods/materials/`)
 
-Staging `27314317` uses renderer offsets `0x5A0` and `0x5C0` for grass
-distances, `0x788` for terrain LOD, `0x878` for the quality preset and
-`0x93C` for clod reach. The grass vertex shader and three terrain fragment
-shaders require matching patches for this depot. A matching stock digest
-is required for each enabled shader variant.
+Staging 3 `27397682`, Public `27366926` and Staging 2 `27314317` use the same
+renderer offsets for grass distances (`0x5A0`, `0x5C0`), terrain LOD (`0x788`),
+quality preset (`0x878`) and clod reach (`0x93C`). Both newer profiles use
+the same shader deltas as Staging 2. The loader selects each variant by
+stock digest, including the grass vertex and three terrain fragment shaders.
 
 ## Scope
 
-Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `materials.dll` + 30 PBR `.dxilpatch` deltas + 7 pure-HLSL procedural ground `.dxilpatch` deltas + single shared 20-layer 1K `materials.dtmat`) targeting Dirt Town on Staging builds `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`.
+Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `materials.dll` + 32 PBR shaders (30 on Legacy) + 7 pure-HLSL procedural ground `.dxilpatch` deltas + single shared 20-layer 1K `materials.dtmat`) targeting Dirt Town on Staging builds `27397682`, `27314317`, `27290801`, and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`.
 
 ## Clean-Room Distribution Boundary
 
 - **Zero stock shader redistribution**: Stock `shaders/*.dxil` bytecode is never committed to Git or bundled into release ZIPs.
-- **Local reconstruction (`DTDP0001`)**: `loader/dxilpatch.py` encodes modified shaders as LSB-first bit-shifted copy/literal zlib deltas against verified stock `shaders/*.dxil` (verified by both stock input SHA-256 and exact target output SHA-256). During `deploy_to_steam()` (or standalone `install.py`), the loader reconstructs `<game_dir>/mods/materials/shaders/*.dxil` (30 PBR shaders) and `<game_dir>/mods/materials/shaders_procedural/*.dxil` (7 procedural ground shaders) locally from the player's own Steam installation while leaving stock `shaders/*.dxil` untouched on disk.
+- **Local reconstruction (`DTDP0001`)**: `loader/dxilpatch.py` encodes modified shaders as LSB-first bit-shifted copy/literal zlib deltas against verified stock `shaders/*.dxil` (verified by both stock input SHA-256 and exact target output SHA-256). During `deploy_to_steam()` (or standalone `install.py`), the loader reconstructs `<game_dir>/mods/materials/shaders/*.dxil` (32 PBR shaders, 30 on Legacy) and `<game_dir>/mods/materials/shaders_procedural/*.dxil` (7 procedural ground shaders) locally from the player's own Steam installation while leaving stock `shaders/*.dxil` untouched on disk.
 - **Zero-AI vs AI-Media separation**:
   - `patches_procedural/` (7 ground/terrain/soil shaders, no atlas) is 100% hand-authored HLSL math with zero AI-generated media, using smooth biplanar X/Z cliff walls, true 3-axis triplanar rock, unlit surface-albedo classification, organic multi-scale transition breakup, smooth cliff-lip normals, C1-feathered 2×2 cell transitions, and attenuated cliff-facet shards; selecting the **Procedural Shaders** preset disables the 1K GPU atlas upload cleanly.
-  - `patches/` (30 PBR shaders including smooth 3-axis triplanar single-pass sharp height-interlocked hex anti-tiled terrain with symmetric top-3 blending across independent dry-earth/damp-earth/gravel/rock/needle-litter slots, shadow-independent unlit albedo classification with illumination-chroma-preserving transfer, smooth cliff-lip normals, C1-feathered 2×2 grid-cell boundaries, and attenuated low-poly cliff-facet shards + seamless 6-tap 3-axis local triplanar vehicle finishes (`DT_BLEND_MODE == 3`, branch-free `sample_layer_triplanar`, strict `part_kind == 1` rubber gating, zero `tile_chip`/speckle white dots, role-aware burnished steel/gunmetal edges, dark-iron readability lift, `ddx_fine`/`ddy_fine` derivatives, and `ndotv >= 0.05` firefly clamp) + 1K foliage/bark + default v5 arching/angled 3D grass blades via paired `grass_vs` (360° tuft splay + gravity bow) + `grass_fs`/`grass_tuft_fs` (4-blade strip sheet on layer 10, Bezier arch silhouette, blade-locked `needle-litter` layer 15 root weave, unclipped `scrub_vs` canopy layer 9) + motion-locked particle VS + single shared 1K×20 `materials.dtmat` with mip-safe anisotropic manufactured relief and spotless vehicle tiles; world-space tileable grass remains available via `--grass-mode tileable`) explicitly discloses AI-assisted 1K PBR tile generation in `mods/materials/README.md`.
+  - `patches/` (up to 32 PBR shaders including smooth 3-axis triplanar single-pass sharp height-interlocked hex anti-tiled terrain with symmetric top-3 blending across independent dry-earth/damp-earth/gravel/rock/needle-litter slots, shadow-independent unlit albedo classification with illumination-chroma-preserving transfer, smooth cliff-lip normals, C1-feathered 2×2 grid-cell boundaries, and attenuated low-poly cliff-facet shards + seamless 6-tap 3-axis local triplanar vehicle finishes (`DT_BLEND_MODE == 3`, branch-free `sample_layer_triplanar`, strict `part_kind == 1` rubber gating, zero `tile_chip`/speckle white dots, role-aware burnished steel/gunmetal edges, dark-iron readability lift, `ddx_fine`/`ddy_fine` derivatives, and `ndotv >= 0.05` firefly clamp) + 1K foliage/bark + default v5 arching/angled 3D grass blades via paired `grass_vs` (360° tuft splay + gravity bow) + `grass_fs`/`grass_tuft_fs` (4-blade strip sheet on layer 10, Bezier arch silhouette, blade-locked `needle-litter` layer 15 root weave, unclipped `scrub_vs` canopy layer 9) + motion-locked particle VS + single shared 1K×20 `materials.dtmat` with mip-safe anisotropic manufactured relief and spotless vehicle tiles; world-space tileable grass remains available via `--grass-mode tileable`) explicitly discloses AI-assisted 1K PBR tile generation in `mods/materials/README.md`.
 - **Automated Visual-Quality & Anti-Tiling Laws**: Offline visual-quality and anti-tiling regression checks enforce 9 laws across every release (zero 2×2 tile repeats & distinct variants, mip-64 albedo contrast floors, `>=55%` mip-64 normal survival with zero 1-px noise collapse, single-pass hex sharpness `>=92%` + periodic grid autocorrelation drop `>=65%`, static HLSL ban on double-hex variant blur, live D3D12 parity, spotless vehicle tiles + BC7 wear masks, shared 64-byte `cb3`/3-lane ABI, and smooth triplanar cliff/cell-transition continuity).
 
 ## Unified Runtime (`mods/materials/` -> `materials.dll`)
@@ -39,7 +39,7 @@ Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `m
   - Selecting any `1K PBR` category, preset, or atlas-backed external pack automatically enables `Textures = On` so textures are never silently bypassed.
 - **Synchronized UI Locations**:
   - Registered in **Settings → Graphics** (`api->register_graphics_row`) AND in the native **ESC Pause Menu / Main Menu → `MOD SETTINGS`** submenu (`api->register_mod_settings_section("MATERIALS & SHADERS", ...)`).
-- **Hooks** (dual-build table supporting Steam Build `27184849` and Build `27140130`):
+- **Hooks** (examples from Steam builds `27184849` and `27140130`):
   - Shader file reads: chainable `api->hook_call` (`0x1358117`/`0x135824D -> 0x13577C0` on `27184849`; `0x12E5137`/`0x12E525D -> 0x12E47E0` on `27140130`).
   - Scene post & live quality capture: C++ `scene_post_hook` chained on `0xC2B051 -> 0xC11570` (`27184849`) / `0xBE46F7 -> 0xBCBC90` (`27140130`) updating the lock-free `MaterialParams` + anisotropy snapshot once per frame and resetting `ParamsPushCache`.
   - Chainable SDL3 GPU hooks (`api->hook_sdl_thunk`, shifted by `td=0x73200`/`sd=0x780E0` on `27184849`): `SDL_CreateGPUShader`, `SDL_ReleaseGPUShader`, `SDL_CreateGPUGraphicsPipeline`, `SDL_ReleaseGPUGraphicsPipeline`, `SDL_BeginGPURenderPass`, `SDL_BindGPUGraphicsPipeline`, `SDL_DestroyGPUDevice` (`256` shader / `512` pipeline tracking tables + `Textures=On <-> Off` bind transition logging).
@@ -56,11 +56,20 @@ Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `m
 - **`.dtmat` v1 (`version=1`, backwards-compatible — uncompressed RGBA8)**:
   - Retained in `validate_dtmat_header`, `upload_atlas_textures` (`SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB` = `52` / `R8G8B8A8_UNORM` = `4`), and `mods/materials/build.py` so existing v1 packs continue to load without modification.
 
+## Offline verification
+
+The standalone installer reconstructs 32 PBR and 7 procedural shaders on
+both current builds. Legacy lacks the two optional glass-paint fragments.
+All seven builds passed reconstruction against the exact stock files and
+the local installer restored the originals. The 20-layer BC7 atlas passed
+the offline Material Laws, including mip survival, anti-tiling and blade
+sheet checks. The live Flower Hill capture comparison is a separate gate.
+
 ## Release Gate Status & Release Rules
 
 - [x] **`.dtmat` v2 BC7 GPU Block Compression** implemented across `material_core.{h,cpp}`, `material_runtime.cpp`, `mods/materials/build.py`, `loader/core.py` (`_validate_dtmat_file`), `tests/test_materials.py`, and offline BC7 verification (`53.33 MiB` raw, `43.61 MiB` full materials ZIP; 4× VRAM reduction).
 - [x] **Default v5 Arching 3D Grass Blades & Independent Live `Grass` Toggle (`grass_vs` / `grass_fs` / `grass_tuft_fs`)**: v5 arching turf-harmonized 3D grass blades (layer 10 `veg-grass-blades` 4-blade strip sheet + `grass_vs` 360° tuft splay & gravity bow + unclipped `scrub_vs` canopy layer 9 + blade-locked `needle-litter` layer 15 root weave) are the default across both `materials` and `heavy-shaders`, with an independent live `Grass` toggle in both `Settings → Graphics` and `MOD SETTINGS`, verified against offline Material Laws 1–5 and dual-build (`27184849` + `27140130`) `dxv` validation.
-- [ ] **Release Rule — Multi-Build `.dxilpatch` Lockstep (`27184849` + `27140130`)**: Before cutting any standalone or all-mods release ZIP after modifying shaders or `materials.dtmat`, regenerate `.dxilpatch` deltas for every build listed in `mods/materials/mod.json` (`supported_steam_builds`) against the exact same baked `materials.dtmat` (passing `--legacy-materials 27140130 ...` to `scripts/build_release.py` so the 6 shaders that differ between `27140130` and `27184849`—`mesh_fs`, `mesh_fade_fs`, `mesh_paint_fs`, `mesh_paint_fade_fs`, `terrain_culvert_fs`, `terrain_fs_sheet`—stay synchronized; `grass_fs`/`grass_tuft_fs` stock hashes are identical across both builds).
+- [ ] **Release Rule — Multi-Build `.dxilpatch` Lockstep**: Before cutting any standalone or all-mods release ZIP after modifying shaders or `materials.dtmat`, regenerate `.dxilpatch` deltas for every build listed in `mods/materials/mod.json` (`supported_steam_builds`) against the exact same baked `materials.dtmat` (passing `--legacy-materials 27140130 ...` to `scripts/build_release.py` so the 6 shaders that differ between `27140130` and `27184849`—`mesh_fs`, `mesh_fade_fs`, `mesh_paint_fs`, `mesh_paint_fade_fs`, `terrain_culvert_fs`, `terrain_fs_sheet`—stay synchronized; `grass_fs`/`grass_tuft_fs` stock hashes are identical across both builds).
 - [x] **Release Rule Automation**: `scripts/build_release.py` (`verify_shader_pack_multi_build_coverage`) fails closed when packaging a shader pack whose `mod.json` declares multiple `supported_steam_builds` without legacy `.dxilpatch` coverage, unless `--allow-single-build-dev` is explicitly passed for a single-build dev preview.
 - [ ] **Release Gate — Visual & Material Law Parity**: Require offline Material Laws 1–5, `tests/test_materials.py`, `tests/test_public_hygiene.py`, and live offscreen D3D12 Law 6 + turf color-harmony verification before replacing any blade/foliage texture sheet or shipping a materials release.
 

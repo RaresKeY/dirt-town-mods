@@ -2,7 +2,7 @@
 
 ## 1. Scope & Clean-Room Ownership
 
-Standalone freestanding Win64 runtime plugin + shader pack (`mods/flowing-water/` → `flowing_water.dll`, schema `2`, plugin priority `36`, shader-pack priority `115`, `conflicts: []`) targeting **Dirt Town** Steam App `5275590` on Staging builds `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`.
+Standalone freestanding Win64 runtime plugin + shader pack (`mods/flowing-water/` → `flowing_water.dll`, schema `2`, plugin priority `36`, shader-pack priority `115`, `conflicts: []`) targeting **Dirt Town** Steam App `5275590` on Staging builds `27397682`, `27314317`, `27290801`, and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`.
 
 - **Classic low-cost 2D water shader techniques**: combines Valve/Half-Life 2 / Left 4 Dead 2 dual-phase flow-map UV advection (`SampleGrad` to eliminate phase-wrap mip seams), classic dual counter-scrolling normal/detail UV layers for ocean and calm water, Beer-Lambert depth absorption, Schlick Fresnel grazing reflections, dual-phase sun glints, cheap projected 2D Voronoi bed caustics, and depth + rapids shoreline foam.
 - **Zero stock asset redistribution**: stock shaders are never committed or bundled; modified `water_patch_fs.dxil`, `water_patch_culvert_fs.dxil`, and `water_fs.dxil` reconstruct locally from `DTDP0001` `.dxilpatch` deltas.
@@ -52,6 +52,14 @@ Synthesized deterministically with zero external assets (`kWaterTexTotalBytes = 
 - **UI**: synchronized rows in **Settings → Graphics** (`Flowing Water` preset) and **MOD SETTINGS → FLOWING WATER** (`Preset`, `Waves & Ripples`, `Flow Speed`, `Caustics`, `Shore & Rapids Foam`, `Sun Sparkles`).
 
 ## 6. Build-Specific Hooks
+
+| Build | Shader read calls | Target | SDL thunk and slot deltas |
+|---|---|---|---|
+| Staging 3 `27397682` | `0x13ECFE7`, `0x13ED11D` | `0x13EC690` | `0x102920`, `0x1F9EC0` |
+| Public `27366926` | `0x134C6A7`, `0x134C7DD` | `0x134BD50` | `0x615E0`, `0x144E80` |
+| Staging 2 `27314317` | `0x12E5467`, `0x12E559D` | `0x12E4B10` | `-0x5C60`, `0xDADE0` |
+
+All three water fragment shaders have identical stock digests across these builds.
 
 | Hook | Type | Build `27290801` | Build `27267753` | Build `27184849` | Build `27140130` |
 |---|---|---|---|---|---|

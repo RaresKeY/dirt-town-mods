@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "heavy-shaders",
   "name": "Dirt Town Heavy Shaders & Materials",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "summary": "Standalone heavy graphics & materials runtime with on-the-fly CPU geometry analysis (welded inward convexity, 3-face corners, crevice cavity AO, smooth bent normals), screen-space GTAO + sun contact shadows + colored diffuse bounce, live HeavyParams controls, and 1K BC7 PBR atlas streaming.",
   "multiplayer": {
     "scope": "client_only",
@@ -12,6 +12,8 @@
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
   "supported_steam_builds": [
+    "27397682",
+    "27366926",
     "27314317",
     "27290801",
     "27267753",
@@ -19,6 +21,8 @@
     "27140130"
   ],
   "supported_exe_sha256": [
+    "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef",
+    "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35",
     "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd",
     "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1",
     "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f",

@@ -1,7 +1,7 @@
 /* Dirt Town Visual Overhaul — Unified Runtime Plugin (visual_overhaul.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 38).
- * Supports Steam App 5275590 Builds 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Multi-lane shader composer routing shaders/ (Heavy PBR + GeoVert8), shaders_clean/
@@ -119,6 +119,8 @@ using namespace dt_vo;
 #endif
 
 constexpr char kTag[] = "visual-overhaul";
+constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
+constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
@@ -453,6 +455,30 @@ struct VisualBuildTable {
     uint32_t ui_selectable;
     uint32_t ui_default_focus;
     uint32_t renderer_look_delta;
+};
+
+constexpr VisualBuildTable kBuild27397682 = {
+    0xCB7A40u, 0x102920, 0x1F9EC0u, 0x60u,
+    0xB89460u, 0x28u, 0x93Cu,
+    0xC927EEu, 0xC92814u, 0x13EB390u,
+    0x13ECFE7u, 0x13ED11Du, 0x13EC690u,
+    0xCC9B5Cu, 0xCAF530u,
+    {0x94119Du, 0x976686u, 0x9DC1A3u, 0x9F3400u}, 0x18A4B70u,
+    0x13E21F0u, 0x1871650u, 0x1871670u, 0x18721B0u, 0x136B780u,
+    0x18718F0u, 0x19031E0u, 0x1903840u, 0x19126D0u, 0x1872B20u,
+    0x8u,
+};
+
+constexpr VisualBuildTable kBuild27366926 = {
+    0xC4F5C0u, 0x615E0, 0x144E80u, 0x60u,
+    0xB23860u, 0x28u, 0x93Cu,
+    0xC2A52Eu, 0xC2A554u, 0x134AA50u,
+    0x134C6A7u, 0x134C7DDu, 0x134BD50u,
+    0xC61804u, 0xC470B0u,
+    {0x8F18DDu, 0x912CC6u, 0x9764A3u, 0x98D5B0u}, 0x1803730u,
+    0x13418B0u, 0x17D0210u, 0x17D0230u, 0x17D0D70u, 0x12DE280u,
+    0x17D04B0u, 0x1861DA0u, 0x1862400u, 0x1871290u, 0x17D16E0u,
+    0x8u,
 };
 
 constexpr VisualBuildTable kBuild27314317 = {
@@ -4170,7 +4196,11 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const VisualBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27314317Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27397682Sha)) {
+        tbl = &kBuild27397682;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27366926Sha)) {
+        tbl = &kBuild27366926;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27314317Sha)) {
         tbl = &kBuild27314317;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
         tbl = &kBuild27290801;

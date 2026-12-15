@@ -1,14 +1,14 @@
 # Visual Overhaul Spec (`mods/visual-overhaul/`)
 
-Staging `27314317` uses renderer offsets `0x5A0` and `0x5C0` for grass
-distances, `0x788` for terrain LOD, `0x878` for the quality preset and
-`0x93C` for clod reach. The grass vertex shader and three terrain fragment
-shaders require matching patches for this depot. A matching stock digest
-is required for each enabled shader variant.
+Staging 3 `27397682`, Public `27366926` and Staging 2 `27314317` use the same
+renderer offsets for grass distances (`0x5A0`, `0x5C0`), terrain LOD (`0x788`),
+quality preset (`0x878`) and clod reach (`0x93C`). Both newer profiles use
+the same shader deltas as Staging 2. The loader selects each variant by
+stock digest, including the grass vertex and three terrain fragment shaders.
 
 ## 1. Scope & Clean-Room Ownership
 
-Unified freestanding Win64 runtime plugin + multi-lane shader pack (`mods/visual-overhaul/` → `visual_overhaul.dll`, schema `2`, plugin priority `38`, shader-pack priority `110`, conflicts with `materials` and `heavy-shaders`, recommends `vehicle-optimization`) targeting **Dirt Town** Steam App `5275590` on Staging builds `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`.
+Unified freestanding Win64 runtime plugin + multi-lane shader pack (`mods/visual-overhaul/` → `visual_overhaul.dll`, schema `2`, plugin priority `38`, shader-pack priority `110`, conflicts with `materials` and `heavy-shaders`, recommends `vehicle-optimization`) targeting **Dirt Town** Steam App `5275590` on Staging builds `27397682`, `27314317`, `27290801`, and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`.
 
 - **Zero stock asset redistribution**: stock shaders are never committed or bundled; modified game shaders reconstruct locally via `DTDP0001` `.dxilpatch` deltas into three independent shader lanes (`shaders/`, `shaders_clean/`, `shaders_procedural/`) alongside user-editable TOML presets (`presets/*.toml`).
 - **Clean-room embedded screen-space passes**: all four SM 6.2 HLSL shaders (`gtao_main.hlsl`, `gtao_bilateral.hlsl`, `fullscreen_vs.hlsl`, `heavy_post_apply.hlsl`) compile via DXC at build time and embed directly into `visual_overhaul.dll`.
@@ -79,7 +79,17 @@ When `master_enable == 0`, all built-in categories resolve to `lane_stock`. When
 | `ImGui::Render` (×4, frame-boundary reload) | `hook_call` (chained) | `0x7BF612`, `0x7CB05A`, `0x82FF5E`, `0x842363 -> 0x18152F0` | `0x78E8F2`, `0x798BDA`, `0x7F7508`, `0x8083B3 -> 0x17A1FB0` |
 | SDL3 GPU thunks (12 chained hooks incl. 3 DrawGPU) | `hook_sdl_thunk` | `td=0x73200, sd=0x780E0` | `td=0x0, sd=0x0` |
 
-### Staging runtime bindings
+### Current Public and Staging runtime bindings
+
+| Hook | Public `27366926` | Staging 3 `27397682` |
+|---|---|---|
+| Mesh upload calls → target | `0xC2A52E`, `0xC2A554` → `0x134AA50` | `0xC927EE`, `0xC92814` → `0x13EB390` |
+| Shader read calls → target | `0x134C6A7`, `0x134C7DD` → `0x134BD50` | `0x13ECFE7`, `0x13ED11D` → `0x13EC690` |
+| Scene post call → target | `0xC61804` → `0xC470B0` | `0xCC9B5C` → `0xCAF530` |
+| Shader reload | `0xC4F5C0` | `0xCB7A40` |
+| GPU context, scene color, normal-depth | `+0xB88`, `+0xB98`, `+0xBA0` | `+0xB88`, `+0xB98`, `+0xBA0` |
+
+### Earlier Staging runtime bindings
 
 | Hook or renderer offset | Staging `27267753` | Staging `27290801` |
 |---|---|---|
@@ -91,20 +101,24 @@ When `master_enable == 0`, all built-in categories resolve to `lane_stock`. When
 
 ### Offline port verification
 
-Reconstruction against stock shader bytes passed for all 33 Heavy, 16 Clean
-and 7 Procedural variants on Public `27184849` and both Staging builds.
-Legacy `27140130` reconstructed 31 Heavy, 14 Clean and all 7 Procedural
-shaders. The two optional glass-paint fragment shaders are absent from
-that stock depot. A standalone install on each copied build reconstructed
-the same counts and validated the two-array, 22-layer BC7 atlas with
-1024 × 1024 textures and 11 mip levels. DXC v1.10.2611 compiled the four
-embedded SM 6.2 shaders. Its validator accepted those four shaders and all
-96 distinct reconstructed shaders across the builds. The Win64 plugin
-compiled and linked with Clang and LLD.
+On all six non-Legacy builds the installer reconstructed 33 Heavy, 16 Clean
+and 7 Procedural shaders. Legacy `27140130` reconstructed 31 Heavy, 14 Clean
+and all 7 Procedural shaders because its depot lacks the two optional
+glass-paint fragments. The seven builds passed the compiled shader interface
+checks against their own stock sampler layouts. The validator in DXC
+v1.10.2611 accepted all 103 distinct reconstructed shaders and the four
+embedded SM 6.2 shaders. The two-array, 22-layer BC7 atlas has 1024 × 1024
+textures and 11 mip levels.
 
-The runtime offset verifier passed on all four hash-matched executables.
-Stock post-processing reads the scene color and normal-depth offsets shown
-above. Stock shader reload uses the GPU context at the listed offset.
+The Win64 plugin compiled and linked with Clang and LLD. All seven native
+profiles matched the expected direct calls and SDL thunks. The current
+Public and Staging 3 builds read scene color and normal-depth and reload
+shaders using the GPU context at the renderer offsets shown above.
+
+Installation and removal restored each copied build byte for byte. Six full
+copies also passed loader deployment, reapplication and removal alongside
+Flowing Water. The `27314317` fixture contained only the stock executable
+and shaders, so it covered the standalone installer only.
 
 A prior offscreen Proton run on Staging `27290801` initialized the plugin
 with Full Heavy. Atlas GPU upload, GTAO execution and rendered parity on a

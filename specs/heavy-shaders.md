@@ -1,17 +1,31 @@
 # Heavy Shaders & Materials Spec (`mods/heavy-shaders/`)
 
-Staging `27314317` uses renderer offsets `0x5A0` and `0x5C0` for grass
-distances, `0x788` for terrain LOD, `0x878` for the quality preset and
-`0x93C` for clod reach. The grass vertex shader and three terrain fragment
-shaders require matching patches for this depot. A matching stock digest
-is required for each enabled shader variant.
+Staging 3 `27397682`, Public `27366926` and Staging 2 `27314317` use the same
+renderer offsets for grass distances (`0x5A0`, `0x5C0`), terrain LOD (`0x788`),
+quality preset (`0x878`) and clod reach (`0x93C`). Both newer profiles use
+the same shader deltas as Staging 2. The loader selects each variant by
+stock digest, including the grass vertex and three terrain fragment shaders.
 
 ## 1. Scope & Clean-Room Ownership
 
-Standalone freestanding Win64 runtime plugin + shader pack (`mods/heavy-shaders/` → `heavy_shaders.dll`, schema v2, plugin priority `38`, shader-pack priority `105`, conflicts with `materials`, recommends `vehicle-optimization`) targeting **Dirt Town** Steam App `5275590` on Staging builds `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`. Uses proper UTF-8 ↔ UTF-16 (`CreateFileW` / `GetModuleFileNameW`) for Windows/Steam paths and includes `"dt_vehicle_opt_api.h"` directly.
+Standalone freestanding Win64 runtime plugin + shader pack (`mods/heavy-shaders/` → `heavy_shaders.dll`, schema v2, plugin priority `38`, shader-pack priority `105`, conflicts with `materials`, recommends `vehicle-optimization`) targeting **Dirt Town** Steam App `5275590` on Staging builds `27397682`, `27314317`, `27290801`, and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`. Uses proper UTF-8 ↔ UTF-16 (`CreateFileW` / `GetModuleFileNameW`) for Windows/Steam paths and includes `"dt_vehicle_opt_api.h"` directly.
 
 - **Zero stock asset redistribution**: stock shaders are never committed or bundled; modified game shaders reconstruct locally via `DTDP0001` `.dxilpatch` deltas.
 - **Clean-room embedded screen-space passes**: all four SM 6.2 screen-space HLSL shaders (`gtao_main.hlsl`, `gtao_bilateral.hlsl`, `fullscreen_vs.hlsl`, `heavy_post_apply.hlsl`) are authored clean-room under `mods/heavy-shaders/shaders/`, compiled via DXC at build time, and embedded directly into `heavy_shaders.dll` (zero runtime `.dxil` files for Pass D).
+
+### Matching the Heavy lane
+
+Standalone Heavy Shaders and the Heavy lane of Visual Overhaul share a
+22-layer BC7 atlas and the same authored grass and vehicle shader recipe.
+Keep the atlas and shader deltas together. Earlier standalone payloads had
+different vehicle finishes on layers 4–7 and an obsolete wear mask on layer
+20. The latter measured 10.01 dB on the red channel against the current
+source, below the 36 dB minimum in Material Law 7.
+
+For version 0.1.1 the Heavy lane was rebuilt from the corrected atlas for
+each supported stock input. All 229 reconstructed shaders match the Visual
+Overhaul Heavy lane byte for byte across seven builds. There are 61 distinct
+stock shader variants. Legacy omits both optional glass-paint fragments.
 
 ## 2. Shared Interface Contracts
 

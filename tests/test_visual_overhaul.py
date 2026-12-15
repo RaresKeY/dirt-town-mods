@@ -47,6 +47,41 @@ def _make_synthetic_dtmat(width: int = 16, layers: int = 16, version: int = 2) -
 
 
 class TestVisualOverhaul(unittest.TestCase):
+    def test_visual_packs_agree_on_supported_builds_and_shader_reuse(self) -> None:
+        required = {"27397682", "27366926", "27314317", "27290801", "27267753", "27184849", "27140130"}
+        for slug in ("visual-overhaul", "materials", "heavy-shaders", "flowing-water"):
+            with self.subTest(slug=slug):
+                root = ROOT / "mods" / slug
+                meta = json.loads((root / "mod.json").read_text(encoding="utf-8"))
+                builds = meta["supported_steam_builds"]
+                self.assertTrue(required.issubset(builds))
+                by_digest = dict(zip(meta["supported_exe_sha256"], builds, strict=True))
+                self.assertEqual(len(by_digest), len(builds))
+                for digest, build_id in by_digest.items():
+                    self.assertEqual(core.KNOWN_STOCK_BUILDS[digest][0], build_id)
+                if slug == "flowing-water":
+                    continue
+                with patch.object(sys, "path", list(sys.path)):
+                    installer = build_release._load_module(f"{slug}_installer_test", root / "install.py")
+                self.assertEqual(installer.KNOWN_EXE_SHAS, by_digest)
+                with tempfile.TemporaryDirectory() as td:
+                    shaders = Path(td)
+                    baseline, current = b"DXBC-main", b"DXBC-staging2"
+                    (shaders / "grass_vs.dxil").write_bytes(current)
+                    for suffix, stock in (("", baseline), (".27314317", current)):
+                        (shaders / f"grass_vs{suffix}.dxilpatch").write_bytes(
+                            dxilpatch.build_dxil_patch(stock, b"DXBC-mod")
+                        )
+                    for build_id in ("27366926", "27397682"):
+                        chosen = installer.select_patches(shaders, shaders, build_id)
+                        self.assertEqual(chosen["grass_vs"].name, "grass_vs.27314317.dxilpatch")
+                        self.assertEqual(dxilpatch.apply_dxil_patch(current, chosen["grass_vs"].read_bytes()), b"DXBC-mod")
+                    (shaders / "grass_vs.dxil").write_bytes(b"DXBC-different")
+                    output = shaders / "output"
+                    with self.assertRaisesRegex(ValueError, "Stock DXIL SHA-256 mismatch"):
+                        installer.reconstruct_dir(shaders, shaders, output, "27397682")
+                    self.assertFalse((output / "grass_vs.dxil").exists())
+
     def test_manifest_conflict_symmetry_and_shipped_presets(self) -> None:
         vo_dir = ROOT / "mods" / "visual-overhaul"
         vo_meta = json.loads((vo_dir / "mod.json").read_text(encoding="utf-8"))
@@ -56,7 +91,7 @@ class TestVisualOverhaul(unittest.TestCase):
         self.assertEqual(vo_meta["schema"], 2)
         self.assertEqual(vo_meta["id"], "visual-overhaul")
         self.assertEqual(vo_meta["name"], "Dirt Town Visual Overhaul")
-        self.assertEqual(vo_meta["version"], "1.0.1")
+        self.assertEqual(vo_meta["version"], "1.0.2")
         self.assertEqual(vo_meta["plugin"]["dll"], "visual_overhaul.dll")
         self.assertEqual(vo_meta["plugin"]["abi_version"], 1)
         self.assertEqual(vo_meta["plugin"]["priority"], 38)
