@@ -14,6 +14,7 @@ static void check_layout(uint32_t riding, uint32_t first, uint32_t second,
     constexpr uint64_t callback = 0x7ff612345678ull;
     if (riding == 0x1160) std::memcpy(&avatar[0x1198], &callback, sizeof(callback));
     if (riding == 0x1180) std::memcpy(&avatar[0x11B8], &callback, sizeof(callback));
+    if (riding == 0x11A0) std::memcpy(&avatar[0x11D8], &callback, sizeof(callback));
     Walker expected = avatar;
     std::memset(&expected[first], 0, 5);
     std::memset(&expected[second], 0, 12);
@@ -31,11 +32,13 @@ int main() {
     check_layout(0xF40, 0x1198, 0x11A0, 0x11E0, 0x12FC, 0x14EC);
     check_layout(0x1160, 0x13B8, 0x13C0, 0x1400, 0x151C, 0x170C);
     check_layout(0x1180, 0x13D8, 0x13E0, 0x1420, 0x153C, 0x172C);
+    check_layout(0x11A0, 0x13F8, 0x1400, 0x1440, 0x155C, 0x174C);
     Walker avatar;
     avatar.fill(0xFF);
     const Walker before = avatar;
     dt_hide_avatar_tools(nullptr, 0x1160);
     dt_hide_avatar_tools(avatar.data(), 0);
+    dt_hide_avatar_tools(avatar.data(), 0x11C0);
     dt_hide_avatar_tools(avatar.data(), UINT32_MAX);
     assert(avatar == before);
 }

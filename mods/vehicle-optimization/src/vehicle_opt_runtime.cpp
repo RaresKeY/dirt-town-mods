@@ -1,7 +1,7 @@
 /* Dirt Town Stock Vehicle Optimization — Native Runtime Plugin (vehicle_optimization.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 55).
- * Supports Steam App 5275590 Builds 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Distance-based Multi-LOD + Dynamic Load: chains ReadPackOrFile (LoadDigm,
@@ -122,6 +122,8 @@ namespace {
 using namespace dt_vopt;
 
 constexpr char kTag[] = "vehicle-opt";
+constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
+constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
@@ -344,6 +346,32 @@ struct VehicleOptBuildTable {
     uint32_t ui_end_combo;
     uint32_t ui_selectable;
     uint32_t ui_default_focus;
+};
+
+constexpr VehicleOptBuildTable kBuild27366926 = {
+    0x8D77EAu, 0xED3282u, 0xF15609u, 0x1336D80u,
+    0xF155E1u, 0x1334250u,
+    0xC2A52Eu, 0x134AA50u,
+    0xC638ACu, 0xC62DB8u, 0xC47AD5u, 0xC373A0u,
+    0xB78u, 0x8D30u, 0x165A0u,
+    0x61Cu, 0x62Cu, 0x63Cu, 0x878u,
+    0x134C6A7u, 0x134C7DDu, 0x134BD50u,
+    0x615E0, 0x144E80u,
+    0x13418B0u, 0x17D0210u, 0x17D0230u, 0x17D0D70u, 0x12DE280u,
+    0x17D04B0u, 0x1861DA0u, 0x1862400u, 0x1871290u, 0x17D16E0u,
+};
+
+constexpr VehicleOptBuildTable kBuild27397682 = {
+    0x926A2Au, 0xF4CB32u, 0xF8A549u, 0x13D76C0u,
+    0xF8A521u, 0x13D4B90u,
+    0xC927EEu, 0x13EB390u,
+    0xCCC0E3u, 0xCCB177u, 0xCAFF55u, 0xC9F810u,
+    0xB78u, 0x8D30u, 0x16790u,
+    0x61Cu, 0x62Cu, 0x63Cu, 0x878u,
+    0x13ECFE7u, 0x13ED11Du, 0x13EC690u,
+    0x102920, 0x1F9EC0u,
+    0x13E21F0u, 0x1871650u, 0x1871670u, 0x18721B0u, 0x136B780u,
+    0x18718F0u, 0x19031E0u, 0x1903840u, 0x19126D0u, 0x1872B20u,
 };
 
 constexpr VehicleOptBuildTable kBuild27314317 = {
@@ -2299,7 +2327,11 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const VehicleOptBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27314317Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27397682Sha)) {
+        tbl = &kBuild27397682;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27366926Sha)) {
+        tbl = &kBuild27366926;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27314317Sha)) {
         tbl = &kBuild27314317;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
         tbl = &kBuild27290801;
