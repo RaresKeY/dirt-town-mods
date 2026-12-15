@@ -19,25 +19,34 @@ struct StockSnapshot {
     uint32_t in_cab = 0u;
     uint32_t invalid_signals = 0u;
     uint32_t max_rpm = 0u;
-    uint32_t max_running_milli = 0u;
+    uint32_t max_starter_milli = 0u;
+    uint32_t max_rpm_target = 0u;
+    uint32_t max_idle_rpm = 0u;
     uint32_t continuing_mask = 0u;
     uint32_t coasting_mask = 0u;
     uint32_t low_gain_mask = 0u;
+    uint32_t slow_stop_mask = 0u;
 
-    void observe(float rpm, float running_signal, bool is_running, bool cab, bool keep) {
+    void observe(float rpm, float starter, bool is_running, bool cab, bool keep,
+                 float rpm_target = 0.0f, float idle_rpm = 0.0f) {
         ++matched;
         if (keep) ++eligible;
         if (is_running) ++running;
         if (dt_eng::isfinite_f(rpm) && rpm >= 50.0f) ++spinning;
         if (cab) ++in_cab;
-        if (!dt_eng::isfinite_f(rpm) || !dt_eng::isfinite_f(running_signal)) ++invalid_signals;
-        if (dt_eng::isfinite_f(rpm)) {
-            const auto value = static_cast<uint32_t>(dt_eng::clampf(rpm, 0.0f, 20000.0f));
-            if (value > max_rpm) max_rpm = value;
-        }
-        if (dt_eng::isfinite_f(running_signal)) {
-            const auto value = static_cast<uint32_t>(dt_eng::clampf(running_signal, 0.0f, 2.0f) * 1000.0f);
-            if (value > max_running_milli) max_running_milli = value;
+        if (!dt_eng::isfinite_f(rpm) || !dt_eng::isfinite_f(starter)
+            || !dt_eng::isfinite_f(rpm_target) || !dt_eng::isfinite_f(idle_rpm)) ++invalid_signals;
+        auto observe_rpm = [](float rpm_value, uint32_t& peak) {
+            if (!dt_eng::isfinite_f(rpm_value)) return;
+            const auto value = static_cast<uint32_t>(dt_eng::clampf(rpm_value, 0.0f, 20000.0f));
+            if (value > peak) peak = value;
+        };
+        observe_rpm(rpm, max_rpm);
+        observe_rpm(rpm_target, max_rpm_target);
+        observe_rpm(idle_rpm, max_idle_rpm);
+        if (dt_eng::isfinite_f(starter)) {
+            const auto value = static_cast<uint32_t>(dt_eng::clampf(starter, 0.0f, 2.0f) * 1000.0f);
+            if (value > max_starter_milli) max_starter_milli = value;
         }
     }
 };
@@ -61,6 +70,20 @@ struct ReplaceLossLog {
     static constexpr uint32_t kSessionLimit = 12u;
     HealthLogGate gate{};
     uint32_t previous_mask = 0u;
+    uint32_t ran_after_start = 0u;
+
+    // A failed crank can also fall below idle. Suppress spin-down only for
+    // machines that made it past the starter and into sustained playback.
+    void observe_mirror(uint32_t slot, bool acquired, bool starting, bool running) {
+        const auto bit = 1u << slot;
+        if (acquired || starting) ran_after_start &= ~bit;
+        if (running && !starting) ran_after_start |= bit;
+    }
+
+    uint32_t lost_mirrors(const StockSnapshot& stock, uint32_t ready, bool sdl_failure) const {
+        const auto expected = sdl_failure ? 0u : (stock.slow_stop_mask & ran_after_start);
+        return previous_mask & stock.continuing_mask & ~ready & ~expected;
+    }
 
     bool allow(uint64_t now_ms) {
         return gate.emitted < kSessionLimit && gate.allow(true, now_ms);
@@ -68,16 +91,16 @@ struct ReplaceLossLog {
 
     // Only compare slots matched by machine before the sweep. A normal
     // stop, despawn or slot reuse is not evidence that replacement failed.
-    bool lost_readiness(const StockSnapshot& stock, uint32_t ready) const {
+    bool lost_readiness(const StockSnapshot& stock, uint32_t ready, bool sdl_failure = false) const {
         if (!previous_mask) return false;
         if (!stock.audio_present || !stock.mutex_acquired) return true;
-        return (previous_mask & (stock.low_gain_mask | (stock.continuing_mask & ~ready))) != 0u;
+        return (previous_mask & stock.low_gain_mask) || lost_mirrors(stock, ready, sdl_failure);
     }
 
     template<size_t N>
     void format(char (&out)[N], const StockSnapshot& stock, uint32_t ready,
                 bool active_output, const dt_eng_fallback::SdlOutputHealth& output) const {
-        const auto lost = previous_mask & stock.continuing_mask & ~ready;
+        const auto lost = lost_mirrors(stock, ready, output.last_fail_stage != dt_eng_fallback::kOutOk);
         const char* cause = !stock.audio_present ? "no-manager"
                           : !stock.mutex_acquired ? "no-lock"
                           : !lost ? "low-gain"
@@ -136,7 +159,9 @@ void format_health(char (&out)[N], const StockSnapshot& stock,
     field(" cab=", stock.in_cab);
     field(" invalid=", stock.invalid_signals);
     field(" rpm_max=", stock.max_rpm);
-    field(" running_max_milli=", stock.max_running_milli);
+    field(" starter_max_milli=", stock.max_starter_milli);
+    field(" rpm_target_max=", stock.max_rpm_target);
+    field(" idle_max=", stock.max_idle_rpm);
     field(" mirrors=", mirror_count);
     field(" mixed=", pool.count_mixed_voices());
 

@@ -9,7 +9,7 @@ Standalone freestanding `client_only` Win64 plugin (`engine_sounds.dll`, priorit
 - **40-Voice Stereo 3D Polyphonic Mixer (`src/engine_voice_pool.h`)**: Supports up to 40 concurrent voices (32 stock mirrors + 8 custom service vehicles) with closest-12 distance-priority mixing (cab-occupied vehicles always win priority), 4-point cubic Hermite loop resampling + per-sample gain/pitch/panning smoothing (`cur_gain_l`/`cur_gain_r`, `~2.6 ms`) + `256`-sample live undercarriage clip crossfade + `192`-sample overlapping one-shot retrigger tails + `24`/`64`-sample one-shot edge micro-fades, smooth fade-out on voice cull/deactivation, single-stage float summation (`render_float()`) feeding one final stereo soft limiter and 16-bit quantization pass, stereo 48 kHz PCM16 equal-power spatial panning from `DtCamera::yaw` (centered equal L/R when `cab_camera == true`), smooth bounded Doppler pitch shift (`+/- 12%` clamp with spawn/teleport immunity), stationary `HydrostaticGovernor` hydraulic pump whine pitch tracking RPM + load at 0 m/s, single-stage inverse-square rolloff, float gravel/track contact intensity, flooded/shut-off stalling (`running_hint == 0`), `shots_gain` + cab attenuation on one-shots, O(1) NaN-safe math, strict PCM16 mono WAV `fmt ` & overflow validation, calibrated stock-matched output trim (`kEngineMixTrim = 0.28f`) synced live to Dirt Town's `Settings::volume` (`get_settings` `0xA22CB0 + 0x14` / `0x9E6C90 + 0x0C`), `AudioManager::muted` (`+0x1A98`), pause/menu & Windows minimize mute with `SDL_ClearAudioStream` + `128`-frame (`2.7 ms`) cosine ramp-to-zero flush (`0x13CF140` / `0x135BF40`), `128 ms` (`24576 B`) push-stream hitch cushion, audio-device open retry cooldown, and zero heap allocation in the audio mix path.
 - **Public Service ABI (`sdk/dt_engine_sounds_api.h` -> `"dt.engine_sounds"` v1)**: Registered transactionally via `DtHostApi::register_service`. Exposes the 12 built-in stock WAV banks as an optional fallback for third-party vehicle mods (and for `vehicle-framework` blueprints that reference a built-in stock profile without bundling their own WAV bank), allowing callers to acquire/update/release voices, pass per-profile or live per-frame `DtEngineContactKind` overrides (`DT_ENG_CONTACT_AUTO .. DT_ENG_CONTACT_NONE`), trigger one-shots (`Start`/`Stop`/`BOV`/`Limiter`), adjust global `DtEngineLayerMix` and `set_track_gain`/`get_track_gain` trims (additive tail checked via `DT_ENG_API_HAS_FIELD`), and register custom WAV banks (fast metadata validation checking `engine_idle_ext.wav` presence in `< 0.05 ms` without blocking startup on 17-WAV disk decode, deferring PCM decoding to the background loader on first voice demand with atomic `VirtualFree` rollback on failure and clean upgrade of unloaded placeholder profiles).
 - **On-Demand Asynchronous Per-Bank WAV Loader (`src/engine_voice_pool.h`, `src/plugin_main.cpp`)**: Eliminates Frame-1 `UpdateCamera` disk I/O hitches by performing **zero** eager built-in WAV loading at startup (0 files read, 0 worker threads spawned until an active stock vehicle or API voice actually requests a bank). Tracks per-bank atomic `BankLoadState` (`Unloaded -> Loading -> Loaded / Failed`) and a lock-free `bank_request_mask` serviced by a lazily created persistent Win32 worker thread woken via auto-reset `CreateEventW`/`SetEvent` using worker-private `.bss` path/log scratch buffers. Alias profiles (`tractor_diesel -> dozer_diesel`) resolve via `resolve_bank_owner_index()` to share one physical bank with zero duplicate disk reads or RAM. While a requested bank is `Loading`, active voices output clean silence and smoothly fade in (`crank_env = 0.0f` reset on binding) as soon as the bank publishes with `__ATOMIC_RELEASE`. Uses 64-bit word-copy `memcpy`/`memset` (`__builtin_memcpy_inline`), and joins/closes the worker thread cleanly in `hook_destroy_gpu_device()` (never waiting inside `DllMain`).
-- **Stock Vehicle Modes (`Replace Stock` default / `Blend` / `Off (API Only)`)**: Available on all supported builds via `AudioManager::MixBlock` and all 3 `SampleEngine` call sites inside `MixBlock`. Defaults to `Replace Stock` on supported builds (overridable via `settings.engine_sounds.toml` and live **MOD SETTINGS**) now that custom vehicles do not depend on `engine-sounds`. Scales synthesized engine samples + cab body rumble (`+off_voice_cab_res_a/b`) BEFORE spatial reflections/reverb so `Replace Stock` has zero stock reflection/reverb bleed while leaving gain smoothers and non-engine material/rolling sub-channels intact. Uses 32-voice mirror parity with stable `Machine*` (`+0x00`) keying, live cab detection, stereo power/azimuth recovery from `aim_l/aim_r`, and `running` start/stop edge detection. Per-voice & output readiness gating (`src/stock_fallback.h`) publishes lock-free `Machine*` readiness and SDL output liveness (open + resumed + actively pushing + confirmed draining, with `500 ms` stall & stale-pump watchdogs, bounded-rate bank/SDL failure logging, and ~`6 ms` anti-click stock gain ramps) so matched stock voices are NEVER attenuated while a mirror voice is missing/culled, its WAV bank is loading/failed, or the replacement SDL stream is unavailable, muted, or stalled. Window minimize mute classifies SDL3 `SDL_EVENT_WINDOW_MINIMIZED` (`0x209`) vs `RESTORED`/`MAXIMIZED`/`SHOWN`/`FOCUS_GAINED` (`0x20B`/`0x20A`/`0x202`/`0x20E`) without misclassifying `SDL_EVENT_WINDOW_RESIZED` (`0x206`). Configured live in **MOD SETTINGS** (including layer balance trims) and saved atomically to `<settings_dir>/settings.engine_sounds.toml`.
+- **Stock Vehicle Modes (`Replace Stock` default / `Blend` / `Off (API Only)`)**: Available on all supported builds via `AudioManager::MixBlock` and all 3 `SampleEngine` call sites inside `MixBlock`. Defaults to `Replace Stock` on supported builds (overridable via `settings.engine_sounds.toml` and live **MOD SETTINGS**) now that custom vehicles do not depend on `engine-sounds`. Scales synthesized engine samples + cab body rumble (`+off_voice_cab_res_a/b`) BEFORE spatial reflections/reverb so `Replace Stock` has zero stock reflection/reverb bleed while leaving gain smoothers and non-engine material/rolling sub-channels intact. Uses 32-voice mirror parity with stable `Machine*` (`+0x00`) keying, live cab detection, stereo power/azimuth recovery from `aim_l/aim_r`, and starter and RPM target checks for start/stop transitions. Per-voice & output readiness gating (`src/stock_fallback.h`) publishes lock-free `Machine*` readiness and SDL output liveness (open + resumed + actively pushing + confirmed draining, with `500 ms` stall & stale-pump watchdogs, bounded-rate bank/SDL failure logging, and ~`6 ms` anti-click stock gain ramps) so matched stock voices are NEVER attenuated while a mirror voice is missing/culled, its WAV bank is loading/failed, or the replacement SDL stream is unavailable, muted, or stalled. Window minimize mute classifies SDL3 `SDL_EVENT_WINDOW_MINIMIZED` (`0x209`) vs `RESTORED`/`MAXIMIZED`/`SHOWN`/`FOCUS_GAINED` (`0x20B`/`0x20A`/`0x202`/`0x20E`) without misclassifying `SDL_EVENT_WINDOW_RESIZED` (`0x206`). Configured live in **MOD SETTINGS** (including layer balance trims) and saved atomically to `<settings_dir>/settings.engine_sounds.toml`.
 
 ### Mixer settings persistence
 
@@ -57,17 +57,15 @@ returns `DT_MOD_ERR_UNSUPPORTED_BUILD` before any hook is registered.
 - Verified by `mods/engine-sounds/tests/test_engine_sounds.cpp` (ASan+UBSan), `tests/test_plugins_freestanding.py`, `tests/test_vehicle_and_audio_mods.py`, and `scripts/verify_plugin_offsets.py`.
 
 The Linux host test `tests/test_engine_sounds_build.py` checks profile selection
-and hook registration with the seven manifest hashes. On the four builds
-sharing the latest audio layout, `mods/engine-sounds/tests/test_stock_bridge.cpp`
-runs the production callbacks with synthetic hauler and dozer voice records,
-an unmatched neighboring voice, the shipped WAV files and a simulated draining
-SDL queue. It checks that stock audio plays during bank loading and that
-replacement PCM continues after the start sound ends, through steady idle
-in exterior and cab views, and under throttle. It also checks loss and recovery
-when the running flag clears at idle RPM, exterior gain drops below the audible
-threshold or the SDL queue read fails. Stock audio returns as soon as the
-replacement loses readiness and stays available until playback resumes and
-drains. Live vehicle data and physical playback need a game check.
+and hook registration with the seven manifest hashes. On all seven builds,
+`mods/engine-sounds/tests/test_stock_bridge.cpp` runs the production callbacks
+with synthetic hauler and dozer voice records, an unmatched neighboring
+voice, the shipped WAV files and a simulated draining SDL queue. It checks that stock audio plays during bank loading and that
+replacement PCM continues after the starter disengages, through steady idle
+in exterior and cab views, under throttle and on returning to idle. It checks
+genuine shutdown with residual RPM, low exterior gain and SDL queue failures.
+Stock audio returns as soon as the replacement loses readiness and stays
+available until playback resumes and drains. Live vehicle data and physical playback need a game check.
 
 ## 4. Bug Fix & Verification — No engine audio in Replace Stock
 
@@ -171,9 +169,12 @@ Export diagnostics soon after an unexpected return to stock audio. By default
 the exported `logs/dt_mod_loader.log` tail can include a `Replace readiness lost`
 entry when a previously ready mirror becomes unavailable during Replace.
 The main thread emits at most one entry every five seconds and 12 per plugin
-session. Startup, mute, a stopped engine at rest and leaving Replace do not
-trigger an entry. The main thread matches machines before mirror slots can be
-reused, then records only fixed labels and numeric aggregates.
+session. Mute, a stopped engine at rest and leaving Replace do not trigger
+an entry. The main thread matches machines before mirror slots can be reused,
+then records only fixed labels and numeric aggregates. Expected spin-down
+after successful ignition stays quiet once both RPM values have dropped
+below the stock loop threshold. A failed crank, a loss above the threshold
+or an SDL fault can still trigger an entry.
 
 - `gate` identifies the observed condition. `no-manager` and `no-lock` mean the
   stock voice snapshot was unavailable. `low-gain` means the game supplied
@@ -181,7 +182,7 @@ reused, then records only fixed labels and numeric aggregates.
   `mirror-inactive` distinguish mixer, output stream and individual voice gates.
 - `prior_ready` and `ready` count voices eligible for stock attenuation before
   and after the main-thread update. `lost_coasting` counts continuing mirrors
-  that lost readiness with the running flag clear and at least 50 RPM.
+  that lost readiness while winding down at 50 RPM or more.
   `lost_low_gain` counts previously ready machines rejected by the exterior
   gain check. These observations can also occur during normal spin-down or
   camera movement. Only a recording or live check can establish what was heard.
@@ -189,11 +190,34 @@ reused, then records only fixed labels and numeric aggregates.
 For periodic snapshots, close the game, set `diagnostics_logging = 1` in `<settings_dir>/settings.engine_sounds.toml`, then restart and reproduce the issue. This is off by default. It adds at most one `Audio health:` line every five seconds, capped at 60 lines per plugin session, including:
 
 - Stock mode (`0` = Off/API only, `1` = Blend, `2` = Replace), user/runtime mute flags, whether the stock voice snapshot and mutex read succeeded.
-- Aggregate stock/matched/eligible/running/spinning/cab voice counts, maximum observed RPM/running target, and invalid numeric signal count. `running_max_milli = 1000` means the observed running target was `1.0`.
+- Aggregate stock/matched/eligible/running/spinning/cab voice counts and the number of invalid numeric signals. `starter_max_milli = 1000` means a starter target was `1.0`. `rpm_max`, `rpm_target_max` and `idle_max` report the peak smoothed RPM, RPM target and idle reference across matched voices. Each peak can come from a different vehicle.
 - Mirror/mixed/ready counts, unique bank loading/loaded/failed counts, and replacement output open/drain/push/queue state and most recent failure stage. `ready` counts voices eligible for stock attenuation, not merely loaded WAV banks. A muted frame reports `snapshot = 0` because no new stock voice read occurred.
 
 These snapshots contain numeric aggregates only, with no player names, paths, or machine pointer identifiers. Set `diagnostics_logging = 0` and restart to disable periodic snapshots. The publisher and native regression suite share the same readiness function. Unavailable banks, missing or culled mirrors, unavailable output, mute, shutdown and stale publication preserve stock audio.
 
-The [December 12 report](https://github.com/RaresKeY/dirt-town-mods/issues/3) on build `27314317` (start sound audible, idle sounds stock) still needs a live reproduction. In the simulated bridge, clearing the running flag while holding hauler or dozer idle RPM allows the stop tail to play before the mirror loses readiness. The stream still drains at that transition. The report needs a capture from the affected vehicle in cab and exterior views to establish whether that condition occurs in game.
+### Replacement returning to stock after startup
+
+The [December 12 report](https://github.com/RaresKeY/dirt-town-mods/issues/3)
+on build `27314317` described stock idle after an audible replacement start.
+A Staging 3 Dozer run on `27397682` reproduced the readiness loss at 732 RPM
+with a draining SDL stream. Earlier versions interpreted the starter target
+as a persistent running flag, so releasing the starter triggered the stop sound
+and the mirror faded out.
+
+The stock bridge now reads the starter target, raw RPM target, smoothed RPM
+and idle reference under the game audio mutex. Across all seven profiles the
+starter clears on ignition, and stock engine loops fade in above 60% of the
+vehicle's idle reference. The bridge keeps the mirror active during cranking
+or while the target exceeds that threshold. Using the target allows a real
+shutdown to start the stop tail even while smoothed RPM remains high. Smoothed
+RPM still drives the sound and preserves the existing low-speed coast-down.
+The public engine service keeps its explicit `running_hint` behavior.
+
+On Public `27366926` the Dozer retained one mixed and ready voice after the
+starter disengaged, at 796 RPM, under throttle at 1130 RPM and back at idle
+at 801 RPM. After dismount the mixer went inactive at 92 RPM and the engine
+returned to rest. A native regression verifies that this low-speed shutdown
+restores stock audio quietly, while failed cranking at the same speed still
+produces a diagnostic.
 
 The Win64 builder keeps `-O2` and disables automatic loop unrolling to keep the DLL under the 256 KiB size limit on Clang 23. The mixer and its runtime settings are unchanged.

@@ -52,7 +52,11 @@ int32_t DisableThreadLibraryCalls(void*) { std::abort(); }
 namespace {
 alignas(16) uint8_t manager[0xF000]{};
 alignas(16) uint8_t voices[2 * 0x1B20]{};
-uint8_t* const matched = voices + 0x1B20;
+uint8_t* matched;
+struct StockLayout {
+    size_t mute, lock, vector, stride, cab, left, right, rpm, target, load, starter, idle, resonance;
+};
+StockLayout layout;
 int queued, nonzero;
 float stock;
 bool queue_error;
@@ -74,7 +78,7 @@ template<class T>
 T& field(uint8_t* p, size_t offset) { return *reinterpret_cast<T*>(p + offset); }
 
 int WIN_ABI checked_mutex(void* lock) {
-    assert(lock == manager + 0x1AF0);
+    assert(lock == manager + layout.lock);
     return 0;
 }
 void WIN_ABI checked_unlock(void* lock) { checked_mutex(lock); }
@@ -92,14 +96,14 @@ bool WIN_ABI put(void*, const void* src, int bytes) {
 }
 float WIN_ABI sample_engine(void*, void* raw) {
     auto* v = static_cast<uint8_t*>(raw);
-    field<float>(v, 0x1A3C) = field<float>(v, 0x1A40) = 1.f;
+    field<float>(v, layout.resonance) = field<float>(v, layout.resonance + 4) = 1.f;
     return 1.f;
 }
 float WIN_ABI mix_block(void* audio, int frames) {
     for (int i = 0; i < frames; ++i) {
         assert(hook_sample_engine(audio, voices) == 1.f);
         stock = hook_sample_engine(audio, matched);
-        assert(field<float>(matched, 0x1A3C) == stock && field<float>(matched, 0x1A40) == stock);
+        assert(field<float>(matched, layout.resonance) == stock && field<float>(matched, layout.resonance + 4) == stock);
     }
     return 0.75f;
 }
@@ -114,17 +118,26 @@ void tick() {
     for (int i = 0; i < 32; ++i) assert(hook_audio_mix_block(manager, 32) == 0.75f);
 }
 
-void exercise_stock_bridge(const char* machine) {
-    // Use independent layout constants. The unmatched first voice also tests stride and indexing.
-    field<uint8_t*>(manager, 0x1B78) = voices;
-    field<uint8_t*>(manager, 0x1B80) = voices + sizeof(voices);
-    field<int32_t>(manager, 0xEFD0) = 1;
+void exercise_stock_bridge(int build, const char* machine) {
+    // Keep these fixture layouts independent of the DLL's build table.
+    if (build >= 27290801)
+        layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B20, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A3C};
+    else if (build == 27267753)
+        layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B00, 0xEFCC, 0x54, 0x60, 0x68, 0x6C, 0x74, 0xE4, 0x298, 0x1A1C};
+    else
+        layout = {0x1A98, 0x1AB8, 0x1B40, 0x1AE0, 0xEF0C, 0x40, 0x4C, 0x54, 0x58, 0x60, 0xD0, 0x270, 0x19FC};
+    matched = voices + layout.stride;
+    field<uint8_t*>(manager, layout.vector) = voices;
+    field<uint8_t*>(manager, layout.vector + 8) = voices + 2 * layout.stride;
+    field<int32_t>(manager, layout.cab + 4) = 1;
     field<void*>(matched, 0) = matched;
     field<void*>(matched, 0x30) = matched;
     field<const char*>(matched, 0x10) = machine;
     field<size_t>(matched, 0x18) = std::strlen(machine);
-    field<float>(matched, 0x6C) = field<float>(matched, 0x78) = 0.6f;
-    field<float>(matched, 0x80) = 250.f;
+    field<float>(matched, layout.left) = field<float>(matched, layout.right) = 0.6f;
+    const float idle = std::strcmp(machine, "dozer") == 0 ? 732.f : 680.f;
+    field<float>(matched, layout.idle) = idle;
+    field<float>(matched, layout.rpm) = field<float>(matched, layout.target) = 250.f;
     g_pool.settings.master_gain = 1.f;
     g_stock_audio_obj = manager;
     g_audio_mutex_lock = checked_mutex;
@@ -146,13 +159,17 @@ void exercise_stock_bridge(const char* machine) {
     assert(job == g_pool.find_profile_index(bank.c_str()) && job >= 0);
     process_single_bank_request(job);
     assert(g_owned_alloc_count == 17 + 5);
-    const auto idle = g_pool.profiles[job].cfg.idle_rpm;
-    field<float>(matched, 0x80) = idle;
-    field<float>(matched, 0xFC) = 1.f;
-    // Keep the idle going past the end of the start one-shot and an entire loop in each view.
+    field<float>(matched, layout.starter) = 1.f;
+    // Starter disengages on ignition. RPM takes several blocks to catch up with the target.
     for (int frame = 0; frame < 320; ++frame) {
-        manager[0xEFCC] = frame >= 160;
+        manager[layout.cab] = frame >= 160;
+        if (frame == 15) {
+            field<float>(matched, layout.starter) = 0.f;
+            field<float>(matched, layout.target) = idle;
+        }
+        if (frame == 18) field<float>(matched, layout.rpm) = idle;
         tick();
+        assert(!g_pool.voices[0].mixer.stop_shot.active);
         if (frame == 0) assert(g_pool.voices[0].mixer.start_shot.active);
         if (frame > 80) {
             const auto& mixer = g_pool.voices[0].mixer;
@@ -160,23 +177,33 @@ void exercise_stock_bridge(const char* machine) {
             assert(mixer.idle_ext.cur_gain > 0.0005f || mixer.idle_cab.cur_gain > 0.0005f);
         }
         if (frame > 5) {
-            assert(g_stock_snapshot.running == 1 && g_stock_snapshot.max_rpm == idle);
-            assert(g_stock_snapshot.in_cab == manager[0xEFCC]);
+            assert(g_stock_snapshot.running == 1);
+            if (frame >= 18) {
+                assert(g_stock_snapshot.max_rpm == idle && g_stock_snapshot.max_starter_milli == 0);
+                assert(g_stock_snapshot.max_rpm_target == idle && g_stock_snapshot.max_idle_rpm == idle);
+            }
+            assert(g_stock_snapshot.in_cab == manager[layout.cab]);
             assert(stock == 0.f && nonzero > 0);
         }
     }
-    field<float>(matched, 0x8C) = 0.8f;
-    field<float>(matched, 0x80) = 1500.f;
-    tick();
+    field<float>(matched, layout.load) = 0.8f;
+    field<float>(matched, layout.rpm) = field<float>(matched, layout.target) = 1500.f;
+    for (int i = 0; i < 61; ++i) tick();
     assert(g_stock_snapshot.max_rpm == 1500 && g_mirror_snaps[0].load == 0.8f);
     assert(stock == 0.f && nonzero > 0);
     assert(loss_count == 0);
 
-    // RPM alone must not keep the stock signal suppressed after the stop tail.
-    field<float>(matched, 0x8C) = 0.f;
-    field<float>(matched, 0x80) = idle;
-    field<float>(matched, 0xFC) = 0.f;
+    field<float>(matched, layout.load) = 0.f;
+    field<float>(matched, layout.rpm) = field<float>(matched, layout.target) = idle;
+    for (int i = 0; i < 192; ++i) {
+        tick();
+        assert(stock == 0.f && nonzero > 0 && loss_count == 0);
+    }
+
+    // True shutdown clears the RPM target while smoothed RPM is still high.
+    field<float>(matched, layout.target) = 0.f;
     tick();
+    assert(g_pool.voices[0].mixer.stop_shot.active);
     assert(stock == 0.f && nonzero > 0 && loss_count == 0);
     for (int i = 0; i < 120 && stock == 0.f; ++i) tick();
     assert(stock == 1.f && loss_count == 1);
@@ -186,20 +213,20 @@ void exercise_stock_bridge(const char* machine) {
     assert(last_loss.find("lost_coasting=1") != std::string::npos);
     for (int i = 0; i < 300; ++i) tick();
     assert(stock == 1.f && !nonzero && loss_count == 1);
-    field<float>(matched, 0xFC) = 1.f;
+    field<float>(matched, layout.target) = idle;
     tick();
     assert(stock == 0.f && nonzero > 0);
 
     // Releasing an exterior voice at the gain threshold and bringing it back
     // must not blame SDL. Rapid gain changes share a single log budget.
-    manager[0xEFCC] = 0;
+    manager[layout.cab] = 0;
     for (int i = 0; i < 3; ++i) {
-        field<float>(matched, 0x6C) = field<float>(matched, 0x78) = 0.f;
+        field<float>(matched, layout.left) = field<float>(matched, layout.right) = 0.f;
         tick();
         assert(stock == 1.f && !nonzero && loss_count == 2);
         assert(last_loss.find("gate=low-gain") != std::string::npos);
         assert(last_loss.find("matched=1 eligible=0 running=1 spinning=1") != std::string::npos);
-        field<float>(matched, 0x6C) = field<float>(matched, 0x78) = 0.6f;
+        field<float>(matched, layout.left) = field<float>(matched, layout.right) = 0.6f;
         tick();
         assert(stock == 0.f && nonzero > 0);
     }
@@ -220,27 +247,41 @@ void exercise_stock_bridge(const char* machine) {
     assert(stock == 0.f && nonzero > 0 && loss_count == 3);
 
     dt_control_settings::now_ms += dt_eng_diag::HealthLogGate::kIntervalMs;
-    manager[0x1AD0] = 1;
+    manager[layout.mute] = 1;
     tick();
     assert(stock == 1.f && nonzero == 0 && loss_count == 3);
-    manager[0x1AD0] = 0;
+    manager[layout.mute] = 0;
     tick();
     assert(stock == 0.f && nonzero > 0);
     g_pool.settings.stock_mode = DT_ENG_STOCK_BLEND;
     publish_stock_mode();
     tick();
     assert(stock == 0.55f && nonzero > 0);
-    field<float>(matched, 0x6C) = field<float>(matched, 0x78) = 0.f;
+    field<float>(matched, layout.left) = field<float>(matched, layout.right) = 0.f;
     tick();
     assert(stock == 1.f && !nonzero && loss_count == 3);
-    field<float>(matched, 0x6C) = field<float>(matched, 0x78) = 0.6f;
+    field<float>(matched, layout.left) = field<float>(matched, layout.right) = 0.6f;
     g_pool.settings.stock_mode = DT_ENG_STOCK_REPLACE;
     publish_stock_mode();
     tick();
     assert(stock == 0.f && nonzero > 0);
-    field<float>(matched, 0xFC) = field<float>(matched, 0x80) = 0.f;
+    // Normal dismount at low RPM must restore stock quietly. A starter
+    // that never reaches idle at the same RPM must still be diagnosable.
+    field<float>(matched, layout.target) = 0.f;
+    field<float>(matched, layout.rpm) = 92.f;
+    for (int i = 0; i < 150; ++i) tick();
+    assert(stock == 1.f && nonzero == 0 && loss_count == 3);
+    field<float>(matched, layout.rpm) = 0.f;
     tick();
     assert(stock == 1.f && nonzero == 0 && loss_count == 3);
+    field<float>(matched, layout.rpm) = 92.f;
+    field<float>(matched, layout.starter) = 1.f;
+    for (int i = 0; i < 30; ++i) tick();
+    assert(stock == 0.f && nonzero > 0);
+    field<float>(matched, layout.starter) = 0.f;
+    for (int i = 0; i < 150; ++i) tick();
+    assert(stock == 1.f && loss_count == 4);
+    assert(last_loss.find("rpm_max=92") != std::string::npos);
     release_owned_allocs();
 }
 }
@@ -270,5 +311,5 @@ int main(int argc, char** argv) {
     if (build == 27267753) assert(g_build == &kBuild27267753);
     if (build == 27184849) assert(g_build == &kBuild27184849);
     if (build == 27140130) assert(g_build == &kBuild27140130);
-    if (build >= 27290801) exercise_stock_bridge(argv[3]);
+    exercise_stock_bridge(build, argv[3]);
 }

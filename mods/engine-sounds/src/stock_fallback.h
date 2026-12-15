@@ -230,6 +230,17 @@ struct SdlOutputHealth {
     }
 };
 
+// The stock starter target clears when ignition succeeds. Stock loops fade
+// in above 60% of the machine's idle reference. Use the unsmoothed target
+// here so residual RPM during a real shutdown cannot restart a mirror.
+constexpr float kStockLoopFadeFloor = 0.6f;
+inline bool stock_engine_active(float starter, float rpm_target, float idle_rpm) {
+    if (!dt_eng::isfinite_f(starter)) return false;
+    if (starter > 0.5f) return true;
+    return dt_eng::isfinite_f(rpm_target) && dt_eng::isfinite_f(idle_rpm)
+        && idle_rpm > 1.0f && rpm_target > idle_rpm * kStockLoopFadeFloor;
+}
+
 // Evaluates whether a stock mirror voice handle in `pool` is genuinely active, bound to a
 // loaded WAV bank, actively producing mixer output, and included in the live stereo mix.
 inline bool is_mirror_voice_playable(

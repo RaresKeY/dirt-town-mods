@@ -224,10 +224,24 @@ static void test_opt_in_health_diagnostics() {
     stock.observe(std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), false, false, false);
     assert(stock.matched == 4u && stock.eligible == 2u && stock.running == 1u);
     assert(stock.spinning == 2u && stock.in_cab == 1u && stock.invalid_signals == 1u);
-    assert(stock.max_rpm == 750u && stock.max_running_milli == 1000u);
+    assert(stock.max_rpm == 750u && stock.max_starter_milli == 1000u);
     stock.observe(30000.0f, 100.0f, true, false, false);
-    assert(stock.max_rpm == 20000u && stock.max_running_milli == 2000u);
+    assert(stock.max_rpm == 20000u && stock.max_starter_milli == 2000u);
     std::printf("[PASS] Audio diagnostics opt-in, config round-trip, bounded rate and finite aggregate snapshots verified\n");
+}
+
+static void test_stock_starter_and_idle() {
+    using dt_eng_fallback::stock_engine_active;
+    assert(stock_engine_active(1.f, 250.f, 820.f)); // Cranking.
+    assert(stock_engine_active(0.f, 732.f, 820.f)); // Starter released at idle.
+    assert(stock_engine_active(0.f, 1500.f, 820.f));
+    assert(!stock_engine_active(0.f, 480.f, 800.f)); // End of stock loop fade.
+    assert(!stock_engine_active(0.f, 250.f, 820.f));
+    assert(!stock_engine_active(0.f, 0.f, 820.f));
+    assert(!stock_engine_active(0.f, 732.f, 0.f));
+    assert(!stock_engine_active(0.f, std::numeric_limits<float>::infinity(), 820.f));
+    assert(!stock_engine_active(0.f, 732.f, std::numeric_limits<float>::quiet_NaN()));
+    assert(!stock_engine_active(std::numeric_limits<float>::quiet_NaN(), 732.f, 820.f));
 }
 
 static void test_replace_loss_diagnostics() {
@@ -248,6 +262,17 @@ static void test_replace_loss_diagnostics() {
     log.format(line, stock, 1u, true, output);
     assert(std::strstr(line, "gate=mirror-inactive prior_ready=2 ready=1"));
     assert(std::strstr(line, "lost_coasting=1 lost_low_gain=0"));
+    stock.slow_stop_mask = 2u;
+    log.observe_mirror(1u, true, false, true);
+    assert(!log.lost_readiness(stock, 1u)); // Expected spin-down.
+    assert(log.lost_readiness(stock, 1u, true)); // SDL failure during spin-down.
+    assert(log.lost_readiness(stock, 0u)); // Other voice also dropped.
+    log.observe_mirror(1u, false, true, true);
+    assert(log.lost_readiness(stock, 1u)); // No confirmed ignition after another crank.
+    log.observe_mirror(1u, false, false, true);
+    log.observe_mirror(1u, true, false, false);
+    assert(log.lost_readiness(stock, 1u)); // New machine has no inherited history.
+    stock.slow_stop_mask = 0u;
     stock.continuing_mask = 1u;
     assert(!log.lost_readiness(stock, 1u)); // A different voice reused slot 1.
     stock.low_gain_mask = 2u;
@@ -339,6 +364,7 @@ static void test_bank_worker_retries_without_consuming_queued_banks() {
 
 int main() {
     test_opt_in_health_diagnostics();
+    test_stock_starter_and_idle();
     test_replace_loss_diagnostics();
     test_bank_worker_retries_without_consuming_queued_banks();
     test_settings_keep_early_api_changes_and_retry_failed_replacement();
@@ -1303,12 +1329,13 @@ int main() {
                 dt_eng_diag::StockSnapshot stock;
                 stock.fresh = stock.audio_present = stock.mutex_acquired = true;
                 stock.stock_voices = 3u;
-                stock.observe(800.0f, 1.0f, true, true, true);
-                stock.observe(700.0f, 1.0f, true, false, true);
+                stock.observe(800.0f, 0.0f, true, true, true, 810.0f, 820.0f);
+                stock.observe(700.0f, 1.0f, true, false, true, 250.0f, 680.0f);
                 char line[768];
                 dt_eng_diag::format_health(line, stock, fb_pool, health, readiness, 2u);
                 assert(std::strstr(line, "mode=2 user_muted=0 runtime_muted=0"));
                 assert(std::strstr(line, "snapshot=1 audio=1 lock=1 stock=3 matched=2 eligible=2 running=2"));
+                assert(std::strstr(line, "rpm_max=800 starter_max_milli=1000 rpm_target_max=810 idle_max=820"));
                 assert(std::strstr(line, "mirrors=2 mixed=1 ready=1 banks_ready=1 banks_loading=0 banks_failed=1"));
                 assert(std::strstr(line, "active_output=1 stream_open=1 draining=1 pushed=1 queued=24576 last_fail_stage=0"));
                 assert(!std::strstr(line, "100100") && !std::strstr(line, "hauler"));

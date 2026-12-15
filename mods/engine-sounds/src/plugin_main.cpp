@@ -155,7 +155,9 @@ struct EngineSoundsBuildTable {
     uint32_t off_voice_aim_r;
     uint32_t off_voice_rpm;
     uint32_t off_voice_load;
-    uint32_t off_voice_running;
+    uint32_t off_voice_starter;
+    uint32_t off_voice_rpm_target;
+    uint32_t off_voice_idle_rpm;
     uint32_t off_voice_cab_res_a;
     uint32_t off_voice_cab_res_b;
 };
@@ -173,7 +175,7 @@ constexpr EngineSoundsBuildTable kBuild27397682 = {
     0x1871650u, 0x1871670u, 0x186C270u,
     0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B20u,
     0xEFCCu, 0xEFD0u,
-    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu,
+    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
     0x1A3Cu, 0x1A40u,
 };
 
@@ -190,7 +192,7 @@ constexpr EngineSoundsBuildTable kBuild27366926 = {
     0x17D0210u, 0x17D0230u, 0x17CAE30u,
     0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B20u,
     0xEFCCu, 0xEFD0u,
-    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu,
+    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
     0x1A3Cu, 0x1A40u,
 };
 
@@ -207,7 +209,7 @@ constexpr EngineSoundsBuildTable kBuild27314317 = {
     0x1768FD0u, 0x1768FF0u, 0x1763BF0u,
     0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B20u,
     0xEFCCu, 0xEFD0u,
-    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu,
+    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
     0x1A3Cu, 0x1A40u,
 };
 
@@ -224,7 +226,7 @@ constexpr EngineSoundsBuildTable kBuild27290801 = {
     0x175A6D0u, 0x175A6F0u, 0x17552F0u,
     0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B20u,
     0xEFCCu, 0xEFD0u,
-    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu,
+    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
     0x1A3Cu, 0x1A40u,
 };
 
@@ -241,7 +243,7 @@ constexpr EngineSoundsBuildTable kBuild27267753 = {
     0x171B150u, 0x171B170u, 0x1715D70u,
     0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B00u,
     0xEFCCu, 0xEFD0u,
-    0x54u, 0x60u, 0x68u, 0x74u, 0xE4u,
+    0x54u, 0x60u, 0x68u, 0x74u, 0xE4u, 0x6Cu, 0x298u,
     0x1A1Cu, 0x1A20u,
 };
 
@@ -258,7 +260,7 @@ constexpr EngineSoundsBuildTable kBuild27184849 = {
     0x17E1DD0u, 0x17E1DF0u, 0x17DC9F0u,
     0x1A98u, 0x1AB8u, 0x1B40u, 0x1AE0u,
     0xEF0Cu, 0xEF10u,
-    0x40u, 0x4Cu, 0x54u, 0x60u, 0xD0u,
+    0x40u, 0x4Cu, 0x54u, 0x60u, 0xD0u, 0x58u, 0x270u,
     0x19FCu, 0x1A00u,
 };
 
@@ -275,7 +277,7 @@ constexpr EngineSoundsBuildTable kBuild27140130 = {
     0x176EA90u, 0x176EAB0u, 0x17696B0u,
     0x1A98u, 0x1AB8u, 0x1B40u, 0x1AE0u,
     0xEF0Cu, 0xEF10u,
-    0x40u, 0x4Cu, 0x54u, 0x60u, 0xD0u,
+    0x40u, 0x4Cu, 0x54u, 0x60u, 0xD0u, 0x58u, 0x270u,
     0x19FCu, 0x1A00u,
 };
 
@@ -435,7 +437,8 @@ struct StockMirrorSnap {
     float pan_sin;
     uint8_t in_cab;
     uint8_t running;
-    uint8_t pad[2];
+    bool starting;
+    bool slow_stop;
 };
 StockMirrorSnap g_mirror_snaps[kMaxStockMirrors]{};
 int32_t g_mirror_snap_slot[kMaxStockMirrors]{};
@@ -1020,7 +1023,8 @@ void publish_stock_readiness() {
         g_replace_loss.previous_mask = 0u;
         return;
     }
-    if (g_api && g_api->log && g_replace_loss.lost_readiness(g_stock_snapshot, ready)
+    const bool sdl_failure = g_output_health.last_fail_stage != dt_eng_fallback::kOutOk;
+    if (g_api && g_api->log && g_replace_loss.lost_readiness(g_stock_snapshot, ready, sdl_failure)
         && g_replace_loss.allow(dt_control_settings::clock_ms())) {
         g_replace_loss.format(g_health_log, g_stock_snapshot, ready, g_pool.has_active_output(), g_output_health);
         g_api->log(DT_LOG_INFO, kLogTag, g_health_log);
@@ -1187,17 +1191,19 @@ void sync_stock_mirror_voices(float dt) {
                 const uintptr_t key = *reinterpret_cast<const uintptr_t*>(v + 0x00u);
                 const float rpm = *reinterpret_cast<const float*>(v + g_build->off_voice_rpm);
                 const float load = *reinterpret_cast<const float*>(v + g_build->off_voice_load);
-                const float running_f = *reinterpret_cast<const float*>(v + g_build->off_voice_running);
+                const float starter = *reinterpret_cast<const float*>(v + g_build->off_voice_starter);
+                const float rpm_target = *reinterpret_cast<const float*>(v + g_build->off_voice_rpm_target);
+                const float idle_rpm = *reinterpret_cast<const float*>(v + g_build->off_voice_idle_rpm);
                 const float aim_l = *reinterpret_cast<const float*>(v + g_build->off_voice_aim_l);
                 const float aim_r = *reinterpret_cast<const float*>(v + g_build->off_voice_aim_r);
                 const bool in_cab = any_in_cab && (cab_voice_idx == static_cast<int32_t>(i));
-                const bool running = dt_eng::isfinite_f(running_f) && (running_f > 0.5f);
+                const bool running = dt_eng_fallback::stock_engine_active(starter, rpm_target, idle_rpm);
                 const float atten_sq = aim_l * aim_l + aim_r * aim_r;
                 const float atten = dt_eng::isfinite_f(atten_sq) ? dt_eng::sqrtf_fast(atten_sq) : 0.0f;
                 // Keep mirror alive while audible & either running or spinning down so stop transitions fire cleanly.
                 const bool keep = !((!running && !(rpm >= 50.0f)) || (!in_cab && !(atten > 0.001f)));
                 if (g_diagnostics_logging || g_pool.settings.stock_mode == DT_ENG_STOCK_REPLACE)
-                    g_stock_snapshot.observe(rpm, running_f, running, in_cab, keep);
+                    g_stock_snapshot.observe(rpm, starter, running, in_cab, keep, rpm_target, idle_rpm);
                 if (!keep) {
                     if (g_replace_loss.previous_mask && (running || rpm >= 50.0f))
                         low_gain_keys[low_gain_count++] = key;
@@ -1216,7 +1222,10 @@ void sync_stock_mirror_voices(float dt) {
                     key, prof_id, rpm, load, atten, pan_sin,
                     static_cast<uint8_t>(in_cab ? 1u : 0u),
                     static_cast<uint8_t>(running ? 1u : 0u),
-                    {0u, 0u}
+                    starter > 0.5f,
+                    !running && starter == 0.f && dt_eng::isfinite_f(rpm_target) && rpm_target >= 0.f
+                        && dt_eng::isfinite_f(idle_rpm) && idle_rpm > 1.f
+                        && rpm <= idle_rpm * dt_eng_fallback::kStockLoopFadeFloor
                 };
             }
         }
@@ -1300,6 +1309,8 @@ void sync_stock_mirror_voices(float dt) {
             const uint32_t h = g_stock_mirror_handles[uslot];
             const uint8_t prev_run = g_stock_mirror_prev_running[uslot];
             g_stock_mirror_prev_running[uslot] = sn.running;
+            g_replace_loss.observe_mirror(uslot, newly_acquired, sn.starting, sn.running);
+            if (sn.slow_stop) g_stock_snapshot.slow_stop_mask |= 1u << uslot;
 
             DtEngineVoiceInput in{};
             in.dt = dt;

@@ -39,8 +39,7 @@ class EngineSoundsBuildTests(unittest.TestCase):
                 f"-I{ROOT / 'sdk'}", str(MOD / "tests/test_stock_bridge.cpp"), "-o", str(exe),
             ], check=True)
             for build, digest in zip(manifest["supported_steam_builds"], manifest["supported_exe_sha256"], strict=True):
-                vehicles = ("hauler", "dozer") if int(build) >= 27290801 else ("",)
-                for vehicle in vehicles:
+                for vehicle in ("hauler", "dozer"):
                     with self.subTest(build=build, vehicle=vehicle):
                         subprocess.run([str(exe), build, digest, vehicle], cwd=MOD, check=True)
 
