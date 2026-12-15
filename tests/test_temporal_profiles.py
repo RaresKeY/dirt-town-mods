@@ -1,0 +1,80 @@
+"""Cross-check the native temporal profiles and exercise their camera assembly."""
+
+import json
+from pathlib import Path
+import platform
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from scripts import verify_plugin_offsets as offsets
+
+ROOT = Path(__file__).resolve().parents[1]
+PROVIDERS = ("dlss", "fsr")
+
+
+class TemporalProfiles(unittest.TestCase):
+    def test_build_identity_and_callbacks(self):
+        tables = {}
+        for mod in PROVIDERS:
+            folder = ROOT / "mods" / mod
+            meta = json.loads((folder / "mod.json").read_text())
+            builds = dict(zip(meta["supported_steam_builds"], meta["supported_exe_sha256"], strict=True))
+            self.assertEqual(builds, runpy.run_path(str(folder / "install.py"))["KNOWN_STOCK_BUILDS"])
+            self.assertTrue({"27366926", "27397682"} <= builds.keys())
+            src = (folder / "src/plugin_main.cpp").read_text()
+            hashes = dict(re.findall(r'constexpr char kBuild(\d+)Sha\[\] = "([0-9a-f]{64})";', src))
+            self.assertEqual(hashes, builds)
+            profiles = offsets._parse_file_consts(offsets._strip_comments(src))[3]
+            tables[mod] = profiles
+            tow = {}
+            for line in (folder / "src/rigid-hooks.S").read_text().splitlines():
+                if line.startswith("DT_TOW_RANGE_VARIANTS "):
+                    suffix, _, _, _, tick, begin, end, *_ = line.split(maxsplit=1)[1].split(", ")
+                    tow[suffix.removeprefix("_") or "27140130"] = tuple(int(v, 0) for v in (tick, begin, end))
+            for build, digest in builds.items():
+                with self.subTest(mod=mod, build=build):
+                    self.assertEqual(digest, offsets.BUILD_SHAS[build])
+                    profile = profiles["kBuild" + build]
+                    self.assertEqual(profile["build_id"], int(build))
+                    self.assertEqual(profile["graphics_continue"], offsets.HOST_GRAPHICS_HOOKS[build][0])
+                    draws = profile["off_world_draws"]
+                    self.assertEqual(tow[build], (profile["off_world_sim_tick"], draws, draws + 8))
+                    read = profile["read_settings_exp"]
+                    self.assertEqual(read[0], 0xE8)
+                    self.assertEqual(profile["read_settings_site"] + 5 +
+                                     int.from_bytes(read[1:], "little", signed=True), profile["toml_find"])
+                    if build in {"27366926", "27397682"}:
+                        sizes = set(profile["render_size_sites"]) - {0}
+                        shots = set(profile["screenshot_sites"]) - {0}
+                        self.assertEqual(len(sizes), 6)
+                        self.assertEqual(len(shots), 4 if build == "27397682" else 3)
+        self.assertEqual(tables["dlss"], tables["fsr"])
+
+    @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64" and shutil.which("clang++"),
+                         "Requires Linux x86-64 and Clang")
+    def test_jitter_registers_and_reset(self):
+        with tempfile.TemporaryDirectory() as work:
+            for mod in PROVIDERS:
+                with self.subTest(mod=mod):
+                    src = ROOT / "mods" / mod / "src"
+                    exe = Path(work) / mod
+                    obj = exe.with_suffix(".o")
+                    subprocess.run([
+                        "clang++", "-c", "-Wa,--defsym,DT_PRESENT_TEMPORAL=1",
+                        str(src / "jitter-view.S"), "-o", str(obj),
+                    ], check=True)
+                    subprocess.run([
+                        "clang++", "-std=c++20", "-O2", "-I", str(src),
+                        str(obj), str(ROOT / "tests/test_temporal_jitter.cpp"),
+                        "-Wl,-z,noexecstack", "-o", str(exe),
+                    ], check=True)
+                    subprocess.run([str(exe)], check=True, cwd=work)
+
+
+if __name__ == "__main__":
+    unittest.main()

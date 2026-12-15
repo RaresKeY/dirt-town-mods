@@ -1,7 +1,8 @@
 /* Probe entry immediately after building the main View block.
  * Build 27140130: RBX is Renderer, R15 is View, continuation reloads R12 from 0x8f20(%rbx).
  * Build 27184849: RBX is Renderer, R14 is View, continuation reloads R8 from 0x8f80(%rbx).
- * Build 27267753: RBX is Renderer, RDI is View, continuation reloads R12 from 0x9050(%rbx).
+ * Builds 27267753 through 27366926: RBX is Renderer, RDI is View, continuation reloads R12 from 0x9050(%rbx).
+ * Build 27397682: RBX is Renderer, RBP is View, continuation reloads R8 from 0x9050(%rbx).
  */
 .text
 
@@ -91,6 +92,7 @@
 DT_JITTER_VIEW_VARIANT dt_jitter_view, %r15, %r12, %r12d, 0x8f20
 DT_JITTER_VIEW_VARIANT dt_jitter_view_27184849, %r14, %r8, %r8d, 0x8f80
 DT_JITTER_VIEW_VARIANT dt_jitter_view_27267753, %rdi, %r12, %r12d, 0x9050
+DT_JITTER_VIEW_VARIANT dt_jitter_view_27397682, %rbp, %r8, %r8d, 0x9050
 
 .balign 16
 .Lones:

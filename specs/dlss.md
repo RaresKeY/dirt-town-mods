@@ -2,8 +2,9 @@
 
 ## Status & Scope
 
-- **Version**: `0.4.2`
-- The plugin selects a profile by executable SHA-256 for Staging `27290801` and `27267753`, Public `27184849`, and Legacy `27140130` on Steam App `5275590`. The Staging profiles share render and settings trampolines with build-specific hook sites, expected bytes, and relocated SDL and ImGui entrypoints. Build `27290801` has a separate tow-range trampoline for the relocated `World` draw range and simulation tick.
+- **Version**: `0.4.3`
+- The plugin selects a profile by executable SHA-256 for Public `27366926` and `27184849`, Staging `27397682`, `27314317`, `27290801` and `27267753`, and Legacy `27140130` on Steam App `5275590`.
+- Public `27366926` and Staging 3 `27397682` share the Graphics settings layout with the Staging 2 build. Both use six settings-driven render-size calls. A separate fixed-size preview keeps its stock scale. Staging 3 adds a screenshot tail call and moves the camera view from RDI to RBP. The jitter hook restores R8 there and R12 on Public before resuming the renderer. Each build uses its own world draw, avatar, tow and simulation tick offsets.
 - **Owning sources**: [mods/dlss/mod.json](../mods/dlss/mod.json), [mods/dlss/build.py](../mods/dlss/build.py), [mods/dlss/install.py](../mods/dlss/install.py), `mods/dlss/src/*`.
 - **Strict isolation**: Contains **only** NVIDIA DLSS/DLAA, motion-vector generation/replay, jitter alignment, swapchain latency fix, and persistent Graphics upscaler controls. Excludes AMD FSR, outline toggle, resolution picker, tow optimization, materials, and unrelated mod features.
 
@@ -11,12 +12,12 @@
 
 1. **Standalone Win64 Freestanding Plugin**:
    - Compiled by [mods/dlss/build.py](../mods/dlss/build.py) using Clang + LLD (`--target=x86_64-pc-windows-msvc -O3 -ffreestanding -fno-threadsafe-statics -funwind-tables -Wframe-larger-than=3072 /nodefaultlib /subsystem:windows /opt:ref /opt:icf /timestamp:0`) + DXC v1.10.2611 with **zero stock game files required at build time**.
-   - Compact PE DLL (~143 KiB on disk, `< 256 KiB` budget): imports **only** `kernel32.dll`, exports **only** `dt_mod_init`, emits full Win64 `.pdata`/`.xdata` SEH unwind tables (including `.seh_*` annotations on non-leaf assembly hooks and 32-byte shadow space in `temporal-controls-hooks.S`), embeds the 4 DXIL 6.2 motion-vector shaders in `.rdata`, and keeps camera/NGX/draw/sampler history buffers zero-initialized in `.bss` (`0` raw bytes on disk).
+   - Compact PE DLL (~149 KiB on disk, `< 256 KiB` budget): imports **only** `kernel32.dll`, exports **only** `dt_mod_init`, emits full Win64 `.pdata`/`.xdata` SEH unwind tables (including `.seh_*` annotations on non-leaf assembly hooks and 32-byte shadow space in `temporal-controls-hooks.S`), embeds the 4 DXIL 6.2 motion-vector shaders in `.rdata`, and keeps camera/NGX/draw/sampler history buffers zero-initialized in `.bss` (`0` raw bytes on disk).
    - Loaded by Dirt Town Native Mod Loader's `version.dll` runtime host via [DtHostApi v1](../sdk/dt_mod_api.h). Never modifies `dirttown.exe` on disk.
 2. **Rendering & Motion Pipeline**:
    - Patches scene depth attachment sampler usage in memory via `api->patch_bytes()`.
    - Installs chainable hooks (`api->hook_call`, `api->hook_sdl_thunk`) and mid-function capture hooks (`api->hook_jump`) using ASLR-safe RVAs.
-   - Applies phase-matched Halton sub-pixel jitter (exact ceiling phase table `{8, 16, 18, 24, 32, 72}` across DLAA..Ultra Performance) to main camera projection and aligns opaque rigid/skinned mesh draws (`rva 0xC2A7C4` on `27184849`, `0xBE3EA4` on `27140130`) to the same jittered view, adapting automatically to `Renderer +0x48` tail offsets and build-specific trampoline registers.
+   - Applies phase-matched Halton sub-pixel jitter (exact ceiling phase table `{8, 16, 18, 24, 32, 72}` across DLAA..Ultra Performance) to main camera projection and aligns opaque rigid/skinned mesh draws (`rva 0xC2A7C4` on `27184849`, `0xBE3EA4` on `27140130`) to the same jittered view. The renderer tail offset comes from the executable profile and is `0x60` on Public `27366926` and Staging 3.
    - Uses `R16G16_FLOAT` (`SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT = 28`) motion-vector surfaces (halving MV VRAM/bandwidth at 1080p and 4K with `< 0.00025 px` sub-pixel precision).
    - Dispatches `camera-motion` compute pass (skipping depth reads on stationary/reset frames, using single CPU-precomputed FP64→FP32 3×4 reprojection and 3×3 sky matrices, plus roll-aware `camera_cut()`), then replays moving rigid, custom `"dt.temporal_mv"` rigid, and skinned avatar draws in a single merged render pass with `SDL_GPU_CULLMODE_BACK` (28-byte stock) / `SDL_GPU_CULLMODE_NONE` (32-byte `QH4M Vertex32` custom), `[earlydepthstencil]`, `precise` `SV_Position`, cached VB/IB binds, same-index fast matching + 64-bit pose short-circuit, avatar bone-palette deduplication, and Upscaler-Off capture gating (`max_skin_draws = 160` with an O(1) 512-slot open-addressed lookup table supporting 16-player co-op avatars without overflow).
    - Hooks `draw_site_0` and `draw_site_1` through distinct entrypoints (`dt_track_mesh_site0` / `dt_track_mesh_site1`, saving both `dt_ptr_dt_stock_mesh_draw_site0` and `dt_ptr_dt_stock_mesh_draw_site1`) so upstream chained plugins such as `vehicle-optimization` receive both shadow and main `MeshDraw` callbacks cleanly.
@@ -44,5 +45,6 @@
 
 ## Verification & Limits
 - `tests/test_plugins_freestanding.py` compiles and links all Win64 COFF sources into `dlss.dll` in CI and verifies `kernel32.dll`-only imports, `dt_mod_init`-only export, compact PE on-disk size (`< 256 KiB` with `0` raw disk bytes for the ~4.1 MiB zero-initialized `.bss` motion/history tables), and `.pdata` SEH tables.
-- Verified live on Linux + Steam Proton (NVIDIA RTX 2080 Ti) against 100% untouched stock `dirttown.exe` alongside a second chained plugin (`Host bootstrap complete: 2 plugin(s) active.` + `NvAPI_D3D12_LaunchCubinShader: OK`).
+- `tests/test_temporal_profiles.py` checks loader and installer identities, the graphics continuation, the settings reader and the DLSS/FSR profile pairing. Its Linux x86-64 fixture runs both providers’ camera assembly and checks projection, inverse projection, resize reset, disabled mode and restored registers.
+- An earlier Proton test on an RTX 2080 Ti verified plugin startup. A new build needs a successful provider evaluation on rendered frames before claiming live upscaling or image quality on that build.
 - Native Windows host execution and online co-op remain unverified. [Roadmap](../ROADMAP.md)
