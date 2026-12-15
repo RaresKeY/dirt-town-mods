@@ -122,6 +122,60 @@ constexpr TowBuildTable kBuild27267753 = {
     0x12DB183u, 0x1B55130u,
 };
 
+constexpr TowBuildTable kBuild27397682 = {
+    27397682u, 1u,
+    0x1CC2B00u, 0x1CC2AA0u,
+    // Gen-1 unused on Staging 27397682
+    0u, 0u, 0u,
+    {}, {}, {},
+    {0u}, {0u},
+    0u, 0u,
+    {},
+    0u, 0u,
+    {0u, 0u, 0u},
+    {0u, 0u, 0u},
+    {0u, 0u, 0u, 0u},
+    0u, 0u, 0u,
+    {0u, 0u},
+    0u, 0u,
+    {0u, 0u},
+    {0u, 0u},
+    0u,
+    // Gen-2 verified Staging 27397682 call sites
+    0x140D98Bu, 0x1407E70u,
+    {0x140EBDAu, 0x140EF8Au}, 0x1407500u,
+    0x14314F5u, 0x1C34150u,
+    0x14346D2u, 0x140AC70u,
+    0x1431583u, 0x1CC2AB0u,
+};
+
+constexpr TowBuildTable kBuild27366926 = {
+    27366926u, 1u,
+    0x1C0E800u, 0x1C0E7A0u,
+    // Gen-1 unused on Public 27366926
+    0u, 0u, 0u,
+    {}, {}, {},
+    {0u}, {0u},
+    0u, 0u,
+    {},
+    0u, 0u,
+    {0u, 0u, 0u},
+    {0u, 0u, 0u},
+    {0u, 0u, 0u, 0u},
+    0u, 0u, 0u,
+    {0u, 0u},
+    0u, 0u,
+    {0u, 0u},
+    {0u, 0u},
+    0u,
+    // Gen-2 verified Public 27366926 call sites
+    0x136D04Bu, 0x1367530u,
+    {0x136E29Au, 0x136E64Au}, 0x1366BC0u,
+    0x13901B5u, 0x1B85720u,
+    0x1393392u, 0x136A330u,
+    0x1390243u, 0x1C0E7B0u,
+};
+
 constexpr TowBuildTable kBuild27314317 = {
     27314317u, 1u,
     0x1BA5B40u, 0x1BA5AE0u,
@@ -476,6 +530,8 @@ uint32_t init_tow_chain_opt(
         case GameBuild::Build27184849: tbl = &kBuild27184849; break;
         case GameBuild::Build27267753: tbl = &kBuild27267753; break;
         case GameBuild::Build27314317: tbl = &kBuild27314317; break;
+        case GameBuild::Build27366926: tbl = &kBuild27366926; break;
+        case GameBuild::Build27397682: tbl = &kBuild27397682; break;
         case GameBuild::Build27290801: tbl = &kBuild27290801; break;
     }
     if (!tbl) {

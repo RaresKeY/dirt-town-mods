@@ -19,6 +19,10 @@
 
 namespace dt_core_opt {
 
+constexpr char kBuild27397682Sha[] =
+    "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
+constexpr char kBuild27366926Sha[] =
+    "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27314317Sha[] =
     "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] =
@@ -36,12 +40,25 @@ enum class GameBuild : uint8_t {
     Build27267753 = 2,
     Build27290801 = 3,
     Build27314317 = 4,
+    Build27366926 = 5,
+    Build27397682 = 6,
 };
 
-// Ground dimensions, storage, generation counters and GPU flag sources moved together.
-// World and revision offsets remain absolute in the CPU profile.
-constexpr size_t ground_field_shift(GameBuild build) {
-    return build == GameBuild::Build27314317 ? 0x18u : 0u;
+// The dimension, cell storage and block fields moved independently on Staging 3.
+// Resolve the layout once so the simulation and GPU hooks share the same offsets.
+struct GroundLayout {
+    uint32_t dimensions;
+    uint32_t cells;
+    uint32_t blocks;
+};
+
+constexpr GroundLayout ground_layout(GameBuild build) {
+    switch (build) {
+        case GameBuild::Build27397682: return {0u, 0x08u, 0x40u};
+        case GameBuild::Build27366926:
+        case GameBuild::Build27314317: return {0x18u, 0x18u, 0x18u};
+        default: return {};
+    }
 }
 
 struct CpuFeatures {
@@ -58,13 +75,24 @@ struct CoreRuntimeContext {
     CpuFeatures cpu{};
     bool verbose = false;
     GameBuild build = GameBuild::Build27184849;
+    GroundLayout ground{};
 };
 
 extern CoreRuntimeContext g_core_ctx;
 
 template <typename Byte>
-inline Byte* ground_fields(Byte* ground) {
-    return ground + ground_field_shift(g_core_ctx.build);
+inline Byte* ground_dimensions(Byte* ground) {
+    return ground + g_core_ctx.ground.dimensions;
+}
+
+template <typename Byte>
+inline Byte* ground_cells(Byte* ground) {
+    return ground + g_core_ctx.ground.cells;
+}
+
+template <typename Byte>
+inline Byte* ground_blocks(Byte* ground) {
+    return ground + g_core_ctx.ground.blocks;
 }
 
 inline uintptr_t game_va(uint32_t rva) {

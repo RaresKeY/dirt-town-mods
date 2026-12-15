@@ -67,7 +67,7 @@ using dt_core_opt::GameBuild;
 using dt_core_opt::init_tow_chain_opt;
 
 constexpr CpuFeatures kAvx2Fma{true, true, false};
-constexpr uint32_t kImageSize = 0x1c00000u;
+constexpr uint32_t kImageSize = 0x2300000u;
 constexpr uint32_t kGrainGpuWrite = 1;
 constexpr uint32_t kCpuSimulationWrite = 2;
 constexpr uint32_t kShaderPsoWrite = 3;
@@ -298,7 +298,21 @@ void expect_tow_skip(const MockHost& host) {
     assert(dt_chain_state.line_tail_delta == 0);
 }
 
-void test_profile(GameBuild build, const TowBuildTable& profile, const char* exe_sha, size_t site_count) {
+struct ExpectedGround {
+    size_t width;
+    size_t base_cells;
+    size_t edit_count;
+    size_t sheet_ids;
+    size_t gpu_flags;
+    size_t cpu_generation;
+};
+
+constexpr ExpectedGround kOriginal{0x09C, 0x0E8, 0x148, 0x1F8, 0x790, 0x818};
+constexpr ExpectedGround kExpanded{0x0B4, 0x100, 0x160, 0x210, 0x7A8, 0x830};
+constexpr ExpectedGround kStaging3{0x09C, 0x0F0, 0x150, 0x238, 0x7D0, 0x858};
+
+void test_profile(GameBuild build, const TowBuildTable& profile, const char* exe_sha, size_t site_count,
+                  ExpectedGround expected) {
     MockHost host(profile);
     DtHostApi api = host.api();
     assert(configure_tow_hooks(&api, &profile, TowPass::Apply) == DT_MOD_OK);
@@ -308,12 +322,13 @@ void test_profile(GameBuild build, const TowBuildTable& profile, const char* exe
     host.reset();
     test_exported_startup(host, api);
     assert(dt_core_opt::g_core_ctx.build == build);
-    uint8_t ground[0x960]{};
-    const bool shifted = build == GameBuild::Build27314317;
-    auto* fields = dt_core_opt::ground_fields(ground);
-    assert(fields + 0x09C == ground + (shifted ? 0x0B4 : 0x09C));
-    assert(fields + 0x790 == ground + (shifted ? 0x7A8 : 0x790));
-    assert(fields + 0x818 == ground + (shifted ? 0x830 : 0x818));
+    uint8_t ground[0x990]{};
+    assert(dt_core_opt::ground_dimensions(ground) + 0x09C == ground + expected.width);
+    assert(dt_core_opt::ground_cells(ground) + 0x0E8 == ground + expected.base_cells);
+    assert(dt_core_opt::ground_cells(ground) + 0x148 == ground + expected.edit_count);
+    assert(dt_core_opt::ground_blocks(ground) + 0x1F8 == ground + expected.sheet_ids);
+    assert(dt_core_opt::ground_blocks(ground) + 0x790 == ground + expected.gpu_flags);
+    assert(dt_core_opt::ground_blocks(ground) + 0x818 == ground + expected.cpu_generation);
 
     DtHostApi unknown = api;
     std::string different_sha(exe_sha);
@@ -414,9 +429,11 @@ uint32_t init_shader_compile_opt(const DtHostApi* api) {
 
 int main() {
     using namespace dt_core_opt;
-    test_profile(GameBuild::Build27140130, kBuild27140130, kBuild27140130Sha, 29);
-    test_profile(GameBuild::Build27184849, kBuild27184849, kBuild27184849Sha, 29);
-    test_profile(GameBuild::Build27267753, kBuild27267753, kBuild27267753Sha, 6);
-    test_profile(GameBuild::Build27290801, kBuild27290801, kBuild27290801Sha, 6);
-    test_profile(GameBuild::Build27314317, kBuild27314317, kBuild27314317Sha, 6);
+    test_profile(GameBuild::Build27140130, kBuild27140130, kBuild27140130Sha, 29, kOriginal);
+    test_profile(GameBuild::Build27184849, kBuild27184849, kBuild27184849Sha, 29, kOriginal);
+    test_profile(GameBuild::Build27267753, kBuild27267753, kBuild27267753Sha, 6, kOriginal);
+    test_profile(GameBuild::Build27290801, kBuild27290801, kBuild27290801Sha, 6, kOriginal);
+    test_profile(GameBuild::Build27314317, kBuild27314317, kBuild27314317Sha, 6, kExpanded);
+    test_profile(GameBuild::Build27366926, kBuild27366926, kBuild27366926Sha, 6, kExpanded);
+    test_profile(GameBuild::Build27397682, kBuild27397682, kBuild27397682Sha, 6, kStaging3);
 }

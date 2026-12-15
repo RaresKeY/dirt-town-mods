@@ -117,7 +117,7 @@ struct SrwGuard {
     ~SrwGuard() { ReleaseSRWLockExclusive(&lock); }
 };
 
-// Verified Steam builds 27184849 & 27140130 SDL3 GPU RVAs.
+// SDL3 GPU entry points and dynamic API slots for each supported build.
 struct ShaderOptProfile {
     uint32_t call_create_gpu_device;
     uint32_t target_create_gpu_device;
@@ -155,6 +155,34 @@ constexpr ShaderOptProfile kShaderOpt27267753 = {
     0x13082D0u, 0x1B6FE98u,
     0x130AE10u, 0x1B713D8u,
     0x1308930u, 0x1B701C8u,
+};
+
+constexpr ShaderOptProfile kShaderOpt27397682 = {
+    0x13EB66Fu, 0x145EAB0u,
+    0x145F770u, 0x145F790u,
+    0x145EAF0u, 0x1CDF148u,
+    0x1461250u, 0x1CE0498u,
+    0x145EAD0u, 0x1CDF138u,
+    0x145E740u, 0x1CDEF70u,
+    0x1461230u, 0x1CE0488u,
+    0x145EAA0u, 0x1CDF120u,
+    0x145E6D0u, 0x1CDEF38u,
+    0x1461210u, 0x1CE0478u,
+    0x145ED30u, 0x1CDF268u,
+};
+
+constexpr ShaderOptProfile kShaderOpt27366926 = {
+    0x134AD2Fu, 0x13BD770u,
+    0x13BE430u, 0x13BE450u,
+    0x13BD7B0u, 0x1C2A108u,
+    0x13BFF10u, 0x1C2B458u,
+    0x13BD790u, 0x1C2A0F8u,
+    0x13BD400u, 0x1C29F30u,
+    0x13BFEF0u, 0x1C2B448u,
+    0x13BD760u, 0x1C2A0E0u,
+    0x13BD390u, 0x1C29EF8u,
+    0x13BFED0u, 0x1C2B438u,
+    0x13BD9F0u, 0x1C2A228u,
 };
 
 constexpr ShaderOptProfile kShaderOpt27314317 = {
@@ -1286,7 +1314,9 @@ uint32_t init_shader_compile_opt(const DtHostApi* api) {
     else
         g_game_dir[0] = '\0';
 
-    const ShaderOptProfile& p = (g_core_ctx.build == GameBuild::Build27314317) ? kShaderOpt27314317
+    const ShaderOptProfile& p = (g_core_ctx.build == GameBuild::Build27397682) ? kShaderOpt27397682
+                              : (g_core_ctx.build == GameBuild::Build27366926) ? kShaderOpt27366926
+                              : (g_core_ctx.build == GameBuild::Build27314317) ? kShaderOpt27314317
                               : (g_core_ctx.build == GameBuild::Build27290801) ? kShaderOpt27290801
                               : (g_core_ctx.build == GameBuild::Build27267753) ? kShaderOpt27267753
                               : (g_core_ctx.build == GameBuild::Build27184849) ? kShaderOpt27184849
