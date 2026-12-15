@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "release": "v0.7.1-rc2",
+  "release": "v0.7.1-rc3",
   "builds": {
     "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee": {
       "build_id": "27140130",
@@ -36,7 +36,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "af0757e634b38ac5f5f3380148e3ae8bbc8a349e7b5c35687f717d2690d9ffd0",
+          "dll_sha256": "f0218445fc520f36c7a3818cf5f803be97c12ad50f494a59263584527368c1bb",
           "sites": [
             [
               7923954,
@@ -3012,7 +3012,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "af0757e634b38ac5f5f3380148e3ae8bbc8a349e7b5c35687f717d2690d9ffd0",
+          "dll_sha256": "f0218445fc520f36c7a3818cf5f803be97c12ad50f494a59263584527368c1bb",
           "sites": [
             [
               8952553,
@@ -5910,7 +5910,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "af0757e634b38ac5f5f3380148e3ae8bbc8a349e7b5c35687f717d2690d9ffd0",
+          "dll_sha256": "f0218445fc520f36c7a3818cf5f803be97c12ad50f494a59263584527368c1bb",
           "sites": [
             [
               8123922,
@@ -8940,7 +8940,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "af0757e634b38ac5f5f3380148e3ae8bbc8a349e7b5c35687f717d2690d9ffd0",
+          "dll_sha256": "f0218445fc520f36c7a3818cf5f803be97c12ad50f494a59263584527368c1bb",
           "sites": [
             [
               9050345,
@@ -11838,7 +11838,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "af0757e634b38ac5f5f3380148e3ae8bbc8a349e7b5c35687f717d2690d9ffd0",
+          "dll_sha256": "f0218445fc520f36c7a3818cf5f803be97c12ad50f494a59263584527368c1bb",
           "sites": [
             [
               8718761,
@@ -14742,7 +14742,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "af0757e634b38ac5f5f3380148e3ae8bbc8a349e7b5c35687f717d2690d9ffd0",
+          "dll_sha256": "f0218445fc520f36c7a3818cf5f803be97c12ad50f494a59263584527368c1bb",
           "sites": [
             [
               9378013,

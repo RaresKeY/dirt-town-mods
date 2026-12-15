@@ -1,4 +1,4 @@
-"""Core operations for the Dirt Town Native Mod Loader (v0.7.1-rc2 desktop and CLI loader).
+"""Core operations for the Dirt Town Native Mod Loader (v0.7.1-rc3 desktop and CLI loader).
 
 Manages the version.dll runtime plugin host and multiple simultaneous standalone
 plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on disk.
@@ -84,7 +84,7 @@ from verify import (
 )
 
 
-LOADER_VERSION = "0.7.1-rc2"
+LOADER_VERSION = "0.7.1-rc3"
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
 FOREIGN_RESTORE_FILENAME = ".dt-foreign-proxy-restore.json"
@@ -6091,8 +6091,9 @@ def _blocked_mod_requirements(mods: Sequence[ModPackage], excluded_ids: set[str]
 
 def mod_build_compatibility(
     mods: Sequence[ModPackage], exe_sha: str, detected_build: str | None, steam_branch: str | None,
+    *, steam_build: str | None = None,
 ) -> list[ModBuildCompatibility]:
-    expected_format = expected_official_format_for_build(detected_build, steam_branch)
+    expected_format = expected_official_format_for_build(detected_build or steam_build, steam_branch)
     proxies = [mod for mod in mods if mod.kind == "proxy_version"]
     reviewed = any(mod.kind == "community" for mod in mods) and any(_selected_dtml(mod) for mod in proxies)
     results: dict[str, ModBuildCompatibility] = {}
@@ -6152,9 +6153,21 @@ def inspect_mod_build_compatibility(
         raise ValueError(f"dirttown.exe not found in {game_dir}")
     exe_sha = cached_sha256_file(exe)
     detected_build, _ = detect_stock_build(exe_sha, loader_dir)
-    steam_branch, _ = steam.detect_steam_branch(game_dir)
+    steam_branch, steam_build = steam.detect_steam_branch(game_dir)
     label = format_build_label(detected_build, steam_branch) if detected_build else "Unrecognized executable"
-    return label, mod_build_compatibility(mods, exe_sha, detected_build, steam_branch)
+    if not detected_build and steam_build:
+        label += f" ({format_build_label(steam_build, steam_branch)})"
+    return label, mod_build_compatibility(mods, exe_sha, detected_build, steam_branch, steam_build=steam_build)
+
+
+def offer_host_trial(label: str, report: Sequence[ModBuildCompatibility], chainloads: Sequence[str]) -> bool:
+    return label.startswith("Unrecognized executable") and not chainloads and all(row.excluded for row in report)
+
+
+HOST_TRIAL_PROMPT = (
+    "Try the runtime host on this unverified game version? No selected plugins will be installed. "
+    "Previously applied mods may be removed. The game could crash. Back up your profile first."
+)
 
 
 def format_mod_build_compatibility(label: str, results: Sequence[ModBuildCompatibility]) -> str:
@@ -7408,6 +7421,7 @@ def deploy_to_steam(
     overlay_order: list[str] | None = None,
     profile_dir: Path | None = None,
     allow_unknown_build_survival: bool = True,
+    try_unknown_host: bool = False,
     full_verify: bool = False,
     backup_saves: bool = True,
     chainload_mods_dirs: dict[str, str] | Sequence[str] | None = None,
@@ -7558,10 +7572,16 @@ def deploy_to_steam(
                              and not _pinned_revision_fits(mod, exe_hash, detected_build, steam_branch)]
         if incompatible_pins:
             raise ValueError(f"Pinned revisions do not support this Dirt Town executable: {', '.join(sorted(incompatible_pins))}.")
+        if try_unknown_host:
+            if detected_build or not allow_unknown_build_survival or switch_saves:
+                raise ValueError("Host trials require an unrecognized build with survival mode and no save switching.")
+            if steam_manifest_build in {bid for bid, _ in KNOWN_STOCK_BUILDS.values()}:
+                raise ValueError("The installed executable differs from a known Steam build. Verify the game files in Steam.")
+            warnings.append("Experimental runtime host trial. Compatibility is unverified. Pinned plugins remain restricted.")
         can_survive_unknown = (
             detected_build is None
             and allow_unknown_build_survival
-            and (bool(candidate_surviving) or bool(chainload_dlls))
+            and (try_unknown_host or bool(candidate_surviving) or bool(chainload_dlls))
         )
 
         if can_survive_unknown:
@@ -7573,7 +7593,7 @@ def deploy_to_steam(
             excluded_ids = {mod.id for mod in enabled_mods if not mod.supports_exe(exe_hash)}
             blocked = _blocked_mod_requirements(enabled_mods, excluded_ids)
             effective_enabled = [mod for mod in candidate_surviving if mod.id not in blocked]
-            if not effective_enabled and not chainload_dlls:
+            if not effective_enabled and not chainload_dlls and not try_unknown_host:
                 raise ValueError(f"No selected mods can run in survival mode on build {active_build}.")
             for mod in enabled_mods:
                 if mod.id in excluded_ids:
@@ -7944,7 +7964,7 @@ def deploy_to_steam(
                 effective_chainloads.append(norm)
 
         # Determine whether version.dll runtime host needs to be deployed.
-        need_host = (not survival_mode) or bool(installed_native) or bool(effective_chainloads)
+        need_host = try_unknown_host or (not survival_mode) or bool(installed_native) or bool(effective_chainloads)
         host_bytes: bytes | None = None
         host_sha: str | None = None
         host_src_st: os.stat_result | None = None
@@ -8865,6 +8885,7 @@ def deploy_to_steam(
             "build_id": active_build,
             "exe_sha256": exe_hash,
             "survival_mode": survival_mode,
+            "unknown_host_trial": try_unknown_host,
             "native_mods_dir": native_dir_name,
             "enabled_mods": all_enabled_ordered,
             "enabled_non_native": enabled_non_native_ids,

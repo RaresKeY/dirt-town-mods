@@ -47,6 +47,8 @@ from core import (
     check_manual_chainload_aliases,
     collect_untrusted_dll_entries,
     compatible_mod_subset,
+    HOST_TRIAL_PROMPT,
+    offer_host_trial,
     create_save_backup,
     default_enabled_for_mod,
     delete_profile,
@@ -5276,7 +5278,14 @@ class TkLoaderApp:
             chainloads = parse_chainload_csv(raw_chain) if raw_chain else []
             omitted: set[str] = set()
             label, report = inspect_mod_build_compatibility(game, selected, self.loader_dir)
-            if any(result.excluded for result in report):
+            trial = not switch_saves and offer_host_trial(label, report, chainloads)
+            if trial:
+                self.append_log(format_mod_build_compatibility(label, report))
+                if not messagebox.askyesno(label, HOST_TRIAL_PROMPT, default=messagebox.NO, parent=self.root):
+                    return
+                omitted = {mod.id for mod in selected}
+                selected = []
+            elif any(result.excluded for result in report):
                 self.append_log(format_mod_build_compatibility(label, report))
                 selected, omitted = compatible_mod_subset(selected, report, has_chainloads=bool(chainloads))
                 question = (f"Apply with {len(selected)} eligible mod(s)?" if selected
@@ -5326,6 +5335,7 @@ class TkLoaderApp:
                 overlay_order=eff_order,
                 profile_dir=self._typed_profile_dir(),
                 omitted_mod_ids=omitted,
+                **({"try_unknown_host": True} if trial else {}),
                 expected_profile_exe_sha256=self._profile_exe_sha256,
                 load_preserved_chainload=load_preserved,
                 **({"switch_saves": True} if switch_saves else {}),

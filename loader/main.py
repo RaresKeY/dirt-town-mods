@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dirt Town Native Mod Loader — CLI and Desktop GUI entry point (v0.7.1-rc2).
+"""Dirt Town Native Mod Loader — CLI and Desktop GUI entry point (v0.7.1-rc3).
 
 Manages the version.dll runtime plugin host and multiple independent native mods
 under <game_dir>/mods/<id>/ without modifying dirttown.exe on disk.
@@ -760,6 +760,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--no-preserve-foreign-host", action="store_true", help="Overwrite an existing third-party version.dll instead of preserving and chainloading it")
     p_inst.add_argument("--preserved-chainload", choices=("enable", "disable"),
                         help="Enable or disable loading the preserved version.dll while keeping its restore copy")
+    p_inst.add_argument("--try-unknown-host", action="store_true", help="Try the runtime even without eligible mods on an unrecognized build. Pinned DLL restrictions still apply.")
     p_inst.add_argument("--no-survival", action="store_true", help="Fail instead of using update-safe survival mode on unrecognized builds")
     p_inst.add_argument("--skip-depot-verify", action="store_true", help="Check only dirttown.exe hash")
     apply_saves = p_inst.add_mutually_exclusive_group()
@@ -1211,6 +1212,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command in ("apply", "install"):
             if args.preview and args.switch_saves:
                 raise ValueError("Use --preview or --switch-saves.")
+            if args.try_unknown_host and (args.no_survival or args.without_recent or args.switch_saves):
+                raise ValueError("Use --try-unknown-host only with survival mode and without recovery or save switching.")
             if args.without_recent and (args.mod or args.official_only or args.order or args.chainload or args.chainload_mods_dir):
                 raise ValueError("--without-recent uses the recorded selections. Omit --mod, --official-only, --order, --chainload, and --chainload-mods-dir.")
             mods = discover_mods(kit_dir, data_dir)
@@ -1255,7 +1258,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         print(f"{key}: only matching official content will be applied.")
                     if args.preview:
                         return 0
-                    chosen, omitted = compatible_mod_subset(chosen, report, has_chainloads=bool(chainload_dlls))
+                    chosen, omitted = compatible_mod_subset(chosen, report, has_chainloads=bool(chainload_dlls) or args.try_unknown_host)
                 eff_order = args.order if args.order else (load_overlay_order(data_dir) or None)
             providers = parse_provider_args(args.provider)
             if args.ngx:
@@ -1284,6 +1287,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 overlay_order=eff_order,
                 profile_dir=profile_dir,
                 allow_unknown_build_survival=not args.no_survival,
+                **({"try_unknown_host": True} if args.try_unknown_host else {}),
                 backup_saves=not args.no_save_backup,
                 omitted_mod_ids=omitted,
                 switch_saves=args.switch_saves,

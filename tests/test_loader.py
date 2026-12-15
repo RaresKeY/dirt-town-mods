@@ -90,6 +90,53 @@ def make_synthetic_plugin_zip(
 
 
 class TestLoader(unittest.TestCase):
+    def test_explicit_unknown_host_trial(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            game, kit, data, profile = root / "common/Dirt Town", root / "kit", root / "data", root / "profile"
+            for folder in (game, kit / "runtime", profile):
+                folder.mkdir(parents=True)
+            host = make_synthetic_win64_dll(b"HOST")
+            (kit / "runtime/version.dll").write_bytes(host)
+            (game / "dirttown.exe").write_bytes(b"UNVERIFIED")
+            make_synthetic_plugin_zip(root / "mod.zip", "pinned", "Pinned", "test.dll", core.STOCK_EXE_SHA256)
+            pinned = core.import_mod_zip(root / "mod.zip", data)
+            acf = root / "appmanifest_5275590.acf"
+            for build in ("27397682", "99999999", "27366926"):
+                acf.write_text(f'"AppState" {{ "appid" "5275590" "buildid" "{build}" "UserConfig" {{ "BetaKey" "staging3" }} }}')
+                args = game, [pinned], kit, data, LOADER_DIR
+                with self.assertRaises(ValueError):
+                    core.deploy_to_steam(*args, profile_dir=profile)
+                if build == "27366926":
+                    with self.assertRaisesRegex(ValueError, "Verify the game files"):
+                        core.deploy_to_steam(*args, profile_dir=profile, try_unknown_host=True)
+                    break
+                label, report = core.inspect_mod_build_compatibility(game, [pinned], LOADER_DIR)
+                self.assertIn(f"Staging3 {build}", label)
+                self.assertTrue(core.offer_host_trial(label, report, []))
+                self.assertFalse(core.offer_host_trial(label, report, ["external.dll"]))
+                for selected in ([pinned], []):
+                    state = core.deploy_to_steam(game, selected, kit, data, LOADER_DIR, profile_dir=profile, try_unknown_host=True)
+                    self.assertTrue(state["survival_mode"] and state["unknown_host_trial"])
+                    self.assertFalse(state["enabled_mods"])
+                    self.assertEqual((game / "version.dll").read_bytes(), host)
+                    self.assertFalse((game / "mods/pinned/test.dll").exists())
+                core.uninstall_from_steam(game, data, profile_dir=profile)
+                self.assertFalse((game / "version.dll").exists())
+                self.assertEqual((game / "dirttown.exe").read_bytes(), b"UNVERIFIED")
+
+    def test_staging_preview_uses_steam_format_without_granting_native_support(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mods = []
+            for fmt in (1, 2):
+                path = root / f"machine{fmt}.zip"
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("mod.toml", f'format = {fmt}\nid = "machine{fmt}"\nname = "Machine {fmt}"\n')
+                mods.append(core.import_mod_zip(path, root / "data"))
+            rows = core.mod_build_compatibility(mods, "a" * 64, None, "staging3", steam_build="27397682")
+            self.assertEqual([row.status for row in rows], ["Incompatible format", "Supported"])
+
     def test_vdf_parser_and_steam_discovery(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -1,6 +1,8 @@
 # Dirt Town Mods
 
-**Public build 27366926** · Use the 0.7.1-rc2 loader and select only Asset & TOML Overlay 0.2.3. Other bundled native plugins still require earlier builds. The `b27184849` suffix identifies the original packaging baseline.
+**Public build 27366926** · Use the 0.7.1-rc3 loader and select only Asset & TOML Overlay 0.2.3. Other bundled native plugins still require earlier builds. The `b27184849` suffix identifies the original packaging baseline.
+
+**Staging 3 (27397682) and future updates** · Back up your profile first. On an unrecognized executable, click Apply with no mods selected to try the runtime, or use `apply --try-unknown-host` from the CLI. This can remove previously applied mods. A crash is possible. Plugins pinned to other builds stay disabled. Staging 3 gameplay is unverified.
 
 Clean-room native runtime plugin host, universal desktop/CLI mod loader, and 20 independent native plugin mods for **Dirt Town** (Steam App `5275590`, full multi-build support across **Staging `27314317`, `27290801` and `27267753` (`0.2.0`)**, **Public `27184849`**, and **Legacy `27140130`**, plus update-safe survival support for newer Steam builds).
 
