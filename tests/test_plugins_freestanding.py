@@ -654,6 +654,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             text=True,
         )
         self.assertEqual(proc.returncode, 0, f"verify_plugin_offsets --self-test failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("self-test build 27366926", proc.stdout)
         self.assertIn("self-test build 27314317", proc.stdout)
         self.assertIn("self-test build 27184849", proc.stdout)
         self.assertIn("self-test build 27140130", proc.stdout)

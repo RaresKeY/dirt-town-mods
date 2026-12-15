@@ -195,6 +195,9 @@ constexpr const char* kVersionNames[17] = {
     "VerQueryValueW",
 };
 
+constexpr uint32_t kGraphicsTailCall27366926Rva = 0x12DB447u;
+constexpr uint32_t kGraphicsTailTarget27366926Rva = 0x1304E90u;
+constexpr uint32_t kGraphicsRowHeightOff27366926 = 0xBCu;
 constexpr uint32_t kGraphicsTailCall27314317Rva = 0x1273917u;
 constexpr uint32_t kGraphicsTailTarget27314317Rva = 0x129D750u;
 constexpr uint32_t kGraphicsRowHeightOff27314317 = 0xBCu;
@@ -257,6 +260,21 @@ struct ModSettingsBuildTable {
     uint32_t add_text;
     uint32_t calc_text_size;
     uint32_t dummy;
+};
+
+constexpr ModSettingsBuildTable kModSettings27366926 = {
+    0x1803730u,
+    {0x8F18DDu, 0x912CC6u, 0x9764A3u, 0x98D5B0u},
+    0x1295ED8u, 0x17D0140u,
+    0x1267264u, 0x13026A0u,
+    0x21BC8F0u,
+    0x17D0210u, 0x17D0230u, 0x17D0D70u, 0x17CAE30u,
+    0x12DE280u, 0x1303770u,
+    0x12D99C0u, 0x17F1B90u, 0x17FE4B0u,
+    0x13017C0u, 0x1302680u, 0x12DE430u, 0x13041D0u,
+    0x17CAC40u,
+    0x18709A0u, 0x17C7160u, 0x17CADD0u, 0x182A260u,
+    0x182A150u, 0x183FA80u, 0x17C7700u, 0x1860510u,
 };
 
 constexpr ModSettingsBuildTable kModSettings27314317 = {
@@ -1604,7 +1622,11 @@ uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
         uint32_t row_off = 0;
         bool indirect = false;
         bool use_rbx = false;
-        if (cstr_eq(g_build_id, "27314317")) {
+        if (cstr_eq(g_build_id, "27366926")) {
+            call_rva = kGraphicsTailCall27366926Rva;
+            target_rva = kGraphicsTailTarget27366926Rva;
+            row_off = kGraphicsRowHeightOff27366926;
+        } else if (cstr_eq(g_build_id, "27314317")) {
             call_rva = kGraphicsTailCall27314317Rva;
             target_rva = kGraphicsTailTarget27314317Rva;
             row_off = kGraphicsRowHeightOff27314317;
@@ -1999,6 +2021,7 @@ void mod_settings_render_hook() {
 }
 
 const ModSettingsBuildTable* ui_profile(const char* id) {
+    if (cstr_eq(id, "27366926")) return &kModSettings27366926;
     if (cstr_eq(id, "27314317")) return &kModSettings27314317;
     if (cstr_eq(id, "27290801")) return &kModSettings27290801;
     if (cstr_eq(id, "27267753")) return &kModSettings27267753;
@@ -2041,7 +2064,7 @@ uint32_t ensure_host_ui_hooks_installed() {
     ui.font_size = reinterpret_cast<decltype(ui.font_size)>(resolve_rva(tbl->font_size));
     ui.draw_label = reinterpret_cast<decltype(ui.draw_label)>(resolve_rva(tbl->draw_label));
     ui.paper_button = DtPaperButton::resolve(resolve_rva(tbl->paper_button),
-        tbl == &kModSettings27314317 || tbl == &kModSettings27290801 || tbl == &kModSettings27267753);
+        tbl == &kModSettings27366926 || tbl == &kModSettings27314317 || tbl == &kModSettings27290801 || tbl == &kModSettings27267753);
     ui.modal_setup = reinterpret_cast<decltype(ui.modal_setup)>(resolve_rva(tbl->modal_setup));
     ui.begin_window = reinterpret_cast<decltype(ui.begin_window)>(resolve_rva(tbl->begin_window));
     ui.end_window = reinterpret_cast<decltype(ui.end_window)>(resolve_rva(tbl->end_window));

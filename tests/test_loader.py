@@ -608,6 +608,10 @@ class TestLoader(unittest.TestCase):
             ("27290801", "stock-files-27290801.sha256"),
             core.KNOWN_STOCK_BUILDS.values(),
         )
+        self.assertEqual(core.KNOWN_STOCK_BUILDS[core.STOCK_EXE_27366926_SHA256],
+                         ("27366926", "stock-files-27366926.sha256"))
+        self.assertEqual(core._GAME_COMMITS[core.STOCK_EXE_27366926_SHA256], "25c710534b58")
+        self.assertIn(core.STOCK_EXE_27366926_SHA256, core._EXPANDED_AVATAR_EXES)
         self.assertEqual(core.KNOWN_STOCK_BUILDS[core.STOCK_EXE_27314317_SHA256],
                          ("27314317", "stock-files-27314317.sha256"))
         self.assertEqual(core._GAME_COMMITS[core.STOCK_EXE_27314317_SHA256], "4b79ec0bbdee")
@@ -617,6 +621,19 @@ class TestLoader(unittest.TestCase):
                 manifest = core.load_stock_manifest(LOADER_DIR, manifest_name)
                 self.assertEqual(manifest["dirttown.exe"], exe_sha)
                 self.assertEqual(core.detect_stock_build(exe_sha, LOADER_DIR), (build_id, manifest_name))
+
+    def test_public_27366926_overlay_scope(self):
+        digest = core.STOCK_EXE_27366926_SHA256
+        stock = core.load_stock_manifest(LOADER_DIR, "stock-files-27366926.sha256")
+        self.assertEqual(len(stock), 139)
+        self.assertEqual(stock["data.pack"], "fe1d13fd40eba34f324d5a571d3856a35e6f75bfa8083e9235ca8c1be89ce6aa")
+        self.assertEqual(core.expected_official_format_for_build("27366926", "public"), 2)
+        for path in (ROOT / "mods").glob("*/mod.json"):
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            with self.subTest(mod=manifest["id"]):
+                supported = manifest["id"] == "asset-overlay"
+                self.assertEqual(digest in manifest.get("supported_exe_sha256", []), supported)
+                self.assertEqual("27366926" in manifest.get("supported_steam_builds", []), supported)
 
     def test_multi_build_and_allow_unknown_build_support(self):
         exe_new = b"SYNTH_NEW_BUILD_EXE_" + bytes(range(64))

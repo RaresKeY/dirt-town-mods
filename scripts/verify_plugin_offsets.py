@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from release_policy import HELD_RELEASE_MOD_IDS
 
 BUILD_SHAS: dict[str, str] = {
+    "27366926": "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35",
     "27314317": "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd",
     "27290801": "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1",
     "27267753": "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f",
@@ -52,6 +53,7 @@ HOST_MAX_POST_INIT = 256
 HOST_MAX_TX_WRITES_PER_PLUGIN = 256
 
 HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
+    "27366926": (0x12DB447, 0x1304E90),
     "27314317": (0x1273917, 0x129D750),
     "27290801": (0x1265017, 0x128EE50),
     "27267753": (0x1222C57, 0x124E650),
@@ -60,6 +62,14 @@ HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
 }
 
 HOST_MOD_SETTINGS_HOOKS: dict[str, tuple[tuple[str, int, int], ...]] = {
+    "27366926": (
+        ("render_site_0", 0x8F18DD, 0x1803730),
+        ("render_site_1", 0x912CC6, 0x1803730),
+        ("render_site_2", 0x9764A3, 0x1803730),
+        ("render_site_3", 0x98D5B0, 0x1803730),
+        ("title_site", 0x1295ED8, 0x17D0140),
+        ("pause_end_card_site", 0x1267264, 0x13026A0),
+    ),
     "27314317": (
         ("render_site_0", 0x8A18E9, 0x179C4F0),
         ("render_site_1", 0x8BF416, 0x179C4F0),
@@ -339,13 +349,23 @@ class HookOp:
 _PROF_PREFIXES = ("p.", "g_gpu_prof->", "g_chain_net_prof->", "tbl->", "g_build->")
 
 
+def audited_mods_for_build(build_id: str) -> tuple[str, ...]:
+    return ("asset-overlay",) if build_id == "27366926" else AUDITED_MODS
+
+
+def audited_stacks(build_id: str) -> dict[str, tuple[str, ...]]:
+    if build_id == "27366926":
+        return {"overlay": audited_mods_for_build(build_id)}
+    return NON_CONFLICTING_STACKS
+
+
 def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str, object]], list[str]]:
     """Collect every expanded hook/patch operation for `build_id` from all audited native plugins."""
     ops: list[HookOp] = []
     all_profiles: dict[str, dict[str, object]] = {}
     parse_errors: list[str] = []
 
-    for mod in AUDITED_MODS:
+    for mod in audited_mods_for_build(build_id):
         mod_scalars: dict[str, int] = {}
         for hp in sorted((ROOT / "mods" / mod / "src").glob("*.h")):
             clean = _strip_comments(hp.read_text(encoding="utf-8", errors="ignore"))
@@ -566,6 +586,10 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                     except Exception as exc:
                         parse_errors.append(f"{mod}/{fname} {helper_name}({argstr[:80]}): {exc}")
 
+    if build_id == "27366926":
+        calls = {op.rva for op in ops if op.kind == "hook_call" and op.mod == "asset-overlay"}
+        if len(calls) != 6 or len(host_hook_ops(build_id)) != 7:
+            parse_errors.append("Expected six distinct overlay calls and seven host hooks")
     return ops, all_profiles, parse_errors
 
 
@@ -1709,7 +1733,7 @@ def verify_exe(exe_path: Path, forced_build: str | None = None, allow_partial_sh
 
     # Multi-mod stack overlap & host-budget checks across all non-conflicting full stacks
     stack_summaries: list[str] = []
-    for sname, smods in NON_CONFLICTING_STACKS.items():
+    for sname, smods in audited_stacks(build_id).items():
         s_errs, counts = check_stack_overlaps_and_budget(ops, sname, smods, build_id=build_id)
         errors.extend(s_errs)
         stack_summaries.append(
@@ -1723,17 +1747,20 @@ def verify_exe(exe_path: Path, forced_build: str | None = None, allow_partial_sh
     errors.extend(check_other_plugin_collisions(ops))
 
     # Disassembly struct-offset contract checks
-    dis_errs, dis_notes = verify_disassembly_struct_contracts(pe, build_id, profiles)
-    errors.extend(dis_errs)
+    if build_id == "27366926":
+        dis_notes = ["Host and Asset Overlay only. No vehicle or simulation contracts."]
+    else:
+        dis_errs, dis_notes = verify_disassembly_struct_contracts(pe, build_id, profiles)
+        errors.extend(dis_errs)
 
     print(
-        f"  mods={len(AUDITED_MODS)} ops={len(ops)} | {' '.join(stack_summaries)} | {'; '.join(dis_notes)}"
+        f"  mods={len(audited_mods_for_build(build_id))} ops={len(ops)} | {' '.join(stack_summaries)} | {'; '.join(dis_notes)}"
     )
     if errors:
         for e in errors:
             print(f"  [ERR] {e}")
         return 1
-    print(f"  [PASS] Build {build_id}: all {len(AUDITED_MODS)} plugins verified — 0 byte/target/thunk mismatches, 0 illegal overlaps, 0 struct-offset drifts.")
+    print(f"  [PASS] Build {build_id}: verified plugins={len(audited_mods_for_build(build_id))} — 0 byte/target/thunk mismatches, 0 illegal overlaps, 0 applicable contract failures.")
     return 0
 
 
@@ -1743,12 +1770,12 @@ def run_self_test() -> int:
     for build_id in BUILD_SHAS:
         ops, profiles, parse_errors = collect_plugin_ops(build_id)
         errs = list(parse_errors)
-        for sname, smods in NON_CONFLICTING_STACKS.items():
+        for sname, smods in audited_stacks(build_id).items():
             s_errs, _ = check_stack_overlaps_and_budget(ops, sname, smods, build_id=build_id)
             errs.extend(s_errs)
         errs.extend(check_other_plugin_collisions(ops))
-        if len(ops) < 200:
-            errs.append(f"Expected >= 200 ops across all {len(AUDITED_MODS)} plugins for build {build_id}, got {len(ops)}")
+        if build_id != "27366926" and len(ops) < 200:
+            errs.append(f"Expected >= 200 ops across all {len(audited_mods_for_build(build_id))} plugins for build {build_id}, got {len(ops)}")
         expected_profiles = {
             f"kOverlay{build_id}",
             f"kGrainGpu{build_id}",
@@ -1773,6 +1800,8 @@ def run_self_test() -> int:
             f"vehicle-optimization:kBuild{build_id}",
             f"ridge10-glider:kBuild{build_id}",
         }
+        if build_id == "27366926":
+            expected_profiles = {f"kOverlay{build_id}"}
         missing = sorted(expected_profiles - set(profiles.keys()))
         if missing:
             errs.append(f"Missing profiles for {build_id}: {missing}")
@@ -1857,7 +1886,7 @@ def run_self_test() -> int:
                 print(f"  {e}")
             rc = 1
         else:
-            print(f"[PASS] self-test build {build_id}: {len(ops)} ops across {len(AUDITED_MODS)} plugins parsed, 0 illegal overlaps.")
+            print(f"[PASS] self-test build {build_id}: {len(ops)} ops across {len(audited_mods_for_build(build_id))} plugins parsed, 0 illegal overlaps.")
     return rc
 
 
@@ -2084,6 +2113,7 @@ def write_hook_catalog(output: Path, release_tag: str, release_dist: Path, execu
                     "sites": sorted(sites[mod_id], key=lambda item: (*item[:3], item[3] or "")),
                 }
                 for mod_id, dll in sorted(dlls.items())
+                if mod_id == "<host>" or mod_id in audited_mods_for_build(build_id)
             },
         }
 

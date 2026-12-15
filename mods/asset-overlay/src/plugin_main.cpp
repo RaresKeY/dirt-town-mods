@@ -2,7 +2,7 @@
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
  *
  * Clean-room freestanding Win64 C++20 DLL (kernel32.dll-only imports, dt_mod_init-only export):
- *   - Known builds (27314317, 27290801, 27267753, 27184849 & 27140130): hooks Dirt Town's 6 central data.pack reader/query
+ *   - Known builds (27366926, 27314317, 27290801, 27267753, 27184849 & 27140130): hooks Dirt Town's 6 central data.pack reader/query
  *     call sites (readEntry, findEntry x2, isDir x2, listDir) with full in-memory loose-file
  *     overrides, ordered overlay roots (dt_overlays/order.toml), full-.toml key-level merging
  *     (including multiline arrays/strings, subtables, and explicit deletions), in-memory
@@ -183,8 +183,19 @@ struct AssetOverlayProfile {
     uint32_t ui_font_size;
 };
 
+constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
+
+constexpr AssetOverlayProfile kOverlay27366926 = {
+    0x1336DE9u, 0x1332730u,
+    0x13340F6u, 0x13342AEu, 0x1332250u,
+    0x1333F56u, 0x13343ABu, 0x1332370u,
+    0x1335E61u, 0x1334430u,
+    0x1C0E800u, 0x1C0E7A0u,
+    0x12DE280u, 0x1303770u, 0x17D0140u,
+    0x17D0210u, 0x17D0230u, 0x17CAE30u,
+};
 
 constexpr AssetOverlayProfile kOverlay27314317 = {
     0x12CF629u, 0x12CAF70u,
@@ -2189,7 +2200,11 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_api = api;
 
     const bool has_sha = api->exe_sha256 && *api->exe_sha256;
-    if (has_sha && str_eq(api->exe_sha256, kBuild27314317Sha))
+    if (has_sha && str_eq(api->exe_sha256, kBuild27366926Sha))
+        g_profile = &kOverlay27366926;
+    else if (str_eq(api->build_id, "27366926"))
+        return DT_MOD_ERR_UNSUPPORTED_BUILD;
+    else if (has_sha && str_eq(api->exe_sha256, kBuild27314317Sha))
         g_profile = &kOverlay27314317;
     else if (str_eq(api->build_id, "27314317"))
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
@@ -2232,7 +2247,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         g_game_delete = reinterpret_cast<GameOpDeleteFn>(api->resolve_rva(p.op_delete));
         g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(p.ui_draw_label));
         g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(p.ui_paper_button),
-            g_profile == &kOverlay27314317 || g_profile == &kOverlay27290801 || g_profile == &kOverlay27267753);
+            g_profile == &kOverlay27366926 || g_profile == &kOverlay27314317 || g_profile == &kOverlay27290801 || g_profile == &kOverlay27267753);
         g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(p.ui_same_line));
         g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(p.ui_cursor));
         g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(p.ui_set_cursor));

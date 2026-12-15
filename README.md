@@ -1,5 +1,7 @@
 # Dirt Town Mods
 
+**Public build 27366926** · Use the 0.7.1-rc2 loader and select only Asset & TOML Overlay 0.2.3. Other bundled native plugins still require earlier builds. The `b27184849` suffix identifies the original packaging baseline.
+
 Clean-room native runtime plugin host, universal desktop/CLI mod loader, and 20 independent native plugin mods for **Dirt Town** (Steam App `5275590`, full multi-build support across **Staging `27314317`, `27290801` and `27267753` (`0.2.0`)**, **Public `27184849`**, and **Legacy `27140130`**, plus update-safe survival support for newer Steam builds).
 
 Stock `dirttown.exe` is **never modified on disk**. A lightweight `version.dll` runtime plugin host loads any number of independent native plugins simultaneously at startup, forwards third-party `ModLoaderApi` exports when chainloading community loaders, and keeps every operation **100% offline** (zero network requests, zero auto-downloads). No copyrighted game files, recovered assets, or third-party vendor DLLs are distributed in this repository or its release archives.
