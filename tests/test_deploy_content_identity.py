@@ -87,8 +87,11 @@ class TestDeployContentIdentity(unittest.TestCase):
                 raise PermissionError("Fixture source temporarily unreadable")
             return original_io_open(file, mode, *args, **kwargs)
 
+        # Windows Python exposes the access flags but has no O_ACCMODE.
+        access_mask = os.O_WRONLY | os.O_RDWR
+
         def os_open(file, flags, *args, **kwargs):
-            if same_path(file) and flags & os.O_ACCMODE == os.O_RDONLY:
+            if same_path(file) and (flags & access_mask) == os.O_RDONLY:
                 raise PermissionError("Fixture source temporarily unreadable")
             return original_os_open(file, flags, *args, **kwargs)
 
