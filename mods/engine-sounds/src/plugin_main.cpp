@@ -1,7 +1,7 @@
 /* Dirt Town Engine Sounds Mod — Standalone Native Runtime Plugin (engine_sounds.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Supports Steam App 5275590 Builds 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Loads 12 original clean-room 48 kHz mono PCM16 engine WAV banks (204 WAVs + 5 shared
@@ -12,8 +12,8 @@
  *      stereo SDL3 AudioStream (zero CRT, zero audio-thread allocs).
  *   3. Publishes versioned C service "dt.engine_sounds" v1 via DtHostApi::register_service so
  *      vehicle-framework and custom vehicle mods (Buggy, Skidsteer, Helicopter) attach live engines.
- *   4. Optional stock vehicle audio integration (Custom Only / Blend / Replace Stock) on Steam
- *      builds 27314317, 27290801, 27267753, 27184849, & 27140130, controlled live in MOD SETTINGS and saved to settings.engine_sounds.toml.
+ *   4. Optional stock vehicle audio integration (Custom Only / Blend / Replace Stock) on each supported
+ *      build, controlled live in MOD SETTINGS and saved to settings.engine_sounds.toml.
  */
 
 #include "bank_worker.h"
@@ -102,6 +102,8 @@ using dt_eng_mod::SettingsField;
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
+constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
@@ -125,7 +127,7 @@ struct EngineSoundsBuildTable {
     uint32_t scene_post_target;
     uint32_t audio_set_cb_site;      /* Optional: 0 if not hooked on build */
     uint32_t audio_set_cb_target;
-    uint32_t audio_mix_block_site;   /* Optional: inside audio_obj+0x1AB8 mutex */
+    uint32_t audio_mix_block_site;   /* Optional: inside audio_obj+off_audio_mutex */
     uint32_t audio_mix_block_target;
     uint32_t sample_engine_target;   /* Stock SampleEngine(AudioManager*, AudioVoice*) */
     uint32_t sample_engine_sites[3]; /* All 3 SampleEngine call sites inside MixBlock */
@@ -156,6 +158,40 @@ struct EngineSoundsBuildTable {
     uint32_t off_voice_running;
     uint32_t off_voice_cab_res_a;
     uint32_t off_voice_cab_res_b;
+};
+
+constexpr EngineSoundsBuildTable kBuild27397682 = {
+    0x975497u, 0x9425C0u,
+    0xCC9B5Cu, 0xCAF530u,
+    0xBDDFE4u, 0x14616E0u,
+    0xBA7893u, 0xBA3210u,
+    0xBA0950u, {0xBA4B68u, 0xBA4DDFu, 0xBA517Au},
+    0x19F9BF0u, 0x19F9E20u,
+    0x7DEC70u, 0xB89460u, 0x14u, 0x1CEE5B0u,
+    0x102920, 0x1F9EC0u,
+    0x136B780u, 0x13A40F0u, 0x1871580u,
+    0x1871650u, 0x1871670u, 0x186C270u,
+    0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B20u,
+    0xEFCCu, 0xEFD0u,
+    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu,
+    0x1A3Cu, 0x1A40u,
+};
+
+constexpr EngineSoundsBuildTable kBuild27366926 = {
+    0x911B58u, 0x8F2980u,
+    0xC61804u, 0xC470B0u,
+    0xB77D24u, 0x13C03A0u,
+    0xB41613u, 0xB3CF90u,
+    0xB3A6D0u, {0xB3E8E8u, 0xB3EB5Fu, 0xB3EEFAu},
+    0x19587B0u, 0x19589E0u,
+    0x794E30u, 0xB23860u, 0x14u, 0x1C39530u,
+    0x615E0, 0x144E80u,
+    0x12DE280u, 0x1303770u, 0x17D0140u,
+    0x17D0210u, 0x17D0230u, 0x17CAE30u,
+    0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B20u,
+    0xEFCCu, 0xEFD0u,
+    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu,
+    0x1A3Cu, 0x1A40u,
 };
 
 constexpr EngineSoundsBuildTable kBuild27314317 = {
@@ -318,7 +354,7 @@ bool g_has_fallback_cam = false;
 float g_fallback_cam_pos[3] = {0.0f, 0.0f, 0.0f};
 float g_fallback_cam_yaw = 0.0f;
 
-// Stock audio bridge state (shared across main + SDL audio threads via atomics & stock mutex +0x1AB8)
+// Stock audio bridge state (shared across main + SDL audio threads via atomics & the stock audio mutex)
 void* g_stock_audio_obj = nullptr;
 uint32_t g_audio_shutting_down = 0u;
 uint32_t g_stock_mode_atomic = DT_ENG_STOCK_CUSTOM_ONLY;
@@ -980,7 +1016,7 @@ void publish_stock_readiness() {
 }
 
 // Inspect a MinGW libstdc++ std::string at AudioVoice + 0x10 safely under audio mutex.
-// Layout verified in Builds 27184849 & 27140130: +0x00 Machine*, +0x10 _M_p (char*), +0x18 _M_len (size_t), +0x30 source*.
+// Shared stock voice layout: +0x00 Machine*, +0x10 _M_p (char*), +0x18 _M_len (size_t), +0x30 source*.
 const char* read_voice_profile_locked(const uint8_t* v) {
     if (*reinterpret_cast<void* const*>(v + 0x00u) == nullptr) return nullptr;
     if (*reinterpret_cast<void* const*>(v + 0x30u) == nullptr) return nullptr;
@@ -1660,7 +1696,11 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
     g_api = api;
 
-    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27314317Sha)) {
+    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27397682Sha)) {
+        g_build = &kBuild27397682;
+    } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27366926Sha)) {
+        g_build = &kBuild27366926;
+    } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27314317Sha)) {
         g_build = &kBuild27314317;
     } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27290801Sha)) {
         g_build = &kBuild27290801;
@@ -1712,7 +1752,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
     g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27314317 || g_build == &kBuild27290801 || g_build == &kBuild27267753);
+        g_build != &kBuild27140130 && g_build != &kBuild27184849);
     g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(g_build->ui_same_line));
     g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(g_build->ui_cursor));
     g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(g_build->ui_set_cursor));

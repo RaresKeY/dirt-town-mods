@@ -1,0 +1,182 @@
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace dt_control_settings {
+bool file_missing(const char*) { return false; }
+uint64_t clock_ms() { return 0; }
+}
+
+// Exercise the DLL callbacks with an in-memory stock audio manager and a draining SDL queue.
+#define memcpy test_audio_memcpy
+#define memset test_audio_memset
+#define memmove test_audio_memmove
+#define DT_ENGINE_SOUNDS_VERSION "test"
+#include "../src/plugin_main.cpp"
+#undef memmove
+#undef memset
+#undef memcpy
+
+extern "C" {
+void* CreateFileW(const char16_t* path, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*) {
+    std::string name;
+    for (; *path; ++path) name += *path == u'\\' ? '/' : static_cast<char>(*path);
+    return std::fopen(name.c_str(), "rb");
+}
+uint32_t GetFileSize(void* file, uint32_t* hi) {
+    auto* f = static_cast<FILE*>(file);
+    *hi = 0;
+    assert(std::fseek(f, 0, SEEK_END) == 0);
+    const long size = std::ftell(f);
+    std::rewind(f);
+    return static_cast<uint32_t>(size);
+}
+int32_t ReadFile(void* f, void* dst, uint32_t n, uint32_t* got, void*) {
+    *got = std::fread(dst, 1, n, static_cast<FILE*>(f));
+    return *got == n;
+}
+int32_t CloseHandle(void* f) { return std::fclose(static_cast<FILE*>(f)) == 0; }
+void* VirtualAlloc(void*, size_t size, uint32_t, uint32_t) { return std::malloc(size); }
+int32_t VirtualFree(void* p, size_t, uint32_t) { std::free(p); return 1; }
+void* CreateEventW(void*, int32_t, int32_t, const char16_t*) { return nullptr; }
+void* CreateThread(void*, size_t, uint32_t(*)(void*), void*, uint32_t, uint32_t*) { std::abort(); }
+int32_t SetEvent(void*) { std::abort(); }
+uint32_t WaitForSingleObject(void*, uint32_t) { std::abort(); }
+int32_t DisableThreadLibraryCalls(void*) { std::abort(); }
+}
+
+namespace {
+alignas(16) uint8_t manager[0xF000]{};
+alignas(16) uint8_t voices[2 * 0x1B20]{};
+uint8_t* const matched = voices + 0x1B20;
+int queued, nonzero;
+float stock;
+
+template<class T>
+T& field(uint8_t* p, size_t offset) { return *reinterpret_cast<T*>(p + offset); }
+
+int WIN_ABI checked_mutex(void* lock) {
+    assert(lock == manager + 0x1AF0);
+    return 0;
+}
+void WIN_ABI checked_unlock(void* lock) { checked_mutex(lock); }
+int WIN_ABI queue_size(void*) { return queued; }
+bool WIN_ABI put(void*, const void* src, int bytes) {
+    const auto* samples = static_cast<const int16_t*>(src);
+    for (int i = 0; i < bytes / 2; ++i) nonzero += samples[i] != 0;
+    queued += bytes;
+    return true;
+}
+float WIN_ABI sample_engine(void*, void* raw) {
+    auto* v = static_cast<uint8_t*>(raw);
+    field<float>(v, 0x1A3C) = field<float>(v, 0x1A40) = 1.f;
+    return 1.f;
+}
+float WIN_ABI mix_block(void* audio, int frames) {
+    for (int i = 0; i < frames; ++i) {
+        assert(hook_sample_engine(audio, voices) == 1.f);
+        stock = hook_sample_engine(audio, matched);
+        assert(field<float>(matched, 0x1A3C) == stock && field<float>(matched, 0x1A40) == stock);
+    }
+    return 0.75f;
+}
+
+void tick() {
+    nonzero = 0;
+    queued = queued >= 4096 ? queued - 4096 : 0;
+    DtCamera camera{};
+    hook_update_camera(manager, nullptr, &camera, nullptr, 1024.f / 48000.f, nullptr, 0);
+    hook_scene_post(nullptr, nullptr, nullptr);
+    for (int i = 0; i < 32; ++i) assert(hook_audio_mix_block(manager, 32) == 0.75f);
+}
+
+void exercise_stock_bridge(const char* machine) {
+    // Use independent layout constants. The unmatched first voice also tests stride and indexing.
+    field<uint8_t*>(manager, 0x1B78) = voices;
+    field<uint8_t*>(manager, 0x1B80) = voices + sizeof(voices);
+    field<int32_t>(manager, 0xEFD0) = 1;
+    field<void*>(matched, 0) = matched;
+    field<void*>(matched, 0x30) = matched;
+    field<const char*>(matched, 0x10) = machine;
+    field<size_t>(matched, 0x18) = std::strlen(machine);
+    field<float>(matched, 0x6C) = field<float>(matched, 0x78) = 0.6f;
+    field<float>(matched, 0x80) = 250.f;
+    g_pool.settings.master_gain = 1.f;
+    g_stock_audio_obj = manager;
+    g_audio_mutex_lock = checked_mutex;
+    g_audio_mutex_unlock = checked_unlock;
+    g_orig_sample_engine = reinterpret_cast<void*>(&sample_engine);
+    g_orig_audio_mix_block = reinterpret_cast<void*>(&mix_block);
+    g_audio_stream = &queued;
+    g_sdl_get_queued = queue_size;
+    g_sdl_put_audio = put;
+    g_output_health.on_stream_opened();
+    g_diagnostics_logging = true;
+
+    tick();
+    assert(stock == 1.f && g_stock_snapshot.running == 0 && g_stock_snapshot.max_rpm == 250);
+    const auto job = g_pool.pop_next_bank_request();
+    const std::string bank = std::string(machine) + "_diesel";
+    assert(job == g_pool.find_profile_index(bank.c_str()) && job >= 0);
+    process_single_bank_request(job);
+    assert(g_owned_alloc_count == 17 + 5);
+    const auto idle = g_pool.profiles[job].cfg.idle_rpm;
+    field<float>(matched, 0x80) = idle;
+    field<float>(matched, 0xFC) = 1.f;
+    // Keep the idle going past the end of the start one-shot and an entire loop in each view.
+    for (int frame = 0; frame < 320; ++frame) {
+        manager[0xEFCC] = frame >= 160;
+        tick();
+        if (frame == 0) assert(g_pool.voices[0].mixer.start_shot.active);
+        if (frame > 80) {
+            const auto& mixer = g_pool.voices[0].mixer;
+            assert(!mixer.start_shot.active);
+            assert(mixer.idle_ext.cur_gain > 0.0005f || mixer.idle_cab.cur_gain > 0.0005f);
+        }
+        if (frame > 5) {
+            assert(g_stock_snapshot.running == 1 && g_stock_snapshot.max_rpm == idle);
+            assert(g_stock_snapshot.in_cab == manager[0xEFCC]);
+            assert(stock == 0.f && nonzero > 0);
+        }
+    }
+    field<float>(matched, 0x8C) = 0.8f;
+    field<float>(matched, 0x80) = 1500.f;
+    tick();
+    assert(g_stock_snapshot.max_rpm == 1500 && g_mirror_snaps[0].load == 0.8f);
+    assert(stock == 0.f && nonzero > 0);
+    manager[0x1AD0] = 1;
+    tick();
+    assert(stock == 1.f && nonzero == 0);
+    release_owned_allocs();
+}
+}
+
+int main(int argc, char** argv) {
+    assert(argc == 4);
+    static int calls, thunks;
+    DtHostApi api{};
+    api.api_version = DT_HOST_API_VERSION;
+    api.struct_size = sizeof(api);
+    api.mod_dir = ".";
+    api.build_id = argv[1];
+    api.exe_sha256 = "unrecognized";
+    api.resolve_rva = [](uint32_t) -> void* { return nullptr; };
+    api.hook_call = [](uint32_t, uint32_t, void*, void**) -> uint32_t { ++calls; return DT_MOD_OK; };
+    api.hook_sdl_thunk = [](uint32_t, uint32_t, void*, void**) -> uint32_t { ++thunks; return DT_MOD_OK; };
+    assert(dt_mod_init(&api) == DT_MOD_ERR_UNSUPPORTED_BUILD && !calls && !thunks);
+    api.exe_sha256 = argv[2];
+    assert(dt_mod_init(&api) == DT_MOD_OK && calls == 7 && thunks == 2);
+    assert(g_pool.settings.stock_mode == DT_ENG_STOCK_REPLACE);
+    const auto build = std::atoi(argv[1]);
+    if (build == 27397682) assert(g_build == &kBuild27397682);
+    if (build == 27366926) assert(g_build == &kBuild27366926);
+    if (build == 27314317) assert(g_build == &kBuild27314317);
+    if (build == 27290801) assert(g_build == &kBuild27290801);
+    if (build == 27267753) assert(g_build == &kBuild27267753);
+    if (build == 27184849) assert(g_build == &kBuild27184849);
+    if (build == 27140130) assert(g_build == &kBuild27140130);
+    if (build >= 27290801) exercise_stock_bridge(argv[3]);
+}
