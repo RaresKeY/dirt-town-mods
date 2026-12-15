@@ -1,6 +1,6 @@
 # Dirt Town Mods — Specs Index
 
-Committed project specifications for `dirt-town-mods` targeting **Dirt Town** Steam App `5275590`. Staging 3 `27397682` and Public `27366926` support the loader, runtime host and Asset & TOML Overlay only. Earlier supported builds include Staging `27314317`, `27290801` and `27267753`, Public `27184849`, and Legacy `27140130`.
+Committed project specifications for `dirt-town-mods` targeting **Dirt Town** Steam App `5275590`. Staging 3 `27397682` and Public `27366926` support all 17 bundled plugins and the two standalone graphics alternatives. Resolution Picker remains excluded from distribution. Earlier supported builds include Staging `27314317`, `27290801` and `27267753`, Public `27184849`, and Legacy `27140130`.
 
 | Spec | Owning Sources | Read When |
 |---|---|---|

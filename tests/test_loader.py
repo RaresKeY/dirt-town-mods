@@ -675,31 +675,29 @@ class TestLoader(unittest.TestCase):
                 self.assertEqual(manifest["dirttown.exe"], exe_sha)
                 self.assertEqual(core.detect_stock_build(exe_sha, LOADER_DIR), (build_id, manifest_name))
 
-    def test_staging3_27397682_overlay_scope(self):
-        digest = core.STOCK_EXE_27397682_SHA256
-        stock = core.load_stock_manifest(LOADER_DIR, "stock-files-27397682.sha256")
-        self.assertEqual(len(stock), 139)
-        self.assertEqual(stock["data.pack"], "33a5d5340f536eb57015924880b116720e0b58479eee9be055ba4ead196287b3")
-        self.assertEqual(core.expected_official_format_for_build("27397682", "staging3"), 2)
-        for path in (ROOT / "mods").glob("*/mod.json"):
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-            with self.subTest(mod=manifest["id"]):
-                supported = manifest["id"] == "asset-overlay"
-                self.assertEqual(digest in manifest.get("supported_exe_sha256", []), supported)
-                self.assertEqual("27397682" in manifest.get("supported_steam_builds", []), supported)
+    def test_workshop_stock_manifests(self):
+        for build, branch, exe, pack in (
+            ("27397682", "staging3", core.STOCK_EXE_27397682_SHA256,
+             "33a5d5340f536eb57015924880b116720e0b58479eee9be055ba4ead196287b3"),
+            ("27366926", "public", core.STOCK_EXE_27366926_SHA256,
+             "fe1d13fd40eba34f324d5a571d3856a35e6f75bfa8083e9235ca8c1be89ce6aa"),
+        ):
+            with self.subTest(build=build):
+                stock = core.load_stock_manifest(LOADER_DIR, f"stock-files-{build}.sha256")
+                self.assertEqual(len(stock), 139)
+                self.assertEqual(stock["dirttown.exe"], exe)
+                self.assertEqual(stock["data.pack"], pack)
+                self.assertEqual(core.expected_official_format_for_build(build, branch), 2)
 
-    def test_public_27366926_overlay_scope(self):
-        digest = core.STOCK_EXE_27366926_SHA256
-        stock = core.load_stock_manifest(LOADER_DIR, "stock-files-27366926.sha256")
-        self.assertEqual(len(stock), 139)
-        self.assertEqual(stock["data.pack"], "fe1d13fd40eba34f324d5a571d3856a35e6f75bfa8083e9235ca8c1be89ce6aa")
-        self.assertEqual(core.expected_official_format_for_build("27366926", "public"), 2)
+    def test_first_party_profile_pairs_cover_every_known_build(self):
+        expected = {build: sha for sha, (build, _) in core.KNOWN_STOCK_BUILDS.items()}
         for path in (ROOT / "mods").glob("*/mod.json"):
             manifest = json.loads(path.read_text(encoding="utf-8"))
             with self.subTest(mod=manifest["id"]):
-                supported = manifest["id"] == "asset-overlay"
-                self.assertEqual(digest in manifest.get("supported_exe_sha256", []), supported)
-                self.assertEqual("27366926" in manifest.get("supported_steam_builds", []), supported)
+                builds = manifest["supported_steam_builds"]
+                hashes = manifest["supported_exe_sha256"]
+                self.assertEqual(len(builds), len(expected))
+                self.assertEqual(dict(zip(builds, hashes, strict=True)), expected)
 
     def test_multi_build_and_allow_unknown_build_support(self):
         exe_new = b"SYNTH_NEW_BUILD_EXE_" + bytes(range(64))

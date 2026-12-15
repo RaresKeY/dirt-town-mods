@@ -34,7 +34,7 @@ from dxilpatch import inspect_dxil_patch
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 
-VERSION = "0.7.1-rc4"
+VERSION = "0.7.1"
 REPO_URL = "https://github.com/RaresKeY/dirt-town-mods"
 
 KNOWN_ZIP_STEMS: dict[str, str] = {
@@ -415,7 +415,7 @@ def build_runtime_only_zip(
     rev = source_revision or "main"
     readme = (
         f"# Dirt Town Native Mod Runtime {version}\n\n"
-        f"DLL-only Runtime Only package for Steam Public builds 27366926 (host and Asset Overlay only) and {BUILD_ID}, Staging builds 27397682 (host and Asset Overlay only), 27314317, 27290801 and 27267753, and Legacy build 27140130. "
+        f"DLL-only Runtime Only package for Steam Public builds 27366926 and {BUILD_ID}, Staging builds 27397682, 27314317, 27290801 and 27267753, and Legacy build 27140130. "
         "This single `runtime/version.dll` is the plugin host required by Dirt Town native plugins — "
         "it hooks the game in memory, checks the stock game build, leaves `dirttown.exe` unchanged on disk, "
         "and works 100% offline with zero scripts or executables.\n\n"
@@ -1247,6 +1247,10 @@ def main() -> int:
 
     plugins, shader_packs = discover_release_specs(ROOT)
     only_set = set(args.only) if args.only else None
+    if only_set:
+        unavailable = only_set - {s.slug for s in (*plugins, *shader_packs)}
+        if unavailable:
+            parser.error(f"Unknown or held release targets: {', '.join(sorted(unavailable))}")
     selected = plugins if not only_set else tuple(p for p in plugins if p.slug in only_set)
     selected_packs: tuple[ShaderPackReleaseSpec, ...] = ()
     if args.materials_build or args.prebuilt_shader_packs or (only_set and any(sp.slug in only_set for sp in shader_packs)):

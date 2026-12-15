@@ -2,9 +2,9 @@
 
 ## Status & Scope
 
-- **Version**: `0.7.1-rc4`
-- Staging 3 [27397682](../loader/stock-files-27397682.sha256) uses game commit `2d4db417ddf2`. Full verification checks 139 files. Native coverage is limited to the runtime host and Asset & TOML Overlay 0.2.4.
-- Public [27366926](../loader/stock-files-27366926.sha256) uses game commit `25c710534b58`. The loader verifies 139 stock files. Native coverage is limited to the runtime host and Asset & TOML Overlay 0.2.4. Other pinned plugins require their own ports.
+- **Version**: `0.7.1`
+- Staging 3 [27397682](../loader/stock-files-27397682.sha256) uses game commit `2d4db417ddf2`. Full verification checks 139 files. The runtime and all 17 bundled native plugins have build-specific profiles.
+- Public [27366926](../loader/stock-files-27366926.sha256) uses game commit `25c710534b58`. The loader verifies 139 stock files. The runtime and all 17 bundled native plugins have build-specific profiles.
 - **Target game**: Dirt Town Steam App `5275590`, Build `27184849` (`dirttown.exe` SHA-256 `7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140`), with full Staging `0.2.0` Build `27267753` (`dirttown.exe` SHA-256 `bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f`, official `format = 2` mods & maps), backwards compatibility for Legacy Build `27140130` (`dirttown.exe` SHA-256 `2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`), and update-safe survival support for newer unrecognized Steam builds (`verify.format_build_label()` renders clean labels such as `Public 27184849`, `Legacy 27140130`, and `Staging 27267753`).
 - Staging [27314317](../loader/stock-files-27314317.sha256) corresponds to game commit `4b79ec0bbdee`. The loader checks all 139 stock file hashes during full verification. Native plugins need an explicit executable pin. Shader packs select a matching input digest for each shader and lane.
 - **Staging depot recognition**. The loader verifies Build `27290801` against the Windows depot (`dirttown.exe` SHA-256 `669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1`). Native package compatibility is checked separately against the executable digest. [Stock checksums](../loader/stock-files-27290801.sha256)
@@ -298,8 +298,8 @@ the shared preferences module in the portable loader.
 ## Planned legacy mod compatibility on Staging
 
 Use the first-party ports as references for what the loader can reuse. The
-loader and host know Legacy `27140130`, Public `27184849`, and Staging
-`27267753`, `27290801` and `27314317` by executable SHA-256. First-party native mods still
+loader and host know Legacy `27140130`, Public `27184849` and `27366926`, and Staging
+`27267753`, `27290801`, `27314317` and `27397682` by executable SHA-256. First-party native mods still
 select their own build profiles, and shader deltas bind to exact stock shader
 hashes. On a recognized build, Apply currently rejects a selected native mod
 whose manifest excludes that executable. On an unrecognized build, survival
@@ -724,8 +724,8 @@ includes coverage per component and each intersecting half-open RVA range.
 
 The catalog is part of the loader and matches the exact SHA-256 of the
 selected executable and each audited DLL, including the bundled host used
-for Apply. The v0.7.0 catalog covers the five supported executable hashes
-and 21 audited DLLs, including the host and the withheld Resolution Picker. Changed, missing, and unaudited
+for Apply. The v0.7.1 catalog covers seven executable hashes and 20 DLLs
+including the host. Resolution Picker remains excluded. Changed, missing, and unaudited
 DLLs have unverified coverage. The report never reads a catalog from a mod
 package or loads its DLL.
 

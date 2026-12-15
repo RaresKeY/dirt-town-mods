@@ -1,7 +1,9 @@
 """Release holds exclude downloads without weakening source/profile auditing."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -21,6 +23,18 @@ class ReleaseHoldTests(unittest.TestCase):
         plugins, shader_packs = br.discover_release_specs()
         self.assertNotIn("resolution-picker", {s.slug for s in (*plugins, *shader_packs)})
         self.assertIn("resolution-picker", offsets.AUDITED_MODS)
+
+    def test_explicit_filter_cannot_silently_drop_unavailable_slugs(self):
+        for slug in ("resolution-picker", "typo"):
+            with self.subTest(slug=slug), tempfile.TemporaryDirectory() as directory:
+                dest = Path(directory) / "dist"
+                args = ["build_release.py", "--out", str(dest), "--only", "asset-overlay", "--only", slug]
+                with patch.object(sys, "argv", args), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    with self.assertRaises(SystemExit) as failure:
+                        br.main()
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn(f"Unknown or held release targets: {slug}", stderr.getvalue())
+                self.assertFalse(dest.exists())
 
     def test_direct_held_package_rejected_before_loading_builder(self):
         spec = br.PluginReleaseSpec("resolution-picker", "dirt-town-resolution-picker", False)
