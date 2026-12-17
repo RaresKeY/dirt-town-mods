@@ -188,8 +188,13 @@ void invoke_slot_hook(uint32_t rva, LeafRegisters& regs) {
     *site->next = continuation;
 }
 
-void check_slot_banks(bool staging3) {
-    const auto sites = staging3
+void check_slot_banks(const std::string& build) {
+    const bool is_27427751 = (build == "27427751");
+    const bool staging3 = is_27427751 || (build == "27397682");
+    const auto sites = is_27427751
+        ? SlotHooks{0xC3FD61,0xC3F496,0xC31C71,0xD6594A,0x10E4C52,0x10E4A5E,0xC42518,0x1038290,0xFF88AA,
+                    0x15BB0,0x10DD0,0x12048}
+        : staging3
         ? SlotHooks{0xC305A1,0xC2FCD6,0xC224B1,0xD560CA,0x10D0252,0x10D005E,0xC32B8B,0x1023C90,0xFE4B2C,
                     0x159F0,0x10CB0,0x11EE0}
         : SlotHooks{0xBC9A5D,0xBC9880,0xBBBE0D,0xCEC19B,0xCED558,0xCF3BBD,0xBCAE18,0xFA6890,0xF68616,
@@ -264,7 +269,7 @@ void check_slot_banks(bool staging3) {
         require((staging3 ? regs.rsi : regs.rbx) == 0, "disconnected peer still present");
     }
     LeafRegisters avatar;
-    avatar.rbx = 8;
+    (is_27427751 ? avatar.rsi : avatar.rbx) = 8;
     (staging3 ? avatar.r14 : avatar.r12) = base;
     invoke_slot_hook(sites.avatar, avatar);
     require(avatar.rdi == base + sites.avatar_offset, "avatar descriptor did not wrap");
@@ -314,6 +319,7 @@ struct Sites {
     bool v02 = false;
 };
 Sites sites_for(const std::string& build) {
+    if (build == "27427751") return {0xC3BA4E, 0xC17FBC, 0x8DF390, 0xC1BCCB, true};
     if (build == "27397682") return {0xC2C28E, 0xC087EC, 0x8D1B50, 0xC0C50B, true};
     if (build == "27366926") return {0xBC56BE, 0xBA1AEC, 0x886960, 0xBA558B, true};
     if (build == "27314317") return {0xB68F48, 0xB46CCB, 0x838A00, 0xB4A48B};
@@ -382,7 +388,7 @@ int main(int argc, char** argv) {
                     " at RVA " + std::to_string(failing_rva) + " " + last_error);
             require(writes && hook_calls, "plugin installed no patches/hooks");
             check_ghost_deflater();
-            if (sites.v02) check_slot_banks(build == "27397682");
+            if (sites.v02) check_slot_banks(build);
             ExecutableGuard stock_host(stock.data() + sites.host, false, sites.v02);
             ExecutableGuard patched_host(at(sites.host), false, sites.v02);
             for (uint32_t slot = 1; slot <= 65535; ++slot) {

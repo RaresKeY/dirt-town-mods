@@ -775,6 +775,7 @@ static void test_dual_root_discovery_and_paths() {
 }
 
 static void test_avatar_crash_filter() {
+    assert(uses_expanded_avatar(kStockBuild27427751Sha));
     assert(uses_expanded_avatar(kStockBuild27397682Sha));
     assert(uses_expanded_avatar(kStockBuild27366926Sha));
     assert(uses_expanded_avatar(kStockBuild27314317Sha));
@@ -792,6 +793,7 @@ static void test_avatar_crash_filter() {
 
 static void test_unknown_build_survival() {
     // Known build IDs retain their own profiles across Staging updates.
+    assert(cstr_eq(resolve_known_build_id(kStockBuild27427751Sha), "27427751"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27397682Sha), "27397682"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27366926Sha), "27366926"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27314317Sha), "27314317"));
@@ -799,6 +801,7 @@ static void test_unknown_build_survival() {
     assert(cstr_eq(resolve_known_build_id(kStockBuild27267753Sha), "27267753"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27184849Sha), "27184849"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27140130Sha), "27140130"));
+    assert(is_known_build_id("27427751"));
     assert(is_known_build_id("27397682"));
     assert(is_known_build_id("27366926"));
     assert(is_known_build_id("27314317"));
@@ -808,6 +811,7 @@ static void test_unknown_build_survival() {
     assert(is_known_build_id("27140130"));
     assert(!is_known_build_id("unknown"));
     assert(!is_known_build_id(nullptr));
+    assert(cstr_eq(title_mods_button_label("27427751"), "UNIVERSAL MODS"));
     assert(cstr_eq(title_mods_button_label("27397682"), "UNIVERSAL MODS"));
     assert(cstr_eq(title_mods_button_label("27366926"), "UNIVERSAL MODS"));
     assert(cstr_eq(title_mods_button_label("27314317"), "UNIVERSAL MODS"));

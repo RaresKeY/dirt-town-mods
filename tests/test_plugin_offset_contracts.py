@@ -14,7 +14,7 @@ class CurrentProfileTests(unittest.TestCase):
     def test_native_audit_includes_both_slot_layouts(self):
         # The three service-only packs have no executable sites of their own.
         expected = set(vpo.AUDITED_MODS) - {"baja-buggy", "s70-skidsteer", "tx240-trencher"}
-        for build, count in (("27366926", 30), ("27397682", 32)):
+        for build, count in (("27366926", 30), ("27397682", 32), ("27427751", 32)):
             with self.subTest(build=build):
                 ops, _, errors = vpo.collect_plugin_ops(build)
                 self.assertEqual(errors, [])
@@ -25,7 +25,7 @@ class CurrentProfileTests(unittest.TestCase):
                 self.assertIn("kExpV02WelcomeSlot", patches)
                 self.assertIn("kExpV02RosterWarning", patches)
                 for name in ("kExpRequestOwner", "kExpRequestSender"):
-                    self.assertEqual(name in patches, build == "27397682")
+                    self.assertEqual(name in patches, build in ("27397682", "27427751"))
 
 
 @unittest.skipUnless(shutil.which("llvm-objdump") or shutil.which("objdump"),

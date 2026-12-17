@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "baja-buggy",
   "name": "Class-1 Baja 1-Seater Turbo Buggy",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "summary": "Standalone Class-1 Baja 1-Seater Turbo Buggy vehicle mod (43-part QH4M v2 CAD mesh with 4-corner articulated double wishbones, coilovers, 29-inch forged beadlock tyres, front 20m winch, 17-WAV 900cc turbo I3 CVT engine bank, and 12 spatial off-road suspension/turbo-flutter/drift SFX) powered by Dirt Town Vehicle Framework.",
   "multiplayer": {
     "scope": "all_players",
@@ -12,6 +12,7 @@
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
   "supported_steam_builds": [
+    "27427751",
     "27397682",
     "27366926",
     "27314317",
@@ -21,6 +22,7 @@
     "27267753"
   ],
   "supported_exe_sha256": [
+    "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24",
     "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef",
     "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35",
     "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd",

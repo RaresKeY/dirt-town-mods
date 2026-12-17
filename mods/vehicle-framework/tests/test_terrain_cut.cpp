@@ -161,6 +161,7 @@ static void check_chain(const VehicleFrameworkBuildTable& build, uint32_t physic
 int main() {
     assert(select_vehicle_build(nullptr) == nullptr);
     assert(select_vehicle_build("unknown") == nullptr);
+    assert(select_vehicle_build(kBuild27427751Sha) == &kBuild27427751);
     assert(select_vehicle_build(kBuild27397682Sha) == &kBuild27397682);
     assert(select_vehicle_build(kBuild27366926Sha) == &kBuild27366926);
     assert(select_vehicle_build(kBuild27314317Sha) == &kBuild27314317);
@@ -168,10 +169,12 @@ int main() {
     assert(select_vehicle_build(kBuild27267753Sha) == &kBuild27267753);
     assert(select_vehicle_build(kBuild27184849Sha) == &kBuild27184849);
     assert(select_vehicle_build(kBuild27140130Sha) == &kBuild27140130);
+    check_station(kBuild27427751, 0x88, 0xD8);
     check_station(kBuild27397682, 0x88, 0xD8);
     check_station(kBuild27366926, 0x80, 0xD0);
     check_station(kBuild27314317, 0x80, 0xD0);
 
+    check_chain(kBuild27427751, 0x4A90, 0x10C70, 0x5E0);
     check_chain(kBuild27397682, 0x4A90, 0x10B50, 0x5E0);
     check_chain(kBuild27366926, 0x4A20, 0x10A90, 0x5C0);
     g_vf.active_dig_max_cut_m = 0.05f;
@@ -179,6 +182,7 @@ int main() {
     g_ground_write_cell = write_cell;
     g_world_on_ground_modified = modified;
     soil.layer_h[0] = 1.f;
+    check(kBuild27427751, {0x39D0, 0x9C, 0x1605A, 0x16138, 72, 48});
     check(kBuild27397682, {0x39D0, 0x9C, 0x15E9A, 0x15F78, 72, 48});
     check(kBuild27366926, {0x3990, 0xB4, 0x15CAA, 0x15D88, 72, 48});
     check(kBuild27314317, {0x3990, 0xB4, 0x1632A, 0x16408, 72, 48});

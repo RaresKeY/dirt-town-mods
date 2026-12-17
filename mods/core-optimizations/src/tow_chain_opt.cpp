@@ -122,6 +122,33 @@ constexpr TowBuildTable kBuild27267753 = {
     0x12DB183u, 0x1B55130u,
 };
 
+constexpr TowBuildTable kBuild27427751 = {
+    27427751u, 1u,
+    0x1CE5A00u, 0x1CE59A0u,
+    // Gen-1 unused on Staging 27427751
+    0u, 0u, 0u,
+    {}, {}, {},
+    {0u}, {0u},
+    0u, 0u,
+    {},
+    0u, 0u,
+    {0u, 0u, 0u},
+    {0u, 0u, 0u},
+    {0u, 0u, 0u, 0u},
+    0u, 0u, 0u,
+    {0u, 0u},
+    0u, 0u,
+    {0u, 0u},
+    {0u, 0u},
+    0u,
+    // Gen-2 verified Staging 27427751 call sites
+    0x142F28Bu, 0x1429770u,
+    {0x14304DAu, 0x143088Au}, 0x1428E00u,
+    0x1452DF5u, 0x1C573A0u,
+    0x1455FD2u, 0x142C570u,
+    0x1452E83u, 0x1CE59B0u,
+};
+
 constexpr TowBuildTable kBuild27397682 = {
     27397682u, 1u,
     0x1CC2B00u, 0x1CC2AA0u,
@@ -531,6 +558,7 @@ uint32_t init_tow_chain_opt(
         case GameBuild::Build27267753: tbl = &kBuild27267753; break;
         case GameBuild::Build27314317: tbl = &kBuild27314317; break;
         case GameBuild::Build27366926: tbl = &kBuild27366926; break;
+        case GameBuild::Build27427751: tbl = &kBuild27427751; break;
         case GameBuild::Build27397682: tbl = &kBuild27397682; break;
         case GameBuild::Build27290801: tbl = &kBuild27290801; break;
     }

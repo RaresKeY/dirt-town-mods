@@ -1,7 +1,7 @@
 /* Dirt Town Stock Vehicle Optimization — Native Runtime Plugin (vehicle_optimization.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 55).
- * Supports Steam App 5275590 Builds 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Distance-based Multi-LOD + Dynamic Load: chains ReadPackOrFile (LoadDigm,
@@ -123,6 +123,7 @@ using namespace dt_vopt;
 
 constexpr char kTag[] = "vehicle-opt";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
+constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
@@ -359,6 +360,19 @@ constexpr VehicleOptBuildTable kBuild27366926 = {
     0x615E0, 0x144E80u,
     0x13418B0u, 0x17D0210u, 0x17D0230u, 0x17D0D70u, 0x12DE280u,
     0x17D04B0u, 0x1861DA0u, 0x1862400u, 0x1871290u, 0x17D16E0u,
+};
+
+constexpr VehicleOptBuildTable kBuild27427751 = {
+    0x93426Au, 0xF5E132u, 0xF9DB79u, 0x13F8FC0u,
+    0xF9DB51u, 0x13F6490u,
+    0xCA212Eu, 0x140CC90u,
+    0xCDBA23u, 0xCDAAB7u, 0xCBF895u, 0xCAF150u,
+    0xB78u, 0x8D30u, 0x16950u,
+    0x61Cu, 0x62Cu, 0x63Cu, 0x878u,
+    0x140E8E7u, 0x140EA1Du, 0x140DF90u,
+    0x124220, 0x21CF80u,
+    0x1403AF0u, 0x1892F50u, 0x1892F70u, 0x1893AB0u, 0x1385200u,
+    0x18931F0u, 0x1924AE0u, 0x1925140u, 0x1933FD0u, 0x1894420u,
 };
 
 constexpr VehicleOptBuildTable kBuild27397682 = {
@@ -2327,7 +2341,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const VehicleOptBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27397682Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
+        tbl = &kBuild27427751;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27397682Sha)) {
         tbl = &kBuild27397682;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27366926Sha)) {
         tbl = &kBuild27366926;

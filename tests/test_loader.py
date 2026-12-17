@@ -102,12 +102,12 @@ class TestLoader(unittest.TestCase):
             make_synthetic_plugin_zip(root / "mod.zip", "pinned", "Pinned", "test.dll", core.STOCK_EXE_SHA256)
             pinned = core.import_mod_zip(root / "mod.zip", data)
             acf = root / "appmanifest_5275590.acf"
-            for build in ("99999998", "99999999", "27366926", "27397682"):
+            for build in ("99999998", "99999999", "27366926", "27397682", "27427751"):
                 acf.write_text(f'"AppState" {{ "appid" "5275590" "buildid" "{build}" "UserConfig" {{ "BetaKey" "staging3" }} }}')
                 args = game, [pinned], kit, data, LOADER_DIR
                 with self.assertRaises(ValueError):
                     core.deploy_to_steam(*args, profile_dir=profile)
-                if build in ("27366926", "27397682"):
+                if build in ("27366926", "27397682", "27427751"):
                     label, report = core.inspect_mod_build_compatibility(game, [pinned], LOADER_DIR)
                     self.assertFalse(core.offer_host_trial(label, report, []))
                     with self.assertRaisesRegex(ValueError, "Verify the game files"):
@@ -657,6 +657,10 @@ class TestLoader(unittest.TestCase):
             ("27290801", "stock-files-27290801.sha256"),
             core.KNOWN_STOCK_BUILDS.values(),
         )
+        self.assertEqual(core.KNOWN_STOCK_BUILDS[core.STOCK_EXE_27427751_SHA256],
+                         ("27427751", "stock-files-27427751.sha256"))
+        self.assertEqual(core._GAME_COMMITS[core.STOCK_EXE_27427751_SHA256], "a6b08be93651")
+        self.assertIn(core.STOCK_EXE_27427751_SHA256, core._EXPANDED_AVATAR_EXES)
         self.assertEqual(core.KNOWN_STOCK_BUILDS[core.STOCK_EXE_27397682_SHA256],
                          ("27397682", "stock-files-27397682.sha256"))
         self.assertEqual(core._GAME_COMMITS[core.STOCK_EXE_27397682_SHA256], "2d4db417ddf2")
@@ -677,6 +681,8 @@ class TestLoader(unittest.TestCase):
 
     def test_workshop_stock_manifests(self):
         for build, branch, exe, pack in (
+            ("27427751", "staging3", core.STOCK_EXE_27427751_SHA256,
+             "6d9c05540d34d9bba3d0c088329add2ef46ff1cf2b46156cf885aabac5c58a8c"),
             ("27397682", "staging3", core.STOCK_EXE_27397682_SHA256,
              "33a5d5340f536eb57015924880b116720e0b58479eee9be055ba4ead196287b3"),
             ("27366926", "public", core.STOCK_EXE_27366926_SHA256,

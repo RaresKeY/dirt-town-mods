@@ -1,6 +1,6 @@
 # Dirt Town Materials & Shaders
 
-All-in-one visual overhaul plugin and shader pack (`materials.dll` + 32 1K PBR shaders (30 on Legacy) + 2 stock-input vehicle vertex variants + 7 pure-HLSL procedural ground shaders + 20-layer 1K GPU PBR atlas `materials.dtmat`) for **Dirt Town** (Steam Builds `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849` and `27140130`). Loaded by the Dirt Town Native Mod Loader (`version.dll`, ABI v1).
+All-in-one visual overhaul plugin and shader pack (`materials.dll` + 32 1K PBR shaders (30 on Legacy) + 2 stock-input vehicle vertex variants + 7 pure-HLSL procedural ground shaders + 20-layer 1K GPU PBR atlas `materials.dtmat`) for **Dirt Town** (Steam Builds `27427751`, `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849` and `27140130`). Loaded by the Dirt Town Native Mod Loader (`version.dll`, ABI v1).
 
 ## What's Included in One Mod
 

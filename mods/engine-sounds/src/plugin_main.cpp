@@ -1,7 +1,7 @@
 /* Dirt Town Engine Sounds Mod — Standalone Native Runtime Plugin (engine_sounds.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Supports Steam App 5275590 Builds 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Loads 12 original clean-room 48 kHz mono PCM16 engine WAV banks (204 WAVs + 5 shared
@@ -102,6 +102,7 @@ using dt_eng_mod::SettingsField;
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
@@ -160,6 +161,23 @@ struct EngineSoundsBuildTable {
     uint32_t off_voice_idle_rpm;
     uint32_t off_voice_cab_res_a;
     uint32_t off_voice_cab_res_b;
+};
+
+constexpr EngineSoundsBuildTable kBuild27427751 = {
+    0x983917u, 0x9501A0u,
+    0xCD949Cu, 0xCBEE70u,
+    0xBED9A4u, 0x1482FE0u,
+    0xBB6F73u, 0xBB2900u,
+    0xBB0050u, {0xBB4248u, 0xBB44BFu, 0xBB485Au},
+    0x1A1B4F0u, 0x1A1B720u,
+    0x7EC4B0u, 0xB98BA0u, 0x14u, 0x1D11670u,
+    0x124220, 0x21CF80u,
+    0x1385200u, 0x13C56F0u, 0x1892E80u,
+    0x1892F50u, 0x1892F70u, 0x188DB70u,
+    0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B20u,
+    0xEFCCu, 0xEFD0u,
+    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
+    0x1A3Cu, 0x1A40u,
 };
 
 constexpr EngineSoundsBuildTable kBuild27397682 = {
@@ -1744,7 +1762,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
     g_api = api;
 
-    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27397682Sha)) {
+    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27427751Sha)) {
+        g_build = &kBuild27427751;
+    } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27397682Sha)) {
         g_build = &kBuild27397682;
     } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27366926Sha)) {
         g_build = &kBuild27366926;

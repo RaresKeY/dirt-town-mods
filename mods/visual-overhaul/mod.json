@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "visual-overhaul",
   "name": "Dirt Town Visual Overhaul",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "summary": "Unified Dirt Town visual overhaul combining Heavy PBR + Wear vehicles (on-the-fly CPU GeoVert8 geometry analysis), 1K Clean PBR vehicles, hex anti-tiled 1K PBR terrain/foliage/particles, pure-HLSL procedural ground & particles, v5 3D grass blades / Tileable 1K / Disabled (Hidden / +FPS) grass draw-skip, embedded SM 6.2 GTAO + contact shadows + colored bounce, user-editable TOML presets, and true dynamic VRAM unloading.",
   "multiplayer": {
     "scope": "client_only",
@@ -12,6 +12,7 @@
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
   "supported_steam_builds": [
+    "27427751",
     "27397682",
     "27366926",
     "27314317",
@@ -21,6 +22,7 @@
     "27140130"
   ],
   "supported_exe_sha256": [
+    "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24",
     "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef",
     "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35",
     "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd",
@@ -56,19 +58,19 @@
     "gallery": [
       {
         "path": "media/shot-01.png",
-        "caption": "Full Heavy Preset — Edge Wear, GTAO & Smoked Glass"
+        "caption": "Full Heavy Preset \u2014 Edge Wear, GTAO & Smoked Glass"
       },
       {
         "path": "media/shot-02.png",
-        "caption": "Clean 1K Preset — 1K BC7 PBR Ground & Clean Vehicles"
+        "caption": "Clean 1K Preset \u2014 1K BC7 PBR Ground & Clean Vehicles"
       },
       {
         "path": "media/shot-03.png",
-        "caption": "Flower Hill Vista — v5 3D Grass Blades & Foliage PBR"
+        "caption": "Flower Hill Vista \u2014 v5 3D Grass Blades & Foliage PBR"
       },
       {
         "path": "media/shot-04.png",
-        "caption": "Target Look Preset — High-Precision GTAO & Warm Contact Bounce"
+        "caption": "Target Look Preset \u2014 High-Precision GTAO & Warm Contact Bounce"
       }
     ],
     "comparisons": [

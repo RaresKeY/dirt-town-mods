@@ -1,21 +1,21 @@
 # Vehicle Framework Mod (`mods/vehicle-framework/`)
 
-Vehicle Framework targets Public `27366926` and Staging 3 `27397682`, plus `27314317`, `27290801`, `27267753`, `27184849` and `27140130`. The DLL selects an exact SHA-256 profile before resolving game functions or registering its service. An unknown executable returns `DT_MOD_ERR_UNSUPPORTED_BUILD`. The Baja Buggy, S70 Skidsteer and TX240 Trencher packs register through the shared vehicle service. QH-400 also uses its own native profile.
+Vehicle Framework targets Public `27366926` and Staging 3 `27427751` and `27397682`, plus `27314317`, `27290801`, `27267753`, `27184849` and `27140130`. The DLL selects an exact SHA-256 profile before resolving game functions or registering its service. An unknown executable returns `DT_MOD_ERR_UNSUPPORTED_BUILD`. The Baja Buggy, S70 Skidsteer and TX240 Trencher packs register through the shared vehicle service. QH-400 also uses its own native profile.
 
 The [build tables](../mods/vehicle-framework/src/plugin_main.cpp) define every address and offset that varies between profiles. The following differences affect boarding, towing, terrain work and save identity.
 
-| Native field | Public `27366926` | Staging 3 `27397682` |
-| --- | --- | --- |
-| World site directory | `+0x5CF0` | `+0x5D58` |
-| Walker stride | `0x71E0` | `0x7200` |
-| Seat pose vtable slot | `+0x148` | `+0x158` |
-| Walker riding index | `+0x1180` | `+0x11A0` |
-| World chains | `+0x10A90` | `+0x10B50` |
-| Chain solver entry stride | `0x5C0` | `0x5E0` |
-| World ground | `+0x3990` | `+0x39D0` |
-| Ground grid width | `+0xB4` | `+0x9C` |
-| World grade areas | `+0x1610` | `+0x1630` |
-| World grade revision | `+0x1A10` | `+0x1A30` |
+| Native field | Public `27366926` | Staging 3 `27397682` | Staging 3 `27427751` |
+| --- | --- | --- | --- |
+| World site directory | `+0x5CF0` | `+0x5D58` | `+0x5D70` |
+| Walker stride | `0x71E0` | `0x7200` | `0x7200` |
+| Seat pose vtable slot | `+0x148` | `+0x158` | `+0x158` |
+| Walker riding index | `+0x1180` | `+0x11A0` | `+0x11A0` |
+| World chains | `+0x10A90` | `+0x10B50` | `+0x10C70` |
+| Chain solver entry stride | `0x5C0` | `0x5E0` | `0x5E0` |
+| World ground | `+0x3990` | `+0x39D0` | `+0x39D0` |
+| Ground grid width | `+0xB4` | `+0x9C` | `+0x9C` |
+| World grade areas | `+0x1610` | `+0x1630` | `+0x1630` |
+| World grade revision | `+0x1A10` | `+0x1A30` | `+0x1A30` |
 
 ## 1. Purpose & Modular Architecture
 Standalone freestanding Win64 runtime plugin (`vehicle_framework.dll`, priority `35`, ABI service `"dt.vehicle_framework"` v1.4 in [sdk/dt_vehicle_framework_api.h](../sdk/dt_vehicle_framework_api.h) adding `DtVfDynamicLight` & `submit_external_dynamic_lights`, plus shared native rebinding coordinator `"dt.controls_ui"` v1 in [sdk/dt_controls_ui_api.h](../sdk/dt_controls_ui_api.h)) enabling full custom and hybrid vehicles plus data-driven purchasable attachments in Dirt Town while preserving strict compatibility with vanilla saves, `multiplayer-optimizations` (16-player co-op), `engine-sounds`, `dlss`/`fsr` (`dt.temporal_mv` v1), `vehicle-optimization` (`dt.vehicle_opt` v2), and `qh400-helicopter`.
@@ -54,7 +54,7 @@ When Engine Sounds is enabled, the host initializes it ahead of Vehicle Framewor
 
 The S70 bucket and TX240 chain share a per-cell protection check. A cut that
 crosses a 32 × 32 cell chunk boundary may remove material only on the unlocked
-side. The world terrain lock vetoes the entire cut. Builds `27397682`, `27366926`, `27314317`,
+side. The world terrain lock vetoes the entire cut. Builds `27427751`, `27397682`, `27366926`, `27314317`,
 `27290801` and `27267753` use 72-byte chunk entries with the protection flag
 at byte offset 48. Builds `27184849` and `27140130` use 64-byte entries with
 the flag at byte offset 44. The cutter reads the grid at `Ground+0xB4` on

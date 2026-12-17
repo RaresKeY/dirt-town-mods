@@ -2,7 +2,8 @@
 
 ## Status & Scope
 
-- **Version**: `0.7.1`
+- **Version**: `0.7.2`
+- Staging 3 [27427751](../loader/stock-files-27427751.sha256) uses game commit `a6b08be93651`. Full verification checks 139 files. The runtime and all 19 downloadable native plugins have build-specific profiles.
 - Staging 3 [27397682](../loader/stock-files-27397682.sha256) uses game commit `2d4db417ddf2`. Full verification checks 139 files. The runtime and all 17 bundled native plugins have build-specific profiles.
 - Public [27366926](../loader/stock-files-27366926.sha256) uses game commit `25c710534b58`. The loader verifies 139 stock files. The runtime and all 17 bundled native plugins have build-specific profiles.
 - **Target game**: Dirt Town Steam App `5275590`, Build `27184849` (`dirttown.exe` SHA-256 `7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140`), with full Staging `0.2.0` Build `27267753` (`dirttown.exe` SHA-256 `bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f`, official `format = 2` mods & maps), backwards compatibility for Legacy Build `27140130` (`dirttown.exe` SHA-256 `2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`), and update-safe survival support for newer unrecognized Steam builds (`verify.format_build_label()` renders clean labels such as `Public 27184849`, `Legacy 27140130`, and `Staging 27267753`).
@@ -299,7 +300,7 @@ the shared preferences module in the portable loader.
 
 Use the first-party ports as references for what the loader can reuse. The
 loader and host know Legacy `27140130`, Public `27184849` and `27366926`, and Staging
-`27267753`, `27290801`, `27314317` and `27397682` by executable SHA-256. First-party native mods still
+`27267753`, `27290801`, `27314317`, `27397682` and `27427751` by executable SHA-256. First-party native mods still
 select their own build profiles, and shader deltas bind to exact stock shader
 hashes. On a recognized build, Apply currently rejects a selected native mod
 whose manifest excludes that executable. On an unrecognized build, survival
@@ -724,7 +725,7 @@ includes coverage per component and each intersecting half-open RVA range.
 
 The catalog is part of the loader and matches the exact SHA-256 of the
 selected executable and each audited DLL, including the bundled host used
-for Apply. The v0.7.1 catalog covers seven executable hashes and 20 DLLs
+for Apply. The v0.7.2 catalog covers eight executable hashes and 20 DLLs
 including the host. Resolution Picker remains excluded. Changed, missing, and unaudited
 DLLs have unverified coverage. The report never reads a catalog from a mod
 package or loads its DLL.

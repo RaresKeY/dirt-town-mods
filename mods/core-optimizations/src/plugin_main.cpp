@@ -173,7 +173,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || !DT_HOST_HAS_FIELD(api, hook_jump))
         return DT_MOD_ERR_INVALID_ARG;
     dt_core_opt::GameBuild build = dt_core_opt::GameBuild::Build27184849;
-    if (dt_core_opt::str_eq(api->exe_sha256, dt_core_opt::kBuild27397682Sha)) {
+    if (dt_core_opt::str_eq(api->exe_sha256, dt_core_opt::kBuild27427751Sha)) {
+        build = dt_core_opt::GameBuild::Build27427751;
+    } else if (dt_core_opt::str_eq(api->exe_sha256, dt_core_opt::kBuild27397682Sha)) {
         build = dt_core_opt::GameBuild::Build27397682;
     } else if (dt_core_opt::str_eq(api->exe_sha256, dt_core_opt::kBuild27366926Sha)) {
         build = dt_core_opt::GameBuild::Build27366926;
@@ -189,7 +191,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         build = dt_core_opt::GameBuild::Build27140130;
     } else {
         if (api->log)
-            api->log(DT_LOG_WARN, "core-optimizations", "unsupported game build hash (requires 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping hooks.");
+            api->log(DT_LOG_WARN, "core-optimizations", "unsupported game build hash (requires 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping hooks.");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 

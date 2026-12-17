@@ -304,6 +304,7 @@ int main(int argc, char** argv) {
     assert(dt_mod_init(&api) == DT_MOD_OK && calls == 7 && thunks == 2);
     assert(g_pool.settings.stock_mode == DT_ENG_STOCK_REPLACE);
     const auto build = std::atoi(argv[1]);
+    if (build == 27427751) assert(g_build == &kBuild27427751);
     if (build == 27397682) assert(g_build == &kBuild27397682);
     if (build == 27366926) assert(g_build == &kBuild27366926);
     if (build == 27314317) assert(g_build == &kBuild27314317);

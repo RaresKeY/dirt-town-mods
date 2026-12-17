@@ -2,9 +2,9 @@
 
 ## Status & Scope
 
-- **Version**: `0.4.3`
-- The plugin selects a profile by executable SHA-256 for Public `27366926` and `27184849`, Staging `27397682`, `27314317`, `27290801` and `27267753`, and Legacy `27140130` on Steam App `5275590`.
-- Public `27366926` and Staging 3 `27397682` share the Graphics settings layout with the Staging 2 build. Both use six settings-driven render-size calls. A separate fixed-size preview keeps its stock scale. Staging 3 adds a screenshot tail call and moves the camera view from RDI to RBP. The jitter hook restores R8 there and R12 on Public before resuming the renderer. Each build uses its own world draw, avatar, tow and simulation tick offsets.
+- **Version**: `0.4.4`
+- The plugin selects a profile by executable SHA-256 for Public `27366926` and `27184849`, Staging `27427751`, `27397682`, `27314317`, `27290801` and `27267753`, and Legacy `27140130` on Steam App `5275590`.
+- Public `27366926` and Staging 3 `27427751` / `27397682` share the Graphics settings layout with the Staging 2 build. Both use six settings-driven render-size calls. A separate fixed-size preview keeps its stock scale. Staging 3 adds a screenshot tail call and moves the camera view from RDI to RBP. The jitter hook restores R8 there and R12 on Public before resuming the renderer. Each build uses its own world draw, avatar, tow and simulation tick offsets.
 - **Owning sources**: [mods/dlss/mod.json](../mods/dlss/mod.json), [mods/dlss/build.py](../mods/dlss/build.py), [mods/dlss/install.py](../mods/dlss/install.py), `mods/dlss/src/*`.
 - **Strict isolation**: Contains **only** NVIDIA DLSS/DLAA, motion-vector generation/replay, jitter alignment, swapchain latency fix, and persistent Graphics upscaler controls. Excludes AMD FSR, outline toggle, resolution picker, tow optimization, materials, and unrelated mod features.
 

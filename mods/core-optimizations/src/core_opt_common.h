@@ -19,6 +19,8 @@
 
 namespace dt_core_opt {
 
+constexpr char kBuild27427751Sha[] =
+    "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] =
     "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kBuild27366926Sha[] =
@@ -42,6 +44,7 @@ enum class GameBuild : uint8_t {
     Build27314317 = 4,
     Build27366926 = 5,
     Build27397682 = 6,
+    Build27427751 = 7,
 };
 
 // The dimension, cell storage and block fields moved independently on Staging 3.
@@ -54,6 +57,7 @@ struct GroundLayout {
 
 constexpr GroundLayout ground_layout(GameBuild build) {
     switch (build) {
+        case GameBuild::Build27427751:
         case GameBuild::Build27397682: return {0u, 0x08u, 0x40u};
         case GameBuild::Build27366926:
         case GameBuild::Build27314317: return {0x18u, 0x18u, 0x18u};

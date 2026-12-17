@@ -2,7 +2,7 @@
 
 The standalone **STRATA TX240 Tracked Rock Trencher** pack and Vehicle
 Framework manifests declare Dirt Town Steam App `5275590` builds
-`27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849`, and `27140130`.
+`27427751`, `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849`, and `27140130`.
 The pack registers through the shared vehicle service. Use the matching
 Vehicle Framework for terrain queries on your installed build.
 

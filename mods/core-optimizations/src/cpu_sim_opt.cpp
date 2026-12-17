@@ -59,6 +59,17 @@ constexpr CpuSimProfile kCpuSim27267753 = {
     {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x18u, 0x08u, 0x00u, 0x00u},
 };
 
+constexpr CpuSimProfile kCpuSim27427751 = {
+    0x01D12000u, 0x0022FBF0u,
+    0x01CE5A00u, 0x004DA9A0u, 0x004DDDDEu,
+    0x004F64A0u,
+    0x008FA430u, 0x0090E390u, 0x0090E4E0u, 0x0090EC50u,
+    0x0090B8A0u, 0x00910EA0u, 0x00912F00u, 0x00913E70u, 0x00914CB0u, 0x009187C0u,
+    0x00F3EF50u, 0x01143130u, 0x011431F0u, 0x01143630u,
+    0x39D0u, 0x25DE8u, 0x980u,
+    {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x58u, 0x08u, 0x00u, 0x00u},
+};
+
 constexpr CpuSimProfile kCpuSim27397682 = {
     0x01CEF000u, 0x0022DD70u,
     0x01CC2B00u, 0x004CE020u, 0x004D145Eu,
@@ -1082,7 +1093,8 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     if (!api || !api->resolve_rva || !api->hook_jump || !api->hook_call)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27397682) ? kCpuSim27397682
+    const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27427751) ? kCpuSim27427751
+                           : (g_core_ctx.build == GameBuild::Build27397682) ? kCpuSim27397682
                            : (g_core_ctx.build == GameBuild::Build27366926) ? kCpuSim27366926
                            : (g_core_ctx.build == GameBuild::Build27314317) ? kCpuSim27314317
                            : (g_core_ctx.build == GameBuild::Build27290801) ? kCpuSim27290801

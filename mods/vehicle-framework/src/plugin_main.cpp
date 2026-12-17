@@ -1,7 +1,7 @@
 /* Dirt Town Vehicle Framework Mod — Standalone Native Runtime Plugin (vehicle_framework.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590 Builds 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Targets Steam App 5275590 Builds 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Zero non-chainable hook_jump sites — 100% composable with multiplayer-optimizations (16p),
  * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
@@ -130,6 +130,7 @@ struct BssStorage {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
@@ -319,6 +320,51 @@ struct VehicleFrameworkBuildTable {
     uint32_t off_world_material_rows;
     uint32_t off_ground_width;
     uint32_t off_shop_mode;
+};
+
+constexpr VehicleFrameworkBuildTable kBuild27427751 = {
+    0xCB78E4u,
+    0xD35660u, 0xD365B0u, true, 0x7EC4B0u, 0xB98BA0u, 0x14u,
+    0x983917u, 0x9501A0u,
+    0xCD949Cu, 0xCBEE70u, 0x60u,
+    {0x94ED7Du, 0x984AF6u, 0x9EABE3u, 0xA01E40u}, 0x18C6470u,
+    0x4DDDDEu, 0x4DA9A0u,
+    {0xC31CD0u, 0xC333E3u, 0xC3B1B0u, 0xC3C761u}, 0x12C35D0u,
+    0x98E4DAu, 0x13BFFE0u, 0x13BBA21u,
+    {0xC479F3u, 0xC47A61u, 0u}, 0xC3A660u,
+    0xE6475Cu, 0xE63DF0u,
+    0xE37ED0u, 4u, {0xE4BFCEu, 0xE4C14Fu, 0xE4C23Du, 0xE4D874u},
+    0xE67BA0u, {0xE686FCu, 0xE68B9Cu, 0xE6A9A9u, 0xE6A9BFu, 0xE6BA07u, 0xE6BA1Eu, 0xE710DAu, 0xE71A87u, 0xE75B70u, 0u},
+    0x47A330u, 0x47C1E0u, 0x47CCD0u, 0x4824E0u, 0x488300u,
+    0x17B95E0u, 0x1AB0790u, 0x1A86510u,
+    0x1F04A70u, 0x1F049A0u, 0x1F03EF0u,
+    0x1CE5A90u, 0x1CE59B0u,
+    0x124220, 0x21CF80u,
+    0x1385200u, 0x13C56F0u, 0x1892E80u, 0x1892F50u, 0x1892F70u, 0x1893AB0u, 0x188DB70u,
+    0x18B48D0u, 0x18C11F0u, 0x18C1680u, 0x1923250u, 0x13C3740u, 0x13C4600u, 0x13853B0u, 0x188D980u,
+    0x1889EA0u, 0x188D910u, 0x1D11670u, 0x1124020u, 0x5D70u,
+    0x4A90u, 0x10C70u, 0x158B4u, 0x111D0u,
+    0x12290u, 0x15320u, 0x153F0u, 0x157ECu, 0x157F0u, 0x158B8u, 0x7200u, 0xFE8u, 0x10E0u, 0x11A0u,
+    0x1460u, 0x1468u, 0x5E0u, 0xB8u, 0x1C0u, 0x420u,
+    0x47FEE0u, 0x5C08E0u,
+    0x120D4BFu, 0xDF00C0u, 0x120D4C7u, 0xDF2660u, 0x120E744u, 0xEC5AF0u,
+    0x120D6B0u, 0xD5E6A0u, 0xD5E82Du, 0x5CA260u, 0x5CD4B9u, 0x5C8BA0u, 0xD5E877u,
+    0x1244C0, 0x13C6E30u, 0x175D470u, 0x4835D0u,
+    0x39D0u, 0x1605Au, 0x16138u, 0x48u, 0x30u,
+    0x8FA430u, 0x913E70u, 0x12AB830u, 0x1AC0500u, 0xDAA490u,
+    0x1CFF9A0u, 0x1D116D0u, 0x1778u,
+    0x12110A5u, 0x141AEE0u, 0x1414D20u, 0x14144C0u, 0x4B18u, 0x163E8u, 0x261C0u, 0x15800u,
+    0x480500u, 0x1743BA0u,
+    0x17441E0u, 0x17457E0u, 0x1747950u, 0x1748390u,
+    0x1748E60u, 0x1749220u, 0x174BF30u, 0x174C480u, 0x179DAD0u,
+    0xCD6F37u, 0xCB4790u, 0x9068u, 0x90D0u,
+    0x10660u, 0x10528u, 0x12803E0u, 0x1281100u, 0x12748E0u, 0x1273C00u,
+    0x15A08u,
+    0x1300D7Eu, 0x12F0CF0u, 0x12F12D6u, 0x12F1467u, 0x12F184Eu,
+    0x12F7722u, 0x1385D40u, 0x130C4F6u, 0x13D1B00u, 0x1301490u, 0x1D880u,
+    0xD48EC0u, 0x1630u, 0x1730u, 0x1A30u, 0x1A5Cu, 0x11634u,
+    0xCAF150u, 0xCDBA23u, 0xCDBCD6u,
+    0x158u, 0x3218u, 0x9Cu, 0x88u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27397682 = {
@@ -638,6 +684,7 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
 
 const VehicleFrameworkBuildTable* select_vehicle_build(const char* exe_sha256) {
     if (!exe_sha256) return nullptr;
+    if (dt_vf::cstr_eq(exe_sha256, kBuild27427751Sha)) return &kBuild27427751;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27397682Sha)) return &kBuild27397682;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27366926Sha)) return &kBuild27366926;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27314317Sha)) return &kBuild27314317;
@@ -663,7 +710,7 @@ static_assert([] {
         return terrain_chunk_protected(build, metadata, 2u, 31u, 32u) == left_protected
             && terrain_chunk_protected(build, metadata, 2u, 32u, 32u) != left_protected;
     };
-    return check(kBuild27397682, true) && check(kBuild27366926, true)
+    return check(kBuild27427751, true) && check(kBuild27397682, true) && check(kBuild27366926, true)
         && check(kBuild27314317, true) && check(kBuild27290801, true) && check(kBuild27267753, true)
         && check(kBuild27184849, false) && check(kBuild27140130, false);
 }());
@@ -8087,7 +8134,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
     g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
+        g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
         g_build == &kBuild27314317 || g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(g_build->ui_same_line));
     g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(g_build->ui_cursor));
@@ -8363,7 +8410,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     if (api->log) {
         api->log(DT_LOG_INFO, kLogTag,
-                 "Dirt Town Vehicle Framework v0.2.5 initialized (Jolt Dynamic Chassis, Embedded 48 kHz Engine+SFX Mixer, Multi-Roller Tracks, 16p MP)");
+                 "Dirt Town Vehicle Framework v0.2.6 initialized (Jolt Dynamic Chassis, Embedded 48 kHz Engine+SFX Mixer, Multi-Roller Tracks, 16p MP)");
     }
     return DT_MOD_OK;
 }

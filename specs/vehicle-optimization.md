@@ -2,7 +2,7 @@
 
 ## 1. Purpose & Clean-Room Ownership
 
-Standalone freestanding Win64 runtime plugin (`vehicle_optimization.dll`, schema v2, priority `55`) for Dirt Town Steam App `5275590` on Staging builds `27397682`, `27314317`, `27290801` and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`, plus public C ABI header [dt_vehicle_opt_api.h](../sdk/dt_vehicle_opt_api.h) (`"dt.vehicle_opt"` v2, strictly backwards-compatible with v1).
+Standalone freestanding Win64 runtime plugin (`vehicle_optimization.dll`, schema v2, priority `55`) for Dirt Town Steam App `5275590` on Staging builds `27427751`, `27397682`, `27314317`, `27290801` and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`, plus public C ABI header [dt_vehicle_opt_api.h](../sdk/dt_vehicle_opt_api.h) (`"dt.vehicle_opt"` v2, strictly backwards-compatible with v1).
 
 Provides 16-player density-adaptive LOD scaling on stock `.coarse` meshes and cab-mirror Stock-LOD0 safeguards out of the box, plus optional local Multi-LOD `.mesh`/`.coarse`/`.dtuv` streaming and baked tangent-space bevel normals/AO delivered through an auto-growing companion GPU vertex stream and a BC7/RGBA8 `Texture2DArray` (`vehicles_baked.dtbak`) when local assets are installed.
 
@@ -56,8 +56,8 @@ Provides 16-player density-adaptive LOD scaling on stock `.coarse` meshes and ca
 
 ## 5. Hook Footprint (Zero `hook_jump` / Zero `patch_bytes`)
 
-Staging 3 `27397682`, Public `27366926` and Staging 2 `27314317` read the draw vector at
-`World+0x16790`, `World+0x165A0` and `World+0x16C20` respectively. The near,
+Staging 3 `27427751`, Staging 3 `27397682`, Public `27366926` and Staging 2 `27314317` read the draw vector at
+`World+0x16950`, `World+0x16790`, `World+0x165A0` and `World+0x16C20` respectively. The near,
 far and shadow arrays begin at renderer offsets `0x61C`, `0x62C` and
 `0x63C`. The quality preset sits at `0x878`. Both the adaptive override
 and its restoration use the selected build profile.

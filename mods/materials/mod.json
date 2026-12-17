@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "materials",
   "name": "Dirt Town Materials & Shaders",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "summary": "All-in-one 1K PBR materials, hex anti-tiled terrain, vehicles, foliage, motion-locked particles, and pure-HLSL procedural ground shaders with live per-category toggles in Settings -> Graphics and the ESC / Main Menu MOD SETTINGS submenu.",
   "multiplayer": {
     "scope": "client_only",
@@ -12,6 +12,7 @@
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
   "supported_steam_builds": [
+    "27427751",
     "27397682",
     "27366926",
     "27314317",
@@ -21,6 +22,7 @@
     "27140130"
   ],
   "supported_exe_sha256": [
+    "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24",
     "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef",
     "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35",
     "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd",

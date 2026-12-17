@@ -25,7 +25,7 @@ class TemporalProfiles(unittest.TestCase):
             meta = json.loads((folder / "mod.json").read_text())
             builds = dict(zip(meta["supported_steam_builds"], meta["supported_exe_sha256"], strict=True))
             self.assertEqual(builds, runpy.run_path(str(folder / "install.py"))["KNOWN_STOCK_BUILDS"])
-            self.assertTrue({"27366926", "27397682"} <= builds.keys())
+            self.assertTrue({"27366926", "27397682", "27427751"} <= builds.keys())
             src = (folder / "src/plugin_main.cpp").read_text()
             hashes = dict(re.findall(r'constexpr char kBuild(\d+)Sha\[\] = "([0-9a-f]{64})";', src))
             self.assertEqual(hashes, builds)
@@ -48,11 +48,11 @@ class TemporalProfiles(unittest.TestCase):
                     self.assertEqual(read[0], 0xE8)
                     self.assertEqual(profile["read_settings_site"] + 5 +
                                      int.from_bytes(read[1:], "little", signed=True), profile["toml_find"])
-                    if build in {"27366926", "27397682"}:
+                    if build in {"27366926", "27397682", "27427751"}:
                         sizes = set(profile["render_size_sites"]) - {0}
                         shots = set(profile["screenshot_sites"]) - {0}
                         self.assertEqual(len(sizes), 6)
-                        self.assertEqual(len(shots), 4 if build == "27397682" else 3)
+                        self.assertEqual(len(shots), 4 if build in {"27397682", "27427751"} else 3)
         self.assertEqual(tables["dlss"], tables["fsr"])
 
     @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64" and shutil.which("clang++"),

@@ -48,7 +48,7 @@ def _make_synthetic_dtmat(width: int = 16, layers: int = 16, version: int = 2) -
 
 class TestVisualOverhaul(unittest.TestCase):
     def test_visual_packs_agree_on_supported_builds_and_shader_reuse(self) -> None:
-        required = {"27397682", "27366926", "27314317", "27290801", "27267753", "27184849", "27140130"}
+        required = {"27427751", "27397682", "27366926", "27314317", "27290801", "27267753", "27184849", "27140130"}
         for slug in ("visual-overhaul", "materials", "heavy-shaders", "flowing-water"):
             with self.subTest(slug=slug):
                 root = ROOT / "mods" / slug
@@ -72,14 +72,14 @@ class TestVisualOverhaul(unittest.TestCase):
                         (shaders / f"grass_vs{suffix}.dxilpatch").write_bytes(
                             dxilpatch.build_dxil_patch(stock, b"DXBC-mod")
                         )
-                    for build_id in ("27366926", "27397682"):
+                    for build_id in ("27366926", "27397682", "27427751"):
                         chosen = installer.select_patches(shaders, shaders, build_id)
                         self.assertEqual(chosen["grass_vs"].name, "grass_vs.27314317.dxilpatch")
                         self.assertEqual(dxilpatch.apply_dxil_patch(current, chosen["grass_vs"].read_bytes()), b"DXBC-mod")
                     (shaders / "grass_vs.dxil").write_bytes(b"DXBC-different")
                     output = shaders / "output"
                     with self.assertRaisesRegex(ValueError, "Stock DXIL SHA-256 mismatch"):
-                        installer.reconstruct_dir(shaders, shaders, output, "27397682")
+                        installer.reconstruct_dir(shaders, shaders, output, "27427751")
                     self.assertFalse((output / "grass_vs.dxil").exists())
 
     def test_manifest_conflict_symmetry_and_shipped_presets(self) -> None:
@@ -91,7 +91,7 @@ class TestVisualOverhaul(unittest.TestCase):
         self.assertEqual(vo_meta["schema"], 2)
         self.assertEqual(vo_meta["id"], "visual-overhaul")
         self.assertEqual(vo_meta["name"], "Dirt Town Visual Overhaul")
-        self.assertEqual(vo_meta["version"], "1.0.2")
+        self.assertEqual(vo_meta["version"], "1.0.3")
         self.assertEqual(vo_meta["plugin"]["dll"], "visual_overhaul.dll")
         self.assertEqual(vo_meta["plugin"]["abi_version"], 1)
         self.assertEqual(vo_meta["plugin"]["priority"], 38)

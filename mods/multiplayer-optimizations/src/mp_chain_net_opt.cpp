@@ -50,6 +50,18 @@ constexpr MpChainNetProfile kMpChainNet27267753 = {
     8u,
 };
 
+constexpr MpChainNetProfile kMpChainNet27427751 = {
+    0xC3785Bu, 0xC3787Bu,
+    0xE45D71u, 0xE45DE0u, 0xE45D80u,
+    0x17144u, 0x10C70u, 0xFECu,
+    0x420u, 0x28Cu, 0x294u,
+    {0x85u, 0xC0u, 0xB9u, 0x01u, 0x00u, 0x00u, 0x00u, 0x0Fu, 0x4Eu, 0xC1u, 0x41u, 0x8Bu,
+     0x8Eu, 0x44u, 0x71u, 0x01u, 0x00u, 0x29u, 0xD1u, 0x39u, 0xC8u, 0xB8u, 0x00u, 0x00u,
+     0x00u, 0xC0u, 0x0Fu, 0x4Eu, 0xD0u, 0x0Fu, 0x9Fu, 0xC1u},
+    {0x39u, 0x8Bu, 0x8Cu, 0x02u, 0x00u, 0x00u, 0x74u, 0x67u, 0x00u},
+    8u,
+};
+
 constexpr MpChainNetProfile kMpChainNet27397682 = {
     0xC2809Bu, 0xC280BBu,
     0xE34EB1u, 0xE34F20u, 0xE34EC0u,
@@ -402,12 +414,15 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
 
     g_chain_owner_history.reset();
 
-    const bool uses_staging_abi = g_mp_ctx.build == MpGameBuild::Build27397682
+    const bool is_staging3 = g_mp_ctx.build == MpGameBuild::Build27427751
+                          || g_mp_ctx.build == MpGameBuild::Build27397682;
+    const bool uses_staging_abi = is_staging3
                                || g_mp_ctx.build == MpGameBuild::Build27366926
                                || g_mp_ctx.build == MpGameBuild::Build27314317
                                || g_mp_ctx.build == MpGameBuild::Build27290801
                                || g_mp_ctx.build == MpGameBuild::Build27267753;
-    const MpChainNetProfile& p = (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpChainNet27397682
+    const MpChainNetProfile& p = (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpChainNet27427751
+                               : (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpChainNet27397682
                                : (g_mp_ctx.build == MpGameBuild::Build27366926) ? kMpChainNet27366926
                                : (g_mp_ctx.build == MpGameBuild::Build27314317) ? kMpChainNet27314317
                                : (g_mp_ctx.build == MpGameBuild::Build27290801) ? kMpChainNet27290801
@@ -424,7 +439,7 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
         p.host_lease_cmp_site,
         p.exp_host_lease,
         sizeof(p.exp_host_lease),
-        reinterpret_cast<void*>(g_mp_ctx.build == MpGameBuild::Build27397682 ? &dt_chain_host_lease_27397682_asm
+        reinterpret_cast<void*>(is_staging3 ? &dt_chain_host_lease_27397682_asm
                                : uses_staging_abi ? &dt_chain_host_lease_27267753_asm : &dt_chain_host_lease_asm),
         &cont_unused
     );
