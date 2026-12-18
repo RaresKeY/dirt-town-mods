@@ -50,6 +50,18 @@ constexpr MpChainNetProfile kMpChainNet27267753 = {
     8u,
 };
 
+constexpr MpChainNetProfile kMpChainNet27489676 = {
+    0xC41F1Bu, 0xC41F3Bu,
+    0xE55EF1u, 0xE55F60u, 0xE55F00u,
+    0x171E4u, 0x10CB0u, 0xFECu,
+    0x420u, 0x28Cu, 0x294u,
+    {0x85u, 0xC0u, 0xB9u, 0x01u, 0x00u, 0x00u, 0x00u, 0x0Fu, 0x4Eu, 0xC1u, 0x41u, 0x8Bu,
+     0x8Eu, 0xE4u, 0x71u, 0x01u, 0x00u, 0x29u, 0xD1u, 0x39u, 0xC8u, 0xB8u, 0x00u, 0x00u,
+     0x00u, 0xC0u, 0x0Fu, 0x4Eu, 0xD0u, 0x0Fu, 0x9Fu, 0xC1u},
+    {0x39u, 0x8Bu, 0x8Cu, 0x02u, 0x00u, 0x00u, 0x74u, 0x67u, 0x00u},
+    8u,
+};
+
 constexpr MpChainNetProfile kMpChainNet27427751 = {
     0xC3785Bu, 0xC3787Bu,
     0xE45D71u, 0xE45DE0u, 0xE45D80u,
@@ -414,14 +426,16 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
 
     g_chain_owner_history.reset();
 
-    const bool is_staging3 = g_mp_ctx.build == MpGameBuild::Build27427751
+    const bool is_staging3 = g_mp_ctx.build == MpGameBuild::Build27489676
+                          || g_mp_ctx.build == MpGameBuild::Build27427751
                           || g_mp_ctx.build == MpGameBuild::Build27397682;
     const bool uses_staging_abi = is_staging3
                                || g_mp_ctx.build == MpGameBuild::Build27366926
                                || g_mp_ctx.build == MpGameBuild::Build27314317
                                || g_mp_ctx.build == MpGameBuild::Build27290801
                                || g_mp_ctx.build == MpGameBuild::Build27267753;
-    const MpChainNetProfile& p = (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpChainNet27427751
+    const MpChainNetProfile& p = (g_mp_ctx.build == MpGameBuild::Build27489676) ? kMpChainNet27489676
+                               : (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpChainNet27427751
                                : (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpChainNet27397682
                                : (g_mp_ctx.build == MpGameBuild::Build27366926) ? kMpChainNet27366926
                                : (g_mp_ctx.build == MpGameBuild::Build27314317) ? kMpChainNet27314317

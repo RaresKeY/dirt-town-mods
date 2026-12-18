@@ -12,7 +12,7 @@
     .ifdef DT_TRACK_RIGID
         # The Windows x64 TEB identifies the thread owning this render command.
         movq %gs:0x48, %rax
-        movq %rax, dt_rigid_history+64(%rip)
+        movq %rax, dt_rigid_render_thread(%rip)
     .endif
     leaq dt_view_history(%rip), %r10
     .ifdef DT_PRESENT_TEMPORAL

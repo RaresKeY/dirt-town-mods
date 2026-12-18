@@ -118,13 +118,14 @@ using D3dkmtCloseAdapterFn = int32_t(__attribute__((ms_abi)) *)(const D3dkmtClos
 // Keep large probe scratch buffers in .bss rather than on the stack (-mno-stack-arg-probe).
 static char16_t g_game_dir[1024];
 static char16_t g_mod_dir[1024];
+static char16_t g_legacy_mod_dir[1024];
 static char16_t g_feature_dll_path[1024];
 static char16_t g_temp_dir[1024];
 static char16_t g_local_app_dir[1024];
 static char16_t g_reg_path[1024];
 static char16_t g_expanded_path[1024];
 static char16_t g_candidate_path[1024];
-static const char16_t* g_feature_paths[2];
+static const char16_t* g_feature_paths[3];
 static FeatureInfo g_feature_info;
 static uint8_t g_pe_hdr[4096];
 static uint8_t g_warm_buf[65536];
@@ -282,6 +283,7 @@ GAME_ABI void* dt_create_thread(uint32_t(__stdcall* entry)(void*), void* param);
 GAME_ABI uint32_t dt_wait_object(void* handle, uint32_t timeout_ms);
 GAME_ABI void dt_debug_string(const char* text);
 GAME_ABI void dt_dlss_log(uint32_t level, const char* text);
+GAME_ABI const char16_t* dt_dlss_mod_dir_w();
 void* memcpy(void* dst, const void* src, size_t n);
 void* memset(void* dst, int ch, size_t n);
 
@@ -353,7 +355,26 @@ static uint32_t read_u32_le(const uint8_t* p) {
            | (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
+static bool wstr_eq_ci(const char16_t* a, const char16_t* b) {
+    if (!a || !b)
+        return false;
+    size_t i = 0u;
+    while (a[i] && b[i]) {
+        char16_t ca = a[i];
+        char16_t cb = b[i];
+        if (ca >= u'A' && ca <= u'Z') ca = static_cast<char16_t>(ca + 32);
+        if (cb >= u'A' && cb <= u'Z') cb = static_cast<char16_t>(cb + 32);
+        if (ca == u'/') ca = u'\\';
+        if (cb == u'/') cb = u'\\';
+        if (ca != cb)
+            return false;
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
 static void preflight_feature_dll(const char16_t* game_dir, const char16_t* mod_dir,
+                                  const char16_t* legacy_mod_dir,
                                   char16_t* out_valid_path, size_t out_cap,
                                   bool warm_pages, const uint32_t* cancel_flag) {
     if (out_valid_path && out_cap > 0u)
@@ -363,8 +384,14 @@ static void preflight_feature_dll(const char16_t* game_dir, const char16_t* mod_
         const char16_t* dir;
         const char* label;
     };
-    const SearchSpot spots[2] = {{game_dir, "game folder"}, {mod_dir, "mods\\dlss\\"}};
+    const SearchSpot spots[3] = {
+        {game_dir, "game folder"},
+        {mod_dir, "plugin folder"},
+        {(legacy_mod_dir && legacy_mod_dir[0] && (!mod_dir || !wstr_eq_ci(mod_dir, legacy_mod_dir))) ? legacy_mod_dir : nullptr, "mods\\dlss\\"},
+    };
     for (const auto& spot : spots) {
+        if (!spot.dir || !spot.dir[0])
+            continue;
         if (!join_path(g_candidate_path, 1024, spot.dir, u"nvngx_dlss.dll"))
             continue;
         void* fh = dt_create_file_read_w(g_candidate_path);
@@ -443,7 +470,7 @@ static void preflight_feature_dll(const char16_t* game_dir, const char16_t* mod_
         return;
     }
     dt_dlss_log(DT_LOG_WARN,
-                "nvngx_dlss.dll not found beside dirttown.exe or in mods\\dlss\\ (DLSS/DLAA will report unavailable)");
+                "nvngx_dlss.dll not found beside dirttown.exe or in plugin folder (DLSS/DLAA will report unavailable)");
 }
 
 static void* try_load_ngx_in_dir(const char16_t* dir, const char* source_label, bool log_full_path) {
@@ -609,9 +636,10 @@ static void* load_ngx_core_library(const char16_t* game_dir) {
 }
 
 static uint32_t resolve_game_dirs() {
-    // Resolve the game directory even when Steam or a mod loader changes the working directory.
+    // Resolve the game directory and plugin directory (supporting both dt_mods\dlss and mods\dlss).
     memset(g_game_dir, 0, sizeof(g_game_dir));
     memset(g_mod_dir, 0, sizeof(g_mod_dir));
+    memset(g_legacy_mod_dir, 0, sizeof(g_legacy_mod_dir));
     uint32_t length = dt_module_filename(nullptr, g_game_dir, 1024);
     if (length >= 1024)
         length = 0;
@@ -619,7 +647,14 @@ static uint32_t resolve_game_dirs() {
     strip_filename_in_place(g_game_dir);
     length = static_cast<uint32_t>(wstr_len(g_game_dir));
     if (length)
-        join_path(g_mod_dir, 1024, g_game_dir, u"mods\\dlss");
+        join_path(g_legacy_mod_dir, 1024, g_game_dir, u"mods\\dlss");
+    const char16_t* host_mod_dir = dt_dlss_mod_dir_w();
+    if (host_mod_dir && host_mod_dir[0]) {
+        wstr_copy(g_mod_dir, 1024, host_mod_dir);
+        strip_trailing_sep(g_mod_dir);
+    } else if (g_legacy_mod_dir[0]) {
+        wstr_copy(g_mod_dir, 1024, g_legacy_mod_dir);
+    }
     return length;
 }
 
@@ -668,6 +703,8 @@ static bool run_ngx_device_init(void* device, void* module, uint32_t game_dir_le
         g_feature_paths[path_count++] = g_game_dir;
     if (g_mod_dir[0])
         g_feature_paths[path_count++] = g_mod_dir;
+    if (g_legacy_mod_dir[0] && (!g_mod_dir[0] || !wstr_eq_ci(g_mod_dir, g_legacy_mod_dir)))
+        g_feature_paths[path_count++] = g_legacy_mod_dir;
     uint32_t ngx_log_level = 0u;
     char log_env[8]{};
     const uint32_t log_env_len = dt_get_env("DT_DLSS_LOG", log_env, sizeof(log_env));
@@ -877,7 +914,7 @@ GAME_ABI void dt_probe_ngx(void* sdl_device, void* command, void* color, void* d
 
     const uint32_t length = resolve_game_dirs();
     dt_debug_string("Dirt Town NGX probe: native D3D12 inputs verified");
-    preflight_feature_dll(g_game_dir, g_mod_dir, g_feature_dll_path, 1024, false, nullptr);
+    preflight_feature_dll(g_game_dir, g_mod_dir, g_legacy_mod_dir, g_feature_dll_path, 1024, false, nullptr);
     void* module = load_ngx_core_library(g_game_dir);
     result.stage = 3;
     if (!module) {
@@ -924,7 +961,7 @@ uint32_t __stdcall ngx_async_worker_proc(void*) {
     // Phase 1: resolve paths, preflight + page-warm nvngx_dlss.dll, load _nvngx.dll + nvngx_dlss.dll
     // in parallel with Dirt Town's startup audio/shader loading.
     const uint32_t game_dir_len = resolve_game_dirs();
-    preflight_feature_dll(g_game_dir, g_mod_dir, g_feature_dll_path, 1024, true, &g_async.cancel);
+    preflight_feature_dll(g_game_dir, g_mod_dir, g_legacy_mod_dir, g_feature_dll_path, 1024, true, &g_async.cancel);
     if (g_async.is_cancelled()) {
         release_pending_device();
         g_async.worker_publish_cancelled();

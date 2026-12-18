@@ -6,6 +6,7 @@ EXPORTS
     GetModuleFileNameW
     GetProcAddress
     LoadLibraryExW
-    OutputDebugStringA
     QueryPerformanceCounter
     QueryPerformanceFrequency
+    VirtualAlloc
+    VirtualFree

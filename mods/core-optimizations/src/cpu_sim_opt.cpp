@@ -15,6 +15,10 @@
 #include "core_opt_common.h"
 #include "cpu_sim_opt.h"
 
+extern "C" {
+__declspec(dllimport) void* __stdcall VirtualAlloc(void* addr, size_t size, uint32_t alloc_type, uint32_t protect);
+}
+
 namespace dt_core_opt {
 namespace {
 
@@ -57,6 +61,17 @@ constexpr CpuSimProfile kCpuSim27267753 = {
     0x00E126D0u, 0x01007010u, 0x010070D0u, 0x01007510u,
     0x3970u, 0x263E8u, 0x940u,
     {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x18u, 0x08u, 0x00u, 0x00u},
+};
+
+constexpr CpuSimProfile kCpuSim27489676 = {
+    0x01D29000u, 0x00230F10u,
+    0x01CFCE40u, 0x004E4DA0u, 0x004E81DEu,
+    0x005008E0u,
+    0x009045B0u, 0x00918510u, 0x00918660u, 0x00918DD0u,
+    0x00915A20u, 0x0091B020u, 0x0091D080u, 0x0091DFF0u, 0x0091EE30u, 0x00922940u,
+    0x00F4ED50u, 0x01156FF0u, 0x011570B0u, 0x011574F0u,
+    0x39F0u, 0x25EA8u, 0x980u,
+    {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x58u, 0x08u, 0x00u, 0x00u},
 };
 
 constexpr CpuSimProfile kCpuSim27427751 = {
@@ -242,7 +257,7 @@ FastDiv32 g_ground_div{};
 // Monotonic terrain/floor mutation epoch bumped by every Ground & floor mutator.
 uint64_t g_terrain_epoch = 1u;
 
-ShadowEditIndex g_shadow_index{};
+ShadowEditIndex* g_shadow_index = nullptr;
 SoilStencilCache g_stencil_cache{};
 ModelPartCache g_model_part_cache{};
 
@@ -343,9 +358,9 @@ inline GroundCell* read_cell_known(
         // never race with writeCell / flushBlock / Ground::init mutations.
         if (is_sim_owner_strict(g_sim_owner_tid)) {
             const uint64_t edit_size = rd_u64(ground_cells(ground) + kOffGroundEditMapSize);
-            if (g_shadow_index.can_serve(ground, edit_size)) {
+            if (g_shadow_index->can_serve(ground, edit_size)) {
                 bool has_slot = false;
-                void* edited = g_shadow_index.lookup_in_block(block, local_idx, has_slot);
+                void* edited = g_shadow_index->lookup_in_block(block, local_idx, has_slot);
                 if (has_slot) {
                     if (edited != nullptr)
                         return static_cast<GroundCell*>(edited);
@@ -750,24 +765,24 @@ inline void sync_shadow_after_write(uint8_t* ground, uint32_t cell, uint64_t bef
         return;
     if (!is_sim_owner_strict(g_sim_owner_tid)) {
         // Non-owner thread mutated Ground: mark overflowed without touching non-atomic index state.
-        __atomic_store_n(&g_shadow_index.overflowed, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_shadow_index->overflowed, 1u, __ATOMIC_RELEASE);
         return;
     }
     const uint64_t after_size = rd_u64(ground_cells(ground) + kOffGroundEditMapSize);
-    if (g_shadow_index.bound_ground != ground) {
+    if (g_shadow_index->bound_ground != ground) {
         if (before_size == 0u) {
-            g_shadow_index.reset_for(ground);
+            g_shadow_index->reset_for(ground);
         } else {
             return;
         }
     }
     if (after_size == before_size)
         return;
-    if (after_size == before_size + 1u && g_shadow_index.overflowed == 0u) {
+    if (after_size == before_size + 1u && g_shadow_index->overflowed == 0u) {
         const uint32_t width = rd_u32(ground_dimensions(ground) + kOffGroundWidth);
         const uint32_t blocks_x = rd_u32(ground_dimensions(ground) + kOffGroundBlocksX);
         if (width == 0u) {
-            g_shadow_index.overflowed = 1u;
+            g_shadow_index->overflowed = 1u;
             return;
         }
         const FastDiv32 fd = resolve_fast_div(width);
@@ -778,12 +793,12 @@ inline void sync_shadow_after_write(uint8_t* ground, uint32_t cell, uint64_t bef
         fd.cell_to_block_local(cell, blocks_x, row, col, block, local_idx);
         GroundCell* ptr = find_in_stock_edit_map(ground, cell);
         if (ptr != nullptr) {
-            g_shadow_index.upsert(block, local_idx, ptr);
+            g_shadow_index->upsert(block, local_idx, ptr);
         } else {
-            g_shadow_index.overflowed = 1u;
+            g_shadow_index->overflowed = 1u;
         }
     } else {
-        g_shadow_index.overflowed = 1u;
+        g_shadow_index->overflowed = 1u;
     }
 }
 
@@ -856,7 +871,7 @@ __attribute__((used)) void DT_WIN_ABI dt_on_ground_init_pre(uint8_t* ground) {
     dt_core_opt::bind_sim_owner(dt_core_opt::g_sim_owner_tid);
     __atomic_store_n(&dt_core_opt::g_draw_owner_tid, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&dt_core_opt::g_ground_div_ready_width, 0u, __ATOMIC_RELEASE);
-    dt_core_opt::g_shadow_index.reset_for(ground);
+    dt_core_opt::g_shadow_index->reset_for(ground);
     dt_core_opt::g_stencil_cache.reset();
     __atomic_store_n(&dt_core_opt::g_model_part_cache_reset_req, 1u, __ATOMIC_RELEASE);
     dt_core_opt::bump_terrain_epoch();
@@ -864,13 +879,13 @@ __attribute__((used)) void DT_WIN_ABI dt_on_ground_init_pre(uint8_t* ground) {
 
 __attribute__((used)) void DT_WIN_ABI dt_on_ground_dtor_pre(uint8_t* ground) {
     if (dt_core_opt::is_sim_owner_strict(dt_core_opt::g_sim_owner_tid)) {
-        if (dt_core_opt::g_shadow_index.bound_ground == ground) {
-            dt_core_opt::g_shadow_index.reset_for(nullptr);
+        if (dt_core_opt::g_shadow_index->bound_ground == ground) {
+            dt_core_opt::g_shadow_index->reset_for(nullptr);
             __atomic_store_n(&dt_core_opt::g_ground_div_ready_width, 0u, __ATOMIC_RELEASE);
         }
         dt_core_opt::g_stencil_cache.reset();
     } else {
-        __atomic_store_n(&dt_core_opt::g_shadow_index.overflowed, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&dt_core_opt::g_shadow_index->overflowed, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&dt_core_opt::g_ground_div_ready_width, 0u, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&dt_core_opt::g_model_part_cache_reset_req, 1u, __ATOMIC_RELEASE);
@@ -1074,15 +1089,15 @@ void DT_WIN_ABI hook_ground_flush_block(uint8_t* ground, uint32_t block) {
         bump_terrain_epoch();
     const uint64_t after_size = rd_u64(ground_cells(ground) + kOffGroundEditMapSize);
     if (!is_sim_owner_strict(g_sim_owner_tid)) {
-        __atomic_store_n(&g_shadow_index.overflowed, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_shadow_index->overflowed, 1u, __ATOMIC_RELEASE);
         return;
     }
-    if (g_shadow_index.bound_ground == ground) {
-        g_shadow_index.clear_block(block);
-        g_shadow_index.recover_if_empty(ground, after_size);
+    if (g_shadow_index->bound_ground == ground) {
+        g_shadow_index->clear_block(block);
+        g_shadow_index->recover_if_empty(ground, after_size);
     } else if (after_size == 0u) {
         // Reclaim shadow index cleanly after a secondary Ground rebound left the primary untracked.
-        g_shadow_index.reset_for(ground);
+        g_shadow_index->reset_for(ground);
     }
 }
 
@@ -1093,7 +1108,8 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     if (!api || !api->resolve_rva || !api->hook_jump || !api->hook_call)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27427751) ? kCpuSim27427751
+    const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27489676) ? kCpuSim27489676
+                           : (g_core_ctx.build == GameBuild::Build27427751) ? kCpuSim27427751
                            : (g_core_ctx.build == GameBuild::Build27397682) ? kCpuSim27397682
                            : (g_core_ctx.build == GameBuild::Build27366926) ? kCpuSim27366926
                            : (g_core_ctx.build == GameBuild::Build27314317) ? kCpuSim27314317
@@ -1113,7 +1129,15 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     const uintptr_t ro_base = rdata_valid ? (base + static_cast<uintptr_t>(p.rdata_begin)) : 0u;
     const uintptr_t ro_size = rdata_valid ? static_cast<uintptr_t>(p.rdata_size) : 0u;
 
-    g_shadow_index.reset_for(nullptr);
+    if (!g_shadow_index) {
+        g_shadow_index = static_cast<ShadowEditIndex*>(
+            VirtualAlloc(nullptr, sizeof(ShadowEditIndex), 0x3000u, 0x04u)
+        );
+        if (!g_shadow_index)
+            return DT_MOD_ERR_LIMIT_REACHED;
+    }
+
+    g_shadow_index->reset_for(nullptr);
     g_stencil_cache.reset();
     g_model_part_cache.reset(ro_base, ro_size);
     __atomic_store_n(&g_ground_div_ready_width, 0u, __ATOMIC_RELEASE);

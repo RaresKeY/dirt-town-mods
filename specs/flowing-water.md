@@ -2,7 +2,7 @@
 
 ## 1. Scope & Clean-Room Ownership
 
-Standalone freestanding Win64 runtime plugin + shader pack (`mods/flowing-water/` → `flowing_water.dll`, schema `2`, plugin priority `36`, shader-pack priority `115`, `conflicts: []`) targeting **Dirt Town** Steam App `5275590` on Staging builds `27427751`, `27397682`, `27314317`, `27290801`, and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`.
+Standalone freestanding Win64 runtime plugin + shader pack (`mods/flowing-water/` → `flowing_water.dll`, schema `2`, plugin priority `36`, shader-pack priority `115`, `conflicts: []`) targeting **Dirt Town** Steam App `5275590` on Staging builds `27489676`, `27427751`, `27397682`, `27314317`, `27290801`, and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`.
 
 - **Classic low-cost 2D water shader techniques**: combines Valve/Half-Life 2 / Left 4 Dead 2 dual-phase flow-map UV advection (`SampleGrad` to eliminate phase-wrap mip seams), classic dual counter-scrolling normal/detail UV layers for ocean and calm water, Beer-Lambert depth absorption, Schlick Fresnel grazing reflections, dual-phase sun glints, cheap projected 2D Voronoi bed caustics, and depth + rapids shoreline foam.
 - **Zero stock asset redistribution**: stock shaders are never committed or bundled; modified `water_patch_fs.dxil`, `water_patch_culvert_fs.dxil`, and `water_fs.dxil` reconstruct locally from `DTDP0001` `.dxilpatch` deltas.
@@ -55,6 +55,7 @@ Synthesized deterministically with zero external assets (`kWaterTexTotalBytes = 
 
 | Build | Shader read calls | Target | SDL thunk and slot deltas |
 |---|---|---|---|
+| Staging 3 `27489676` | `0x1424527`, `0x142465D` | `0x1423BD0` | `0x139E60`, `0x233F80` |
 | Staging 3 `27427751` | `0x140E8E7`, `0x140EA1D` | `0x140DF90` | `0x124220`, `0x21CF80` |
 | Staging 3 `27397682` | `0x13ECFE7`, `0x13ED11D` | `0x13EC690` | `0x102920`, `0x1F9EC0` |
 | Public `27366926` | `0x134C6A7`, `0x134C7DD` | `0x134BD50` | `0x615E0`, `0x144E80` |

@@ -157,6 +157,20 @@ constexpr ShaderOptProfile kShaderOpt27267753 = {
     0x1308930u, 0x1B701C8u,
 };
 
+constexpr ShaderOptProfile kShaderOpt27489676 = {
+    0x1422BAFu, 0x1495FF0u,
+    0x1496CB0u, 0x1496CD0u,
+    0x1496030u, 0x1D19208u,
+    0x1498790u, 0x1D1A558u,
+    0x1496010u, 0x1D191F8u,
+    0x1495C80u, 0x1D19030u,
+    0x1498770u, 0x1D1A548u,
+    0x1495FE0u, 0x1D191E0u,
+    0x1495C10u, 0x1D18FF8u,
+    0x1498750u, 0x1D1A538u,
+    0x1496270u, 0x1D19328u,
+};
+
 constexpr ShaderOptProfile kShaderOpt27427751 = {
     0x140CF6Fu, 0x14803B0u,
     0x1481070u, 0x1481090u,
@@ -288,9 +302,15 @@ Win32SrwLock g_pipe_lock{nullptr};
 Win32CondVar g_pipe_cv{nullptr};
 Win32SrwLock g_pool_lifecycle_lock{nullptr};
 
-ShaderHandleTable<1024> g_shader_table{};
-AsyncPipelineCache<kGraphicsCacheCap, AsyncGfxJob> g_gfx_cache{};
-AsyncPipelineCache<kComputeCacheCap, AsyncCmpJob> g_cmp_cache{};
+struct ShaderCompileHeapState {
+    ShaderHandleTable<1024> shader_table;
+    AsyncPipelineCache<kGraphicsCacheCap, AsyncGfxJob> gfx_cache;
+    AsyncPipelineCache<kComputeCacheCap, AsyncCmpJob> cmp_cache;
+};
+ShaderCompileHeapState* g_shader_heap = nullptr;
+#define g_shader_table (g_shader_heap->shader_table)
+#define g_gfx_cache (g_shader_heap->gfx_cache)
+#define g_cmp_cache (g_shader_heap->cmp_cache)
 
 struct DeferredShaderRelease {
     void* device;
@@ -1309,6 +1329,14 @@ uint32_t init_shader_compile_opt(const DtHostApi* api) {
     InitializeConditionVariable(&g_pipe_cv);
     InitializeSRWLock(&g_pool_lifecycle_lock);
 
+    if (!g_shader_heap) {
+        g_shader_heap = static_cast<ShaderCompileHeapState*>(
+            VirtualAlloc(nullptr, sizeof(ShaderCompileHeapState), kMemCommit | kMemReserve, kPageReadWrite)
+        );
+        if (!g_shader_heap)
+            return DT_MOD_ERR_LIMIT_REACHED;
+    }
+
     g_shader_table.clear();
     g_gfx_cache.reset();
     g_cmp_cache.reset();
@@ -1328,7 +1356,8 @@ uint32_t init_shader_compile_opt(const DtHostApi* api) {
     else
         g_game_dir[0] = '\0';
 
-    const ShaderOptProfile& p = (g_core_ctx.build == GameBuild::Build27427751) ? kShaderOpt27427751
+    const ShaderOptProfile& p = (g_core_ctx.build == GameBuild::Build27489676) ? kShaderOpt27489676
+                              : (g_core_ctx.build == GameBuild::Build27427751) ? kShaderOpt27427751
                               : (g_core_ctx.build == GameBuild::Build27397682) ? kShaderOpt27397682
                               : (g_core_ctx.build == GameBuild::Build27366926) ? kShaderOpt27366926
                               : (g_core_ctx.build == GameBuild::Build27314317) ? kShaderOpt27314317

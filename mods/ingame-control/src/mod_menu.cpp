@@ -28,6 +28,7 @@ struct Point { float x, y; };
 
 constexpr char kPluginId[] = "ingame-control";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
+constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
@@ -77,6 +78,16 @@ constexpr MenuBuildTable kBuild27366926 = {
     0x12DE280u, 0x1303770u, 0x12D99C0u, 0x17F1B90u, 0x17FE4B0u, 0x13017C0u,
     0x1302680u, 0x12DE430u, 0x13041D0u, 0x18709A0u, 0x17CAC40u,
     0x17C7160u, 0x17CADD0u, 0x182A260u, 0x182A150u, 0x183FA80u, 0x17C7700u, 0x1860510u,
+};
+
+constexpr MenuBuildTable kBuild27489676 = {
+    0x18DC830u, 0x18A9240u, 0x1350320u,
+    {0x959B7Du, 0x98F226u, 0x9F5463u, 0xA0C6C0u},
+    0x131F564u, 0x13DA260u,
+    0x22C18F0u, 0x18A9310u, 0x18A9E70u, 0x18A9330u, 0x18A3F30u,
+    0x139AE40u, 0x13DB330u, 0x1396580u, 0x18CAC90u, 0x18D75B0u, 0x13D9380u,
+    0x13DA240u, 0x139AFF0u, 0x13DBD90u, 0x1949AA0u, 0x18A3D40u,
+    0x18A0260u, 0x18A3ED0u, 0x1903360u, 0x1903250u, 0x1918B80u, 0x18A0800u, 0x1939610u,
 };
 
 constexpr MenuBuildTable kBuild27427751 = {
@@ -1284,8 +1295,12 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
 
     const MenuBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
+        tbl = &kBuild27489676;
+        g_title_mods_label = "NATIVE MODS";
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
         tbl = &kBuild27427751;
+        g_title_mods_label = "NATIVE MODS";
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27397682Sha)) {
         tbl = &kBuild27397682;
         g_title_mods_label = "NATIVE MODS";
@@ -1340,7 +1355,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     font_size = resolve<decltype(font_size)>(api, tbl->font_size);
     draw_label = resolve<decltype(draw_label)>(api, tbl->draw_label);
     paper_button = DtPaperButton::resolve(api->resolve_rva(tbl->paper_button),
-        tbl == &kBuild27427751 || tbl == &kBuild27397682 || tbl == &kBuild27366926 ||
+        tbl == &kBuild27489676 || tbl == &kBuild27427751 || tbl == &kBuild27397682 || tbl == &kBuild27366926 ||
         tbl == &kBuild27314317 || tbl == &kBuild27290801 || tbl == &kBuild27267753);
     modal_setup = resolve<decltype(modal_setup)>(api, tbl->modal_setup);
     begin_window = resolve<decltype(begin_window)>(api, tbl->begin_window);

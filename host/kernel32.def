@@ -22,10 +22,10 @@ EXPORTS
     LoadLibraryExW
     LoadLibraryW
     MoveFileExW
-    OutputDebugStringA
     ReadFile
     SetFilePointerEx
     VirtualAlloc
+    VirtualFree
     VirtualProtect
     VirtualQuery
     WriteFile

@@ -1995,6 +1995,59 @@ int main() {
         }
     }
 
-    std::printf("ALL STRATA TX240 TRENCHER TESTS PASSED (15/15 suites)!\n");
+    // 16. Pack registration lifecycle: VF gates pack_slug blueprints until register_vehicle_pack()
+    // activates them, and manifest pins allow_unknown_build + vehicle-framework version floor so
+    // newer Vehicle Framework updates never strand tx240-trencher behind UnsupportedBuild.
+    {
+        VehicleFrameworkWorld w{};
+        w.init_defaults();
+        const int32_t bp_idx = w.find_blueprint_index("dt_trencher_tx240");
+        assert(bp_idx >= 0);
+        // Mirror vehicle-framework dt_mod_init gating of pack_slug blueprints.
+        for (uint32_t i = 0u; i < w.blueprint_count; ++i) {
+            if (!w.blueprints[i].is_external_plugin && w.blueprints[i].meta.pack_slug[0] != '\0') {
+                w.blueprints[i].valid = 0u;
+            }
+        }
+        assert(w.blueprints[bp_idx].valid == 0u);
+        assert(w.find_blueprint_index("dt_trencher_tx240") == -1);
+        assert(w.spawn_vehicle(0, "dt_trencher_tx240", {0.0, 0.0, 0.0}, 0.0f, false, false) == 0u);
+
+        // Registering the standalone pack unlocks dt_trencher_tx240 for all 16 slots and sets pack dir.
+        w.set_blueprint_pack_dir(static_cast<uint32_t>(bp_idx), "mods/tx240-trencher");
+        assert(w.activate_vehicle_pack("dt_trencher_tx240"));
+        assert(w.blueprints[bp_idx].valid == 1u);
+        assert(w.find_blueprint_index("dt_trencher_tx240") == bp_idx);
+        assert(cstr_eq(w.get_blueprint_pack_dir(static_cast<uint32_t>(bp_idx)), "mods/tx240-trencher"));
+        for (int32_t slot = 0; slot < static_cast<int32_t>(kMaxPlayers16); ++slot) {
+            assert(w.player_owns_blueprint(slot, static_cast<uint32_t>(bp_idx)));
+        }
+        const uint32_t uid = w.spawn_vehicle(0, "dt_trencher_tx240", {0.0, 0.0, 0.0}, 0.0f, false, false);
+        assert(uid != 0u);
+
+        // Verify tx240-trencher/mod.json keeps allow_unknown_build + vehicle-framework version floor.
+        std::string mod_json_path;
+        std::FILE* mf = nullptr;
+        for (const char* cand : {
+                 "mods/tx240-trencher/mod.json",
+                 "../mod.json",
+                 "../../mods/tx240-trencher/mod.json"}) {
+            mf = std::fopen(cand, "rb");
+            if (mf) {
+                mod_json_path = cand;
+                break;
+            }
+        }
+        assert(mf != nullptr && !mod_json_path.empty());
+        std::string mj;
+        char buf[1024];
+        while (size_t n = std::fread(buf, 1, sizeof(buf), mf)) mj.append(buf, n);
+        std::fclose(mf);
+        assert(mj.find("\"allow_unknown_build\": true") != std::string::npos);
+        assert(mj.find("\"requires_versions\"") != std::string::npos);
+        assert(mj.find("\"vehicle-framework\": \"0.2.0\"") != std::string::npos);
+    }
+
+    std::printf("ALL STRATA TX240 TRENCHER TESTS PASSED (16/16 suites)!\n");
     return 0;
 }

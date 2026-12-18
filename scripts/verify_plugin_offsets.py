@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from release_policy import HELD_RELEASE_MOD_IDS
 
 BUILD_SHAS: dict[str, str] = {
+    "27489676": "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970",
     "27427751": "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24",
     "27397682": "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef",
     "27366926": "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35",
@@ -47,19 +48,21 @@ BUILD_SHAS: dict[str, str] = {
 }
 SHA_TO_BUILD: dict[str, str] = {v: k for k, v in BUILD_SHAS.items()}
 
-WORKSHOP_BUILDS = frozenset({"27427751", "27397682", "27366926"})
+WORKSHOP_BUILDS = frozenset({"27489676", "27427751", "27397682", "27366926"})
 SLOT_PATCH_BUILDS = {
     "patch_staging_slot_bytes": frozenset({"27314317", "27290801", "27267753"}),
     "patch_v02_slot_bytes": WORKSHOP_BUILDS,
     "patch_27397682_slot_bytes": frozenset({"27397682"}),
     "patch_27427751_slot_bytes": frozenset({"27427751"}),
+    "patch_27489676_slot_bytes": frozenset({"27489676"}),
 }
 EXPANDED_BUILDS = WORKSHOP_BUILDS | SLOT_PATCH_BUILDS["patch_staging_slot_bytes"]
 
 # Share instruction boundaries with the porting tool so the next update
 # checks the same fields as the release audit.
-SET_TOOLS_BACKTRACK = {"27427751": 0x20, "27397682": 0x23, "27366926": 0x21}
+SET_TOOLS_BACKTRACK = {"27489676": 0x20, "27427751": 0x20, "27397682": 0x23, "27366926": 0x21}
 VOLUME_SLIDERS = {
+    "27489676": 0x1397517,
     "27427751": 0x13818D7,
     "27397682": 0x1367E57,
     "27366926": 0x12DA957,
@@ -70,6 +73,7 @@ VOLUME_SLIDERS = {
     "27140130": 0x1266D60,
 }
 POST_CHAIN_STARTS = {
+    "27489676": 0xCC9530,
     "27427751": 0xCBEE70,
     "27397682": 0xCAF530,
     "27366926": 0xC470B0,
@@ -80,6 +84,7 @@ POST_CHAIN_STARTS = {
     "27140130": 0xBCBC90,
 }
 BALANCE_READS = {
+    "27489676": 0x990CA8,
     "27427751": 0x986577,
     "27397682": 0x978105,
     "27366926": 0x9147ED,
@@ -91,9 +96,10 @@ BALANCE_READS = {
 VOICE_WRITERS = {
     "27140130": 0xA0E2B0, "27184849": 0xA4AC70, "27267753": 0xA8BD70,
     "27290801": 0xAC5400, "27314317": 0xADD240, "27366926": 0xB317E0,
-    "27397682": 0xB97A60, "27427751": 0xBA7180,
+    "27397682": 0xB97A60, "27427751": 0xBA7180, "27489676": 0xBB1AE0,
 }
 MIX_WRAPPERS = {
+    "27489676": (0xBC18E3, 0xA0),
     "27427751": (0xBB6F43, 0xA0),
     "27397682": (0xBA7863, 0xA0),
     "27366926": (0xB415E3, 0xA0),
@@ -103,6 +109,7 @@ MIX_WRAPPERS = {
     "27184849": (0xA5C020, 0x80),
 }
 MUTED_READS = {
+    "27489676": 0xBBD3DB,
     "27427751": 0xBB2A4B,
     "27397682": 0xBA335B,
     "27366926": 0xB3D0DB,
@@ -112,6 +119,7 @@ MUTED_READS = {
     "27184849": 0xA59000,
 }
 VOICE_SMOOTHING = {
+    "27489676": (0xBBF16D, 0x68),
     "27427751": (0xBB47CD, 0x68),
     "27397682": (0xBA50ED, 0x68),
     "27366926": (0xB3EE6D, 0x68),
@@ -122,6 +130,7 @@ VOICE_SMOOTHING = {
     "27184849": (0xA5A2DB, 0x38),
 }
 CHAIN_TABLES = {
+    "27489676": (0xDDCC1A, 0x144A07A),
     "27427751": (0xDD109A, 0x143443A),
     "27397682": (0xDC03DA, 0x1412B3A),
     "27366926": (0xD48BDA, 0x13721FA),
@@ -132,11 +141,11 @@ CHAIN_TABLES = {
 
 
 def roster_window(build_id: str) -> int:
-    return 0x470 if build_id in ("27427751", "27397682") else 0x350
+    return 0x470 if build_id in ("27489676", "27427751", "27397682") else 0x350
 
 
 def pose_window(build_id: str) -> int:
-    return 0x6800 if build_id in ("27427751", "27397682") else 0x5400
+    return 0x6800 if build_id in ("27489676", "27427751", "27397682") else 0x5400
 
 
 HOST_MAX_HOOKS = 1024
@@ -147,6 +156,7 @@ HOST_MAX_POST_INIT = 256
 HOST_MAX_TX_WRITES_PER_PLUGIN = 256
 
 HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
+    "27489676": (0x1398007, 0x13DCA50),
     "27427751": (0x13823C7, 0x13C6E10),
     "27397682": (0x1368947, 0x13A5810),
     "27366926": (0x12DB447, 0x1304E90),
@@ -158,6 +168,14 @@ HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
 }
 
 HOST_MOD_SETTINGS_HOOKS: dict[str, tuple[tuple[str, int, int], ...]] = {
+    "27489676": (
+        ("render_site_0", 0x959B7D, 0x18DC830),
+        ("render_site_1", 0x98F226, 0x18DC830),
+        ("render_site_2", 0x9F5463, 0x18DC830),
+        ("render_site_3", 0xA0C6C0, 0x18DC830),
+        ("title_site", 0x1350320, 0x18A9240),
+        ("pause_end_card_site", 0x131F564, 0x13DA260),
+    ),
     "27427751": (
         ("render_site_0", 0x94ED7D, 0x18C6470),
         ("render_site_1", 0x984AF6, 0x18C6470),
@@ -593,7 +611,7 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
             for m in re.finditer(
                 r"(?:(?:api->|tow\.)(patch_bytes|hook_jump|hook_call|hook_sdl_thunk|register_graphics_row"
                 r"|register_mod_settings_section|register_service|register_post_init)"
-                r"|(\bpatch_(?:staging|v02|27397682|27427751)_slot_bytes))\s*\(",
+                r"|(\bpatch_(?:staging|v02|27397682|27427751|27489676)_slot_bytes))\s*\(",
                 clean,
             ):
                 staging_slot_patch = m.group(2) is not None
@@ -642,7 +660,7 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                     elif kind == "hook_jump":
                         rva_expr, exp_expr, len_expr, _rep_expr, _cont_expr = args
                         # Staging 3 folds the standalone Steam ID lookup into read2.
-                        if (mod == "multiplayer-optimizations" and build_id in ("27427751", "27397682")
+                        if (mod == "multiplayer-optimizations" and build_id in ("27489676", "27427751", "27397682")
                                 and rva_expr.strip() == "p.steam_id_lookup_guard"
                                 and resolve_scalar(rva_expr) == 0):
                             continue
@@ -989,9 +1007,9 @@ def verify_disassembly_struct_contracts(
         [("queue_a +0x138", r"0x138\("), ("queue_b +0x150", r"0x150\(")],
     )
 
-    # 10. QH-400 Controls confirmed Reset-All site clears 0x138 (27267753..27397682) / 0x130 (27427751, 27184849, 27140130) after reset call
+    # 10. QH-400 Controls confirmed Reset-All site clears 0x138 (27267753..27397682) / 0x130 (27489676, 27427751, 27184849, 27140130) after reset call
     qh_prof = profiles[f"qh400-helicopter:kBuild{build_id}"]
-    reset_flag_off = 0x138 if (staging and build_id != "27427751") else 0x130
+    reset_flag_off = 0x138 if (staging and build_id not in ("27427751", "27489676")) else 0x130
     expect_dis(
         f"Controls confirmed reset-all call site (+0x{reset_flag_off:X})",
         int(qh_prof["controls_reset_confirm_site"]),  # type: ignore[arg-type]
@@ -1243,6 +1261,7 @@ def verify_disassembly_struct_contracts(
         )
 
     renderer_checks = {
+        "27489676": (0xCDE5C6, 0xCDE451, 0xCC0B9D),
         "27427751": (0xCD3EF9, 0xCD3D9B, 0xCB64DD),
         "27397682": (0xCC45B9, 0xCC445B, 0xCA6B9D),
         "27366926": (0xC5C261, 0xC5C0FA, 0xC3E71D),
@@ -1319,6 +1338,7 @@ def verify_disassembly_struct_contracts(
         errors.append(f"Rideable mods disagree on render_interp_alpha RVA: {[hex(x) for x in sorted(alpha_rvas)]}")
     elif staging or build_id == "27184849":
         alpha_ref_rva = {
+            "27489676": 0x1F1C3C0,
             "27427751": 0x1F04100,
             "27397682": 0x1EDF3C0,
             "27366926": 0x1E202A0,
@@ -1737,6 +1757,7 @@ def verify_disassembly_struct_contracts(
                 "27140130": (0x79A827, 0x36F0, 0x10A12B2),
                 "27184849": (0x7CC107, 0x2880, 0x10FF4EA),
                 "27267753": (0x86C84F, 0x2DA0, 0x1077142),
+                "27489676": (0x99146F, 0x2C70, 0x11D3956),
                 "27427751": (0x986D3F, 0x2C60, 0x11BED1D),
                 "27397682": (0x9788CF, 0x2C30, 0x11A505A),
                 "27366926": (0x914FBF, 0x2D90, 0x111BC75),

@@ -1,4 +1,4 @@
-"""Core operations for the Dirt Town Native Mod Loader (v0.7.2 desktop and CLI loader).
+"""Core operations for the Dirt Town Native Mod Loader (v0.7.3 desktop and CLI loader).
 
 Manages the version.dll runtime plugin host and multiple simultaneous standalone
 plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on disk.
@@ -72,6 +72,7 @@ from verify import (
     STAGING_BUILD_27267753,
     STOCK_EXE_27140130_SHA256,
     STOCK_EXE_27267753_SHA256,
+    STOCK_EXE_27489676_SHA256,
     STOCK_EXE_27427751_SHA256,
     STOCK_EXE_27397682_SHA256,
     STOCK_EXE_27366926_SHA256,
@@ -86,7 +87,7 @@ from verify import (
 )
 
 
-LOADER_VERSION = "0.7.2"
+LOADER_VERSION = "0.7.3"
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
 FOREIGN_RESTORE_FILENAME = ".dt-foreign-proxy-restore.json"
@@ -120,7 +121,7 @@ HOST_DLL_NAME = "version.dll"
 WINMM_DLL_NAME = "winmm.dll"
 # Older QH-400, Vehicle Framework and RIDGE 10 releases can corrupt avatar
 # state or omit the terrain normal. Check exact bytes even for renamed copies.
-_EXPANDED_AVATAR_EXES = frozenset((STOCK_EXE_27267753_SHA256, STOCK_EXE_27290801_SHA256, STOCK_EXE_27314317_SHA256, STOCK_EXE_27366926_SHA256, STOCK_EXE_27397682_SHA256, STOCK_EXE_27427751_SHA256))
+_EXPANDED_AVATAR_EXES = frozenset((STOCK_EXE_27267753_SHA256, STOCK_EXE_27290801_SHA256, STOCK_EXE_27314317_SHA256, STOCK_EXE_27366926_SHA256, STOCK_EXE_27397682_SHA256, STOCK_EXE_27427751_SHA256, STOCK_EXE_27489676_SHA256))
 _AVATAR_CRASH_DLLS = {
     193024: "688c468b77ece96456433a44855b62feda194f1ef841e44f23464c12ed6cc1e3",
     193536: "be322ae8b4e32b85fc98554d36e0db92c202d2f42bc7f9e442fd2c2b743f0561",
@@ -199,6 +200,7 @@ LOG_FILENAME = "dt_mod_loader.log"
 EXE_HASH_CACHE_FILENAME = ".dt_exe_hash.cache"
 RACILY_CLEAN_WINDOW_NS = 2_000_000_000  # Classic git/make 2s racily-clean guard for stock stat cache
 SOFT_STOCK_FILES = frozenset({"data.pack"})
+NON_RUNTIME_STOCK_FILES = frozenset({"THIRD-PARTY-LICENSES.md"})
 CHAINLOAD_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,122}\.dll$", re.IGNORECASE)
 _HASH_CACHE: dict[tuple[str, int, int, int], str] = {}
 _HASH_CACHE_LOCK = threading.Lock()
@@ -4757,6 +4759,7 @@ _GAME_COMMITS = {
     STOCK_EXE_27140130_SHA256: "32f1c090b71d",
     STOCK_EXE_SHA256: "9b728dc85f75",
     STOCK_EXE_27267753_SHA256: "48a77946f76f",
+    STOCK_EXE_27489676_SHA256: "6b14b4017d86",
     STOCK_EXE_27427751_SHA256: "a6b08be93651",
     STOCK_EXE_27397682_SHA256: "2d4db417ddf2",
     STOCK_EXE_27366926_SHA256: "25c710534b58",
@@ -7295,6 +7298,8 @@ def _verify_save_set_stock(game: Path, stock: Any) -> dict[str, str]:
             path = path / part
             if path.is_symlink():
                 raise ValueError(f"Stock verification rejected a symlink ({name}).")
+        if name in NON_RUNTIME_STOCK_FILES:
+            continue
         if not path.is_file() or sha256_file(path) != expected:
             raise ValueError(f"Stock verification failed before save set switching ({name}).")
     return stock
@@ -7643,18 +7648,39 @@ def deploy_to_steam(
                     now_ns=now_ns,
                     full_verify=full_verify,
                 )
-                hard_bad = [name for name in bad if name not in SOFT_STOCK_FILES]
-                soft_bad = [name for name in bad if name in SOFT_STOCK_FILES]
+                hard_bad: list[str] = []
+                soft_bad: list[str] = []
+                doc_bad: list[str] = []
+                for name in bad:
+                    if name in NON_RUNTIME_STOCK_FILES:
+                        doc_bad.append(name)
+                    elif (
+                        name in SOFT_STOCK_FILES
+                        and (game_dir / name).is_file()
+                        and not (game_dir / name).is_symlink()
+                    ):
+                        soft_bad.append(name)
+                    else:
+                        hard_bad.append(name)
                 if hard_bad:
                     preview = ", ".join(hard_bad[:5]) + (" ..." if len(hard_bad) > 5 else "")
                     raise ValueError(
-                        f"Stock build {detected_build} verification failed for {len(hard_bad)} file(s): {preview}"
+                        f"Stock build {detected_build} verification failed for {len(hard_bad)} file(s): {preview}. "
+                        "Run 'Verify integrity of game files' in Steam to restore missing or modified stock files."
                     )
                 if soft_bad:
                     data_pack_modified = "data.pack" in soft_bad
+                    if data_pack_modified:
+                        warnings.append(
+                            "Modified data.pack detected (compatible — likely from another mod manager). "
+                            "Stock dirttown.exe verified."
+                        )
+                if doc_bad:
+                    preview = ", ".join(doc_bad)
                     warnings.append(
-                        "Modified data.pack detected (compatible — likely from another mod manager). "
-                        "Stock dirttown.exe verified."
+                        f"Non-runtime documentation file(s) missing or modified ({preview}) — continuing because "
+                        "stock dirttown.exe, shaders, and runtime libraries verified. "
+                        "Run 'Verify integrity of game files' in Steam to restore stock docs if desired."
                     )
             active_build = detected_build
 

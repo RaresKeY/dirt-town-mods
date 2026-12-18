@@ -1,7 +1,7 @@
 /* Dirt Town Vehicle Framework Mod — Standalone Native Runtime Plugin (vehicle_framework.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590 Builds 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Targets Steam App 5275590 Builds 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Zero non-chainable hook_jump sites — 100% composable with multiplayer-optimizations (16p),
  * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
@@ -130,6 +130,7 @@ struct BssStorage {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
@@ -320,6 +321,51 @@ struct VehicleFrameworkBuildTable {
     uint32_t off_world_material_rows;
     uint32_t off_ground_width;
     uint32_t off_shop_mode;
+};
+
+constexpr VehicleFrameworkBuildTable kBuild27489676 = {
+    0xCC1FB4u,
+    0xD412E0u, 0xD42230u, true, 0x7F6630u, 0xBA34C0u, 0x14u,
+    0x98E077u, 0x95B020u,
+    0xCE3BC2u, 0xCC9530u, 0x68u,
+    {0x959B7Du, 0x98F226u, 0x9F5463u, 0xA0C6C0u}, 0x18DC830u,
+    0x4E81DEu, 0x4E4DA0u,
+    {0xC3C390u, 0xC3DAA3u, 0xC45870u, 0xC46E21u}, 0x12D8E50u,
+    0x998C92u, 0x13D5C20u, 0x13D1661u,
+    {0xC520B3u, 0xC52121u, 0u}, 0xC44D20u,
+    0xE74B7Cu, 0xE741B0u,
+    0xE48150u, 4u, {0xE5C14Eu, 0xE5C2CFu, 0xE5C3BDu, 0xE5D9F4u},
+    0xE78000u, {0xE78AFCu, 0xE78F9Cu, 0xE7AC39u, 0xE7AC50u, 0xE7BCE7u, 0xE7BCFEu, 0xE813DAu, 0xE81D87u, 0xE85E70u, 0u},
+    0x4846F0u, 0x4865A0u, 0x487090u, 0x48C8A0u, 0x4926C0u,
+    0x17CF9A0u, 0x1AC7050u, 0x1A9CDD0u,
+    0x1F1CD30u, 0x1F1CC60u, 0x1F1C1B0u,
+    0x1CFCED0u, 0x1CFCDF0u,
+    0x139E60, 0x233F80u,
+    0x139AE40u, 0x13DB330u, 0x18A9240u, 0x18A9310u, 0x18A9330u, 0x18A9E70u, 0x18A3F30u,
+    0x18CAC90u, 0x18D75B0u, 0x18D7A40u, 0x1939610u, 0x13D9380u, 0x13DA240u, 0x139AFF0u, 0x18A3D40u,
+    0x18A0260u, 0x18A3CD0u, 0x1D286B0u, 0x11366A0u, 0x5D90u,
+    0x4AB0u, 0x10CB0u, 0x15954u, 0x11210u,
+    0x122F0u, 0x153D0u, 0x154A0u, 0x1589Cu, 0x158A0u, 0x15958u, 0x7240u, 0x1028u, 0x1120u, 0x11E0u,
+    0x1460u, 0x1468u, 0x5E0u, 0xB8u, 0x1C0u, 0x420u,
+    0x48A2A0u, 0x5CAB60u,
+    0x1222D5Fu, 0xDFBC40u, 0x1222D67u, 0xDFE1E0u, 0x1224204u, 0xED55B0u,
+    0x1222F50u, 0xD68F20u, 0xD690ADu, 0x5D44E0u, 0x5D7769u, 0x5D2E20u, 0xD690F7u,
+    0x13A880, 0x13DCA70u, 0x1773830u, 0x48D990u,
+    0x39F0u, 0x160FAu, 0x161D8u, 0x48u, 0x30u,
+    0x9045B0u, 0x91DFF0u, 0x12C10B0u, 0x1AD6FE0u, 0xDB6000u,
+    0x1D169A0u, 0x1D28710u, 0x17B8u,
+    0x12269D2u, 0x1430B20u, 0x142A960u, 0x142A100u, 0x4B38u, 0x16488u, 0x26280u, 0x158B0u,
+    0x48A8C0u, 0x1759F60u,
+    0x175A5A0u, 0x175BBA0u, 0x175DD10u, 0x175E750u,
+    0x175F220u, 0x175F5E0u, 0x17622F0u, 0x1762840u, 0x17B3E90u,
+    0xCE1628u, 0xCBEE50u, 0x9068u, 0x90D0u,
+    0x106A0u, 0x10568u, 0x1295C60u, 0x1296980u, 0x128A160u, 0x1289480u,
+    0x15AA8u,
+    0x1316B4Eu, 0x1306B70u, 0x1307156u, 0x13072E7u, 0x1307689u,
+    0x130D431u, 0x139B980u, 0x13220F6u, 0x13E7740u, 0x1317260u, 0x1FB50u,
+    0xD54C80u, 0x1650u, 0x1750u, 0x1A50u, 0x1A7Cu, 0x11674u,
+    0xCB9810u, 0xCE5D97u, 0xCE634Du,
+    0x158u, 0x3238u, 0x9Cu, 0x88u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27427751 = {
@@ -684,6 +730,7 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
 
 const VehicleFrameworkBuildTable* select_vehicle_build(const char* exe_sha256) {
     if (!exe_sha256) return nullptr;
+    if (dt_vf::cstr_eq(exe_sha256, kBuild27489676Sha)) return &kBuild27489676;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27427751Sha)) return &kBuild27427751;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27397682Sha)) return &kBuild27397682;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27366926Sha)) return &kBuild27366926;
@@ -710,7 +757,7 @@ static_assert([] {
         return terrain_chunk_protected(build, metadata, 2u, 31u, 32u) == left_protected
             && terrain_chunk_protected(build, metadata, 2u, 32u, 32u) != left_protected;
     };
-    return check(kBuild27427751, true) && check(kBuild27397682, true) && check(kBuild27366926, true)
+    return check(kBuild27489676, true) && check(kBuild27427751, true) && check(kBuild27397682, true) && check(kBuild27366926, true)
         && check(kBuild27314317, true) && check(kBuild27290801, true) && check(kBuild27267753, true)
         && check(kBuild27184849, false) && check(kBuild27140130, false);
 }());
@@ -4954,25 +5001,6 @@ void preload_active_vehicles_assets() {
     }
 }
 
-void* load_file_from_dir(const char* base_dir, const char* rel_path, size_t* out_size) {
-    if (!base_dir || !base_dir[0] || !rel_path || !rel_path[0]) return nullptr;
-    if (!g_sdl_load_file_slot || !*g_sdl_load_file_slot) return nullptr;
-    g_asset_path_tmp[0] = '\0';
-    if (!cstr_append(g_asset_path_tmp, sizeof(g_asset_path_tmp), base_dir)) return nullptr;
-    if (!cstr_append(g_asset_path_tmp, sizeof(g_asset_path_tmp), "\\")) return nullptr;
-    for (size_t i = 0; rel_path[i]; ++i) {
-        char ch[2] = {(rel_path[i] == '/') ? '\\' : rel_path[i], '\0'};
-        if (!cstr_append(g_asset_path_tmp, sizeof(g_asset_path_tmp), ch)) return nullptr;
-    }
-    return (*g_sdl_load_file_slot)(g_asset_path_tmp, out_size);
-}
-
-void free_sdl_asset_file(void* ptr) {
-    if (ptr && g_sdl_free_slot && *g_sdl_free_slot) {
-        (*g_sdl_free_slot)(ptr);
-    }
-}
-
 float read_game_master_volume() {
     if (!g_get_settings) return dt_vf_audio::VehicleSfxMixer::kDefaultMasterVolume;
     const auto* settings = static_cast<const uint8_t*>(g_get_settings());
@@ -7676,14 +7704,18 @@ void load_pack_audio_toml(uint32_t bp_idx, const char* pack_dir) {
     const char* rel_toml = (bp.meta.audio_toml_rel[0] != '\0')
         ? bp.meta.audio_toml_rel
         : "assets/audio/vehicle_audio.toml";
+    // Read with Win32 I/O because svc_register_vehicle_pack runs during plugin bootstrap
+    // before dirttown.exe initializes SDL3 dynapi/CRT.
     size_t sz = 0u;
-    void* raw = load_file_from_dir(pack_dir, rel_toml, &sz);
+    void* raw = win32_read_file_from_dir(pack_dir, rel_toml, &sz,
+                                         g_asset_path_tmp, sizeof(g_asset_path_tmp),
+                                         g_main_wpath_tmp, sizeof(g_main_wpath_tmp) / sizeof(g_main_wpath_tmp[0]));
     if (!raw || sz == 0u) {
-        if (raw) free_sdl_asset_file(raw);
+        if (raw) win32_free_asset_file(raw, nullptr);
         return;
     }
     const bool ok = dt_vf::parse_pack_audio_toml(static_cast<const char*>(raw), sz, g_pack_audio_scratch);
-    free_sdl_asset_file(raw);
+    win32_free_asset_file(raw, nullptr);
     if (!ok) return;
 
     auto& bank_info = g_bp_engine_banks[bp_idx];
@@ -8134,7 +8166,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
     g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
+        g_build == &kBuild27489676 || g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
         g_build == &kBuild27314317 || g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(g_build->ui_same_line));
     g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(g_build->ui_cursor));
@@ -8410,7 +8442,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     if (api->log) {
         api->log(DT_LOG_INFO, kLogTag,
-                 "Dirt Town Vehicle Framework v0.2.6 initialized (Jolt Dynamic Chassis, Embedded 48 kHz Engine+SFX Mixer, Multi-Roller Tracks, 16p MP)");
+                 "Dirt Town Vehicle Framework v0.2.7 initialized (Jolt Dynamic Chassis, Embedded 48 kHz Engine+SFX Mixer, Multi-Roller Tracks, 16p MP)");
     }
     return DT_MOD_OK;
 }

@@ -51,8 +51,10 @@ int32_t DisableThreadLibraryCalls(void*) { std::abort(); }
 
 namespace {
 alignas(16) uint8_t manager[0xF000]{};
-alignas(16) uint8_t voices[2 * 0x1B20]{};
+alignas(16) uint8_t voices[44 * 0x1B20]{};
 uint8_t* matched;
+uint8_t* matched2;
+float stock2;
 struct StockLayout {
     size_t mute, lock, vector, stride, cab, left, right, rpm, target, load, starter, idle, resonance;
 };
@@ -71,7 +73,8 @@ void capture(uint32_t level, const char* tag, const char* message) {
     ++loss_count;
     last_loss = line;
     assert(line.find("0x") == std::string::npos);
-    assert(line.find("hauler") == std::string::npos && line.find("dozer") == std::string::npos);
+    assert(line.find("hauler") == std::string::npos && line.find("dozer") == std::string::npos
+           && line.find("truck") == std::string::npos && line.find("hooklift") == std::string::npos);
 }
 
 template<class T>
@@ -104,6 +107,10 @@ float WIN_ABI mix_block(void* audio, int frames) {
         assert(hook_sample_engine(audio, voices) == 1.f);
         stock = hook_sample_engine(audio, matched);
         assert(field<float>(matched, layout.resonance) == stock && field<float>(matched, layout.resonance + 4) == stock);
+        if (matched2) {
+            stock2 = hook_sample_engine(audio, matched2);
+            assert(field<float>(matched2, layout.resonance) == stock2 && field<float>(matched2, layout.resonance + 4) == stock2);
+        }
     }
     return 0.75f;
 }
@@ -127,6 +134,7 @@ void exercise_stock_bridge(int build, const char* machine) {
     else
         layout = {0x1A98, 0x1AB8, 0x1B40, 0x1AE0, 0xEF0C, 0x40, 0x4C, 0x54, 0x58, 0x60, 0xD0, 0x270, 0x19FC};
     matched = voices + layout.stride;
+    matched2 = nullptr;
     field<uint8_t*>(manager, layout.vector) = voices;
     field<uint8_t*>(manager, layout.vector + 8) = voices + 2 * layout.stride;
     field<int32_t>(manager, layout.cab + 4) = 1;
@@ -135,7 +143,9 @@ void exercise_stock_bridge(int build, const char* machine) {
     field<const char*>(matched, 0x10) = machine;
     field<size_t>(matched, 0x18) = std::strlen(machine);
     field<float>(matched, layout.left) = field<float>(matched, layout.right) = 0.6f;
-    const float idle = std::strcmp(machine, "dozer") == 0 ? 732.f : 680.f;
+    const float idle = std::strcmp(machine, "dozer") == 0 ? 732.f
+                     : std::strcmp(machine, "truck") == 0 ? 700.f
+                     : std::strcmp(machine, "hooklift") == 0 ? 600.f : 680.f;
     field<float>(matched, layout.idle) = idle;
     field<float>(matched, layout.rpm) = field<float>(matched, layout.target) = 250.f;
     g_pool.settings.master_gain = 1.f;
@@ -155,8 +165,9 @@ void exercise_stock_bridge(int build, const char* machine) {
     tick();
     assert(stock == 1.f && g_stock_snapshot.running == 0 && g_stock_snapshot.max_rpm == 250);
     const auto job = g_pool.pop_next_bank_request();
-    const std::string bank = std::string(machine) + "_diesel";
-    assert(job == g_pool.find_profile_index(bank.c_str()) && job >= 0);
+    const char* bank = dt_eng_mod::match_stock_machine_profile(machine);
+    assert(bank != nullptr);
+    assert(job == g_pool.find_profile_index(bank) && job >= 0);
     process_single_bank_request(job);
     assert(g_owned_alloc_count == 17 + 5);
     field<float>(matched, layout.starter) = 1.f;
@@ -284,6 +295,145 @@ void exercise_stock_bridge(int build, const char* machine) {
     assert(last_loss.find("rpm_max=92") != std::string::npos);
     release_owned_allocs();
 }
+
+// Verify cold-start -> starter disengage -> idle in Replace mode for stock Pickup Truck ("truck" -> truck_v8)
+// and Hooklift ("hooklift" -> hauler_diesel) placed past index 31 behind walkers/trailers/parked machines.
+void exercise_stock_trucks_crowded_world(int build) {
+    clear_stock_mirror_slots();
+    g_pool.init_builtin_profiles();
+    g_pool.settings.stock_mode = DT_ENG_STOCK_REPLACE;
+    g_pool.settings.master_gain = 1.f;
+    publish_stock_mode();
+    g_stock_readiness.clear_all();
+    g_mix_atten.reset();
+    g_output_health.reset();
+    g_output_health.on_stream_opened();
+    g_replace_loss = {};
+    g_stock_snapshot = {};
+    loss_count = 0;
+    last_loss.clear();
+    queued = 0;
+    queue_error = false;
+    std::memset(manager, 0, sizeof(manager));
+    std::memset(voices, 0, sizeof(voices));
+
+    if (build >= 27290801)
+        layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B20, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A3C};
+    else if (build == 27267753)
+        layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B00, 0xEFCC, 0x54, 0x60, 0x68, 0x6C, 0x74, 0xE4, 0x298, 0x1A1C};
+    else
+        layout = {0x1A98, 0x1AB8, 0x1B40, 0x1AE0, 0xEF0C, 0x40, 0x4C, 0x54, 0x58, 0x60, 0xD0, 0x270, 0x19FC};
+
+    constexpr size_t kTotal = 42u;
+    constexpr size_t kTruckIdx = 40u;
+    constexpr size_t kHookliftIdx = 41u;
+    // Populate slots 0..35 with unmatched walkers/trailers and 36..39 with parked OFF dozers.
+    for (size_t i = 0; i < 36u; ++i) {
+        uint8_t* v = voices + i * layout.stride;
+        field<void*>(v, 0) = v;
+        field<void*>(v, 0x30) = (i < 16u) ? nullptr : v;
+        const char* nm = (i < 16u) ? "walker" : "tipping_trailer";
+        field<const char*>(v, 0x10) = nm;
+        field<size_t>(v, 0x18) = std::strlen(nm);
+    }
+    for (size_t i = 36u; i < 40u; ++i) {
+        uint8_t* v = voices + i * layout.stride;
+        field<void*>(v, 0) = v;
+        field<void*>(v, 0x30) = v;
+        field<const char*>(v, 0x10) = "dozer";
+        field<size_t>(v, 0x18) = 5u;
+        field<float>(v, layout.idle) = 800.f;
+    }
+
+    matched = voices + kTruckIdx * layout.stride;
+    matched2 = voices + kHookliftIdx * layout.stride;
+    field<void*>(matched, 0) = matched;
+    field<void*>(matched, 0x30) = matched;
+    field<const char*>(matched, 0x10) = "truck";
+    field<size_t>(matched, 0x18) = 5u;
+    field<float>(matched, layout.idle) = 700.f;
+    field<float>(matched, layout.left) = field<float>(matched, layout.right) = 0.65f;
+
+    field<void*>(matched2, 0) = matched2;
+    field<void*>(matched2, 0x30) = matched2;
+    field<const char*>(matched2, 0x10) = "hooklift";
+    field<size_t>(matched2, 0x18) = 8u;
+    field<float>(matched2, layout.idle) = 600.f;
+    field<float>(matched2, layout.left) = field<float>(matched2, layout.right) = 0.55f;
+
+    field<uint8_t*>(manager, layout.vector) = voices;
+    field<uint8_t*>(manager, layout.vector + 8) = voices + kTotal * layout.stride;
+    manager[layout.cab] = 1;
+    field<int32_t>(manager, layout.cab + 4) = static_cast<int32_t>(kTruckIdx);
+
+    // Preload truck_v8 and hauler_diesel banks to verify cold-start start_shot triggers cleanly.
+    const int32_t truck_idx = g_pool.find_profile_index("truck_v8");
+    const int32_t hauler_idx = g_pool.find_profile_index("hauler_diesel");
+    assert(truck_idx >= 0 && hauler_idx >= 0);
+    g_pool.request_profile_bank_load(static_cast<uint32_t>(truck_idx));
+    g_pool.request_profile_bank_load(static_cast<uint32_t>(hauler_idx));
+    while (true) {
+        const int32_t job = g_pool.pop_next_bank_request();
+        if (job < 0) break;
+        process_single_bank_request(job);
+    }
+    assert(g_pool.profile_bank_is_ready(static_cast<uint32_t>(truck_idx)));
+    assert(g_pool.profile_bank_is_ready(static_cast<uint32_t>(hauler_idx)));
+
+    // Cold off tick: neither truck nor hooklift holds a mirror yet.
+    tick();
+    assert(stock == 1.f && stock2 == 1.f && g_stock_snapshot.running == 0);
+    assert(g_pool.count_in_use_voices() == 0u);
+
+    // Cold start from 0 RPM: starter engages -> start_shot MUST fire on newly acquired mirror!
+    field<float>(matched, layout.starter) = 1.f;
+    field<float>(matched2, layout.starter) = 1.f;
+    for (int frame = 0; frame < 160; ++frame) {
+        if (frame == 12) {
+            field<float>(matched, layout.starter) = 0.f;
+            field<float>(matched, layout.target) = 700.f;
+            field<float>(matched2, layout.starter) = 0.f;
+            field<float>(matched2, layout.target) = 600.f;
+        }
+        if (frame == 15) {
+            field<float>(matched, layout.rpm) = 700.f;
+            field<float>(matched2, layout.rpm) = 600.f;
+        }
+        tick();
+        if (frame == 0) {
+            assert(g_pool.count_in_use_voices() == 2u);
+            assert(g_pool.voices[0].mixer.start_shot.active);
+            assert(g_pool.voices[1].mixer.start_shot.active);
+        }
+        assert(!g_pool.voices[0].mixer.stop_shot.active);
+        assert(!g_pool.voices[1].mixer.stop_shot.active);
+        if (frame > 5) {
+            assert(g_stock_snapshot.stock_voices == kTotal);
+            assert(g_stock_snapshot.running == 2u);
+            assert(g_stock_snapshot.in_cab == 1u);
+            assert(stock == 0.f && stock2 == 0.f && nonzero > 0);
+            assert(loss_count == 0u);
+        }
+    }
+
+    // Rev truck under throttle then return to idle.
+    field<float>(matched, layout.load) = 0.85f;
+    field<float>(matched, layout.rpm) = field<float>(matched, layout.target) = 3200.f;
+    for (int i = 0; i < 30; ++i) {
+        tick();
+        assert(stock == 0.f && stock2 == 0.f && nonzero > 0 && loss_count == 0u);
+    }
+    field<float>(matched, layout.load) = 0.f;
+    field<float>(matched, layout.rpm) = field<float>(matched, layout.target) = 700.f;
+    for (int i = 0; i < 30; ++i) {
+        tick();
+        assert(stock == 0.f && stock2 == 0.f && nonzero > 0 && loss_count == 0u);
+    }
+
+    matched2 = nullptr;
+    clear_stock_mirror_slots();
+    release_owned_allocs();
+}
 }
 
 int main(int argc, char** argv) {
@@ -304,6 +454,7 @@ int main(int argc, char** argv) {
     assert(dt_mod_init(&api) == DT_MOD_OK && calls == 7 && thunks == 2);
     assert(g_pool.settings.stock_mode == DT_ENG_STOCK_REPLACE);
     const auto build = std::atoi(argv[1]);
+    if (build == 27489676) assert(g_build == &kBuild27489676);
     if (build == 27427751) assert(g_build == &kBuild27427751);
     if (build == 27397682) assert(g_build == &kBuild27397682);
     if (build == 27366926) assert(g_build == &kBuild27366926);
@@ -313,4 +464,7 @@ int main(int argc, char** argv) {
     if (build == 27184849) assert(g_build == &kBuild27184849);
     if (build == 27140130) assert(g_build == &kBuild27140130);
     exercise_stock_bridge(build, argv[3]);
+    if (std::strcmp(argv[3], "hauler") == 0) {
+        exercise_stock_trucks_crowded_world(build);
+    }
 }

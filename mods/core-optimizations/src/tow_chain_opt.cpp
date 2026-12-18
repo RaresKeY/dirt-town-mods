@@ -7,8 +7,15 @@
 
 extern "C" {
 
-/* Zero-initialized 1,184,320-byte .bss runtime state (0 raw bytes on disk). */
-alignas(64) dt_chain::ChainRuntimeState dt_chain_state;
+#ifdef DT_CHAIN_FREESTANDING
+__declspec(dllimport) void* __stdcall VirtualAlloc(void* addr, size_t size, uint32_t alloc_type, uint32_t protect);
+
+/* Heap-allocated 1,184,320-byte Gen-1 runtime state (allocated via VirtualAlloc in Gen-1 Apply). */
+dt_chain::ChainRuntimeState* dt_chain_state_ptr = nullptr;
+#else
+alignas(64) static dt_chain::ChainRuntimeState g_host_chain_state{};
+dt_chain::ChainRuntimeState* dt_chain_state_ptr = &g_host_chain_state;
+#endif
 
 /* Resolved game function pointers consumed by chain_hooks.S. */
 void* dt_ptr_dt_chain_alloc = nullptr;
@@ -120,6 +127,33 @@ constexpr TowBuildTable kBuild27267753 = {
     0x12DB0F5u, 0x1ACB320u,
     0x12DE2D2u, 0x12B5270u,
     0x12DB183u, 0x1B55130u,
+};
+
+constexpr TowBuildTable kBuild27489676 = {
+    27489676u, 1u,
+    0x1CFCE40u, 0x1CFCDE0u,
+    // Gen-1 unused on Staging 27489676
+    0u, 0u, 0u,
+    {}, {}, {},
+    {0u}, {0u},
+    0u, 0u,
+    {},
+    0u, 0u,
+    {0u, 0u, 0u},
+    {0u, 0u, 0u},
+    {0u, 0u, 0u, 0u},
+    0u, 0u, 0u,
+    {0u, 0u},
+    0u, 0u,
+    {0u, 0u},
+    {0u, 0u},
+    0u,
+    // Gen-2 verified Staging 27489676 call sites
+    0x1444ECBu, 0x143F3B0u,
+    {0x144611Au, 0x14464CAu}, 0x143EA40u,
+    0x1468A35u, 0x1C6E020u,
+    0x146BC12u, 0x14421B0u,
+    0x1468AC3u, 0x1CFCDF0u,
 };
 
 constexpr TowBuildTable kBuild27427751 = {
@@ -454,6 +488,15 @@ uint32_t configure_tow_hooks(const DtHostApi* api, const TowBuildTable* tbl, Tow
 
     const uint32_t d = tbl->tow_delta;
     if (pass == TowPass::Apply) {
+#ifdef DT_CHAIN_FREESTANDING
+        if (!dt_chain_state_ptr) {
+            dt_chain_state_ptr = static_cast<dt_chain::ChainRuntimeState*>(
+                VirtualAlloc(nullptr, sizeof(dt_chain::ChainRuntimeState), 0x3000u, 0x04u)
+            );
+            if (!dt_chain_state_ptr)
+                return DT_MOD_ERR_LIMIT_REACHED;
+        }
+#endif
         dt_chain_state.line_tail_delta = tbl->line_tail_delta;
 
         dt_ptr_dt_chain_alloc = api->resolve_rva(tbl->chain_alloc);
@@ -558,6 +601,7 @@ uint32_t init_tow_chain_opt(
         case GameBuild::Build27267753: tbl = &kBuild27267753; break;
         case GameBuild::Build27314317: tbl = &kBuild27314317; break;
         case GameBuild::Build27366926: tbl = &kBuild27366926; break;
+        case GameBuild::Build27489676: tbl = &kBuild27489676; break;
         case GameBuild::Build27427751: tbl = &kBuild27427751; break;
         case GameBuild::Build27397682: tbl = &kBuild27397682; break;
         case GameBuild::Build27290801: tbl = &kBuild27290801; break;

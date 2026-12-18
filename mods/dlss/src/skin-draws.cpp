@@ -192,12 +192,15 @@ bool changes_pose(const SkinDraw& current, const float* current_bones,
 DT_HIDDEN bool dt_skin_pending = false;
 
 extern "C" {
-extern DT_HIDDEN SkinHistory dt_skin_history;
+extern DT_HIDDEN SkinHistory* dt_skin_history_ptr;
 extern DT_HIDDEN SkinStats dt_skin_stats;
+DT_HIDDEN size_t dt_skin_history_bytes() { return sizeof(SkinHistory); }
 }
 
 void begin_skin_capture(const void* scene, void* command, void* renderer, uint64_t sequence) {
-    auto& skin = dt_skin_history;
+    if (!dt_skin_history_ptr)
+        return;
+    auto& skin = *dt_skin_history_ptr;
     if (skin.frames[skin.current].sequence != sequence) {
         skin.current ^= 1;
         skin.frames[skin.current].sequence = sequence;
@@ -220,15 +223,17 @@ void begin_skin_capture(const void* scene, void* command, void* renderer, uint64
 }
 
 void end_skin_capture() {
-    dt_skin_history.command = nullptr;
-    dt_skin_history.record = nullptr;
+    if (dt_skin_history_ptr) {
+        dt_skin_history_ptr->command = nullptr;
+        dt_skin_history_ptr->record = nullptr;
+    }
     dt_skin_pending = false;
 }
 
 extern "C" GAME_ABI void dt_track_skin_uniform(void* command, uint32_t slot, const float* values,
                                                 uint32_t size, const unsigned char* record) {
-    if (!upscaler_disabled() && on_rigid_render_thread()) {
-        auto& skin = dt_skin_history;
+    if (dt_skin_history_ptr && !upscaler_disabled() && on_rigid_render_thread()) {
+        auto& skin = *dt_skin_history_ptr;
         if (skin.command == command) {
             if (slot == 0 && size == 240) {
                 skin.record = record;
@@ -246,7 +251,11 @@ extern "C" GAME_ABI void dt_track_skin_uniform(void* command, uint32_t slot, con
 void capture_skin_draw(void* pipeline, const BufferBinding& vertex, const BufferBinding& index,
                        uint32_t index_size, uint32_t count, uint32_t instances, uint32_t first,
                        int32_t base_vertex, uint32_t first_instance, bool indexed) {
-    auto& skin = dt_skin_history;
+    if (!dt_skin_history_ptr) {
+        dt_skin_pending = false;
+        return;
+    }
+    auto& skin = *dt_skin_history_ptr;
     const auto* record = skin.record;
     skin.record = nullptr;
     dt_skin_pending = false;
@@ -304,7 +313,9 @@ void capture_skin_draw(void* pipeline, const BufferBinding& vertex, const Buffer
 }
 
 void finish_skin_frame(void* command, void* motion, void* depth, const float* previous_jitter) {
-    auto& skin = dt_skin_history;
+    if (!dt_skin_history_ptr)
+        return;
+    auto& skin = *dt_skin_history_ptr;
     const auto& current = skin.frames[skin.current];
     auto& previous = skin.frames[skin.current ^ 1];
     const auto& camera = dt_view_history;
@@ -390,7 +401,9 @@ void publish_skin_frame(uint64_t sequence) {
 }
 
 void clear_skin_device(void* device) {
-    auto& skin = dt_skin_history;
+    if (!dt_skin_history_ptr)
+        return;
+    auto& skin = *dt_skin_history_ptr;
     if (skin.pipeline_device == device) {
         if (skin.replay_pipeline)
             dt_release_graphics_pipeline(device, skin.replay_pipeline);

@@ -2,7 +2,8 @@
 
 ## Status & Scope
 
-- **Version**: `0.7.2`
+- **Version**: `0.7.3`
+- Staging 3 [27489676](../loader/stock-files-27489676.sha256) uses game commit `6b14b4017d86`. Full verification checks 139 files. The runtime and all native plugins have build-specific profiles and standard Win64 PE metadata.
 - Staging 3 [27427751](../loader/stock-files-27427751.sha256) uses game commit `a6b08be93651`. Full verification checks 139 files. The runtime and all 19 downloadable native plugins have build-specific profiles.
 - Staging 3 [27397682](../loader/stock-files-27397682.sha256) uses game commit `2d4db417ddf2`. Full verification checks 139 files. The runtime and all 17 bundled native plugins have build-specific profiles.
 - Public [27366926](../loader/stock-files-27366926.sha256) uses game commit `25c710534b58`. The loader verifies 139 stock files. The runtime and all 17 bundled native plugins have build-specific profiles.
@@ -127,7 +128,7 @@ Runtime initialization and mod discovery are checked in the game logs.
 
 ### 5. Non-Destructive Multi-Kind Deployment, Namespace Isolation & Clean Uninstall
 - Acquires a non-blocking exclusive lock (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX) under `<data_dir>/loader.lock`.
-- Selects the stock depot manifest by the SHA-256 of `dirttown.exe` before deploying on a known build. Deployment verifies the executable, shaders, and core runtime binaries. A modified `data.pack` produces a compatibility notice. The optional `--skip-depot-verify` checks only `dirttown.exe`. Each enabled native package must separately support the executable digest. The cross-platform loader, all-in-one bundle, and Windows portable loader include every registered depot manifest.
+- Selects the stock depot manifest by the SHA-256 of `dirttown.exe` before deploying on a known build. Deployment strictly verifies `dirttown.exe`, `shaders/*.dxil`, `steam_api64.dll`, and the presence of `data.pack` (failing with Steam file-verification guidance when any runtime file is missing or altered). A modified regular `data.pack` produces a compatibility notice. Missing or altered non-runtime documentation files listed in the manifest (`THIRD-PARTY-LICENSES.md`) log a non-fatal warning instead of blocking deployment or save-set verification (symlinks remain rejected, and manifest entries stay protected against mod overwrites). The optional `--skip-depot-verify` checks only `dirttown.exe`. Each enabled native package must separately support the executable digest. The cross-platform loader, all-in-one bundle, and Windows portable loader include every registered depot manifest.
 - **Incremental no-op deployment & racily-clean cache guard (`full_verify=False` default)**:
   - `deploy_to_steam()` records persistent stat fingerprints inside `<game_dir>/.dt-mod-state.json` (schema v3: `stock_fingerprints`, `provider_fingerprints`, `deployed_fingerprints`) so repeated applies skip redundant hashing, `.dxilpatch` reconstruction, and multi-megabyte disk rewrites while preserving existing output mtimes:
     * **Verified providers** (`provider_fingerprints`): skips re-reading and rewriting unchanged vendor libraries (e.g. 56.2 MiB `nvngx_dlss.dll`) when `(src_path, src_size, src_mtime_ns, src_ino, expected_sha256, dst_size, dst_mtime_ns, dst_ino)` matches live `os.stat()` (or when reusing an unchanged verified in-place destination).

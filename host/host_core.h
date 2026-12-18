@@ -36,13 +36,14 @@ constexpr size_t kConfigCapacity = 65536;
 constexpr size_t kMaxTxWrites = 256;
 constexpr size_t kMaxTxChainUpdates = 128;
 
-#define DT_HOST_VERSION "0.7.2"
+#define DT_HOST_VERSION "0.7.3"
 constexpr char kHostVersion[] = DT_HOST_VERSION;
 constexpr char kIngameChoiceHeader[] = "# Base SHA-256: ";
 constexpr int32_t kVkF6 = 0x75;
 constexpr int32_t kVkF7 = 0x76;
 constexpr int32_t kVkF8 = 0x77;
 
+constexpr char kStockBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kStockBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kStockBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kStockBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
@@ -1365,6 +1366,8 @@ inline bool format_plugin_dll_path(
 inline const char* resolve_known_build_id(const char* exe_sha256) {
     if (!exe_sha256 || !exe_sha256[0])
         return "unknown";
+    if (cstr_eq(exe_sha256, kStockBuild27489676Sha))
+        return "27489676";
     if (cstr_eq(exe_sha256, kStockBuild27427751Sha))
         return "27427751";
     if (cstr_eq(exe_sha256, kStockBuild27397682Sha))
@@ -1415,7 +1418,7 @@ inline uint32_t translate_ui_render_call(
 
 inline bool is_known_build_id(const char* build_id) {
     return build_id != nullptr
-        && (cstr_eq(build_id, "27427751") || cstr_eq(build_id, "27397682") || cstr_eq(build_id, "27366926") || cstr_eq(build_id, "27314317") || cstr_eq(build_id, "27290801")
+        && (cstr_eq(build_id, "27489676") || cstr_eq(build_id, "27427751") || cstr_eq(build_id, "27397682") || cstr_eq(build_id, "27366926") || cstr_eq(build_id, "27314317") || cstr_eq(build_id, "27290801")
             || cstr_eq(build_id, "27267753")
             || cstr_eq(build_id, "27184849")
             || cstr_eq(build_id, "27140130"));
@@ -1423,7 +1426,7 @@ inline bool is_known_build_id(const char* build_id) {
 
 /* The newer title screen also has a stock Mods button for official packages. */
 inline const char* title_mods_button_label(const char* build_id) {
-    return (build_id && (cstr_eq(build_id, "27427751") || cstr_eq(build_id, "27397682") || cstr_eq(build_id, "27366926") || cstr_eq(build_id, "27314317") || cstr_eq(build_id, "27290801") || cstr_eq(build_id, "27267753")))
+    return (build_id && (cstr_eq(build_id, "27489676") || cstr_eq(build_id, "27427751") || cstr_eq(build_id, "27397682") || cstr_eq(build_id, "27366926") || cstr_eq(build_id, "27314317") || cstr_eq(build_id, "27290801") || cstr_eq(build_id, "27267753")))
         ? "UNIVERSAL MODS" : "MODS";
 }
 
@@ -1467,7 +1470,7 @@ constexpr AvatarCrashDll kAvatarCrashDlls[] = {
 };
 
 inline bool uses_expanded_avatar(const char* exe_sha) {
-    return exe_sha && (cstr_eq(exe_sha, kStockBuild27427751Sha) || cstr_eq(exe_sha, kStockBuild27397682Sha) || cstr_eq(exe_sha, kStockBuild27366926Sha) || cstr_eq(exe_sha, kStockBuild27314317Sha) || cstr_eq(exe_sha, kStockBuild27290801Sha) || cstr_eq(exe_sha, kStockBuild27267753Sha));
+    return exe_sha && (cstr_eq(exe_sha, kStockBuild27489676Sha) || cstr_eq(exe_sha, kStockBuild27427751Sha) || cstr_eq(exe_sha, kStockBuild27397682Sha) || cstr_eq(exe_sha, kStockBuild27366926Sha) || cstr_eq(exe_sha, kStockBuild27314317Sha) || cstr_eq(exe_sha, kStockBuild27290801Sha) || cstr_eq(exe_sha, kStockBuild27267753Sha));
 }
 
 inline const char* avatar_crash_digest(uint32_t size) {
@@ -4647,6 +4650,34 @@ inline size_t patch_pe64_iat_for_vfs(
         }
     }
     return patched;
+}
+
+inline bool should_show_missing_provider_graphics_row(const char* plugin_id) {
+    return plugin_id && (cstr_eq_ci(plugin_id, "dlss") || cstr_eq_ci(plugin_id, "fsr"));
+}
+
+inline void format_missing_provider_mod_settings_notice(const DiscoveredPlugin& p, char* out, size_t cap) {
+    if (!out || !cap)
+        return;
+    out[0] = '\0';
+    const char* prov = p.skip_detail[0] ? p.skip_detail : "required DLL";
+    cstr_copy(out, cap, "Missing ");
+    cstr_append(out, cap, prov);
+    cstr_append(out, cap, " - place beside dirttown.exe or in ");
+    cstr_append(out, cap, plugin_root_dirname(p.root));
+    cstr_append(out, cap, "/");
+    cstr_append(out, cap, p.id[0] ? p.id : "mod");
+    cstr_append(out, cap, "/ and restart.");
+}
+
+inline void format_missing_provider_graphics_hint(const DiscoveredPlugin& p, char* out, size_t cap) {
+    if (!out || !cap)
+        return;
+    out[0] = '\0';
+    const char* prov = p.skip_detail[0] ? p.skip_detail : "provider DLL";
+    cstr_copy(out, cap, "Missing ");
+    cstr_append(out, cap, prov);
+    cstr_append(out, cap, " (place beside dirttown.exe or in mod folder)");
 }
 
 } // namespace dt_host

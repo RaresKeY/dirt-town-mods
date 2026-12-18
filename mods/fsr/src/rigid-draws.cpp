@@ -80,7 +80,6 @@ struct Candidate {
 
 struct DrawHistory {
     RigidDrawStats stats;
-    uintptr_t render_thread;
     RenderPass bound;
     uint64_t last_sequence;
     unsigned frame_index;
@@ -97,9 +96,6 @@ struct DrawHistory {
     DrawFrame frames[2];
 };
 static_assert(sizeof(DrawHistory) <= 2 * 1024 * 1024);
-static_assert(offsetof(DrawHistory, render_thread) == 64);
-
-alignas(64) dt_mv::CustomRigidQueue g_custom_rigid{};
 
 bool on_render_thread(uintptr_t expected) {
     uintptr_t current;
@@ -264,8 +260,12 @@ void assign_group_segment(DrawHistory& history, uintptr_t address, uint16_t grou
 } // namespace
 
 extern "C" {
-extern DT_HIDDEN DrawHistory dt_rigid_history;
+extern DT_HIDDEN uintptr_t dt_rigid_render_thread;
+extern DT_HIDDEN DrawHistory* dt_rigid_history_ptr;
+extern DT_HIDDEN dt_mv::CustomRigidQueue* dt_custom_rigid_ptr;
 extern DT_HIDDEN TowRanges dt_tow_ranges;
+DT_HIDDEN size_t dt_rigid_history_bytes() { return sizeof(DrawHistory); }
+DT_HIDDEN size_t dt_custom_rigid_bytes() { return sizeof(dt_mv::CustomRigidQueue); }
 using StockMeshDrawFn = void (GAME_ABI *)(void*, void*, void*, const void*, uint64_t, uint64_t, uint64_t,
                                           uint64_t, uint64_t, uint64_t);
 GAME_ABI void dt_stock_mesh_draw_site0(void*, void*, void*, const void*, uint64_t, uint64_t, uint64_t,
@@ -275,30 +275,36 @@ GAME_ABI void dt_stock_mesh_draw_site1(void*, void*, void*, const void*, uint64_
 
 GAME_ABI void* dt_track_render(void* command, const void* target, uint32_t count, const DepthTarget* depth) {
     void* pass = dt_stock_begin_render(command, target, count, depth);
-    if (on_render_thread(dt_rigid_history.render_thread))
-        dt_rigid_history.bound = {command, pass, depth ? depth->texture : nullptr, nullptr, {}, {}, 0};
+    if (dt_rigid_history_ptr && on_render_thread(dt_rigid_render_thread))
+        dt_rigid_history_ptr->bound = {command, pass, depth ? depth->texture : nullptr, nullptr, {}, {}, 0};
     return pass;
 }
 
 GAME_ABI void dt_track_pipeline(void* pass, void* pipeline) {
-    auto& bound = dt_rigid_history.bound;
-    if (on_render_thread(dt_rigid_history.render_thread) && pass == bound.pass)
-        bound.pipeline = pipeline;
+    if (dt_rigid_history_ptr) {
+        auto& bound = dt_rigid_history_ptr->bound;
+        if (on_render_thread(dt_rigid_render_thread) && pass == bound.pass)
+            bound.pipeline = pipeline;
+    }
     dt_stock_bind_graphics(pass, pipeline);
 }
 
 GAME_ABI void dt_track_vertices(void* pass, uint32_t first, const BufferBinding* bindings, uint32_t count) {
-    auto& bound = dt_rigid_history.bound;
-    if (on_render_thread(dt_rigid_history.render_thread) && pass == bound.pass && first == 0 && count)
-        bound.vertex = bindings[0];
+    if (dt_rigid_history_ptr) {
+        auto& bound = dt_rigid_history_ptr->bound;
+        if (on_render_thread(dt_rigid_render_thread) && pass == bound.pass && first == 0 && count)
+            bound.vertex = bindings[0];
+    }
     dt_stock_bind_vertex(pass, first, bindings, count);
 }
 
 GAME_ABI void dt_track_indices(void* pass, const BufferBinding* binding, uint32_t size) {
-    auto& bound = dt_rigid_history.bound;
-    if (on_render_thread(dt_rigid_history.render_thread) && pass == bound.pass) {
-        bound.index = *binding;
-        bound.index_size = size;
+    if (dt_rigid_history_ptr) {
+        auto& bound = dt_rigid_history_ptr->bound;
+        if (on_render_thread(dt_rigid_render_thread) && pass == bound.pass) {
+            bound.index = *binding;
+            bound.index_size = size;
+        }
     }
     dt_stock_bind_index(pass, binding, size);
 }
@@ -306,11 +312,11 @@ GAME_ABI void dt_track_indices(void* pass, const BufferBinding* binding, uint32_
 static void track_mesh_impl(void* renderer, void* command, void* pass, const void* scene,
                             uint64_t view, uint64_t origin, uint64_t draw_flags, uint64_t flags,
                             uint64_t statistics, uint64_t extra, StockMeshDrawFn next_mesh_draw) {
-    auto& history = dt_rigid_history;
-    if (upscaler_disabled() || !on_render_thread(history.render_thread)) {
+    if (!dt_rigid_history_ptr || upscaler_disabled() || !on_render_thread(dt_rigid_render_thread)) {
         next_mesh_draw(renderer, command, pass, scene, view, origin, draw_flags, flags, statistics, extra);
         return;
     }
+    auto& history = *dt_rigid_history_ptr;
     const auto* render = static_cast<const unsigned char*>(renderer);
     const size_t rd = dt_off_renderer_tail;
     const bool main_depth = pass == history.bound.pass && command == history.bound.command
@@ -385,11 +391,11 @@ GAME_ABI void dt_track_mesh_site1(void* renderer, void* command, void* pass, con
 // stubs put the owning draw record in the fifth Windows x64 argument.
 GAME_ABI void dt_track_mesh_uniform(void* command, uint32_t slot, const float* values, uint32_t size,
                                     const unsigned char* record) {
-    auto& history = dt_rigid_history;
-    if (upscaler_disabled() || !on_render_thread(history.render_thread)) {
+    if (!dt_rigid_history_ptr || upscaler_disabled() || !on_render_thread(dt_rigid_render_thread)) {
         dt_stock_vertex_uniform(command, slot, values, size);
         return;
     }
+    auto& history = *dt_rigid_history_ptr;
     auto& candidate = history.candidate;
     candidate.ready = false;
     const auto address = reinterpret_cast<uintptr_t>(record);
@@ -433,9 +439,11 @@ GAME_ABI void dt_track_mesh_uniform(void* command, uint32_t slot, const float* v
 
 static void track_draw(void* pass, uint32_t count, uint32_t instances, uint32_t first,
                         int32_t base_vertex, uint32_t first_instance, bool indexed) {
-    auto& history = dt_rigid_history;
+    if (!dt_rigid_history_ptr)
+        return;
+    auto& history = *dt_rigid_history_ptr;
     auto& candidate = history.candidate;
-    if (on_render_thread(history.render_thread) && history.mesh_pass && pass == history.mesh_pass) {
+    if (on_render_thread(dt_rigid_render_thread) && history.mesh_pass && pass == history.mesh_pass) {
         ++history.stats.draw_calls;
 #ifdef DT_REPLAY_SKIN
         if (dt_skin_pending) {
@@ -486,14 +494,14 @@ static void track_draw(void* pass, uint32_t count, uint32_t instances, uint32_t 
 
 GAME_ABI void dt_track_indexed(void* pass, uint32_t count, uint32_t instances, uint32_t first,
                                int32_t base_vertex, uint32_t first_instance) {
-    if (dt_rigid_history.mesh_pass && pass == dt_rigid_history.mesh_pass && !upscaler_disabled())
+    if (dt_rigid_history_ptr && dt_rigid_history_ptr->mesh_pass && pass == dt_rigid_history_ptr->mesh_pass && !upscaler_disabled())
         track_draw(pass, count, instances, first, base_vertex, first_instance, true);
     dt_stock_draw_indexed(pass, count, instances, first, base_vertex, first_instance);
 }
 
 GAME_ABI void dt_track_primitives(void* pass, uint32_t count, uint32_t instances,
                                   uint32_t first, uint32_t first_instance) {
-    if (dt_rigid_history.mesh_pass && pass == dt_rigid_history.mesh_pass && !upscaler_disabled())
+    if (dt_rigid_history_ptr && dt_rigid_history_ptr->mesh_pass && pass == dt_rigid_history_ptr->mesh_pass && !upscaler_disabled())
         track_draw(pass, count, instances, first, 0, first_instance, false);
     dt_stock_draw_primitives(pass, count, instances, first, first_instance);
 }
@@ -514,11 +522,11 @@ uint8_t temporal_mv_is_active() {
 }
 
 uint8_t temporal_mv_submit_rigid_draw(const DtTemporalRigidDraw* draw) {
-    if (!draw || !temporal_mv_is_active())
+    if (!draw || !dt_custom_rigid_ptr || !temporal_mv_is_active())
         return 0u;
-    if (dt_rigid_history.render_thread != 0u && !on_render_thread(dt_rigid_history.render_thread))
+    if (dt_rigid_render_thread != 0u && !on_render_thread(dt_rigid_render_thread))
         return 0u;
-    return g_custom_rigid.enqueue(
+    return dt_custom_rigid_ptr->enqueue(
         draw->vertex_buffer, draw->index_buffer,
         draw->vertex_offset, draw->index_offset,
         draw->vertex_stride, draw->index_size,
@@ -552,8 +560,11 @@ void make_rigid_draw_from_custom(const dt_mv::CustomRigidRecord& rec, RigidDraw&
 }
 
 void replay_custom_rigid_draws(DrawHistory& history, void* command, void* motion, void* depth, bool reset) {
-    const auto& cur = g_custom_rigid.current_frame();
-    const auto& prev = g_custom_rigid.previous_frame();
+    if (!dt_custom_rigid_ptr)
+        return;
+    auto& custom = *dt_custom_rigid_ptr;
+    const auto& cur = custom.current_frame();
+    const auto& prev = custom.previous_frame();
     if (reset || cur.count == 0u || prev.sequence + 2u != cur.sequence
         || cur.renderer != prev.renderer || cur.width != prev.width || cur.height != prev.height) {
         return;
@@ -563,7 +574,7 @@ void replay_custom_rigid_draws(DrawHistory& history, void* command, void* motion
         const auto* prior = dt_mv::CustomRigidQueue::find_match(prev, rec.key, i);
         if (!prior)
             continue;
-        ++g_custom_rigid.matched_total;
+        ++custom.matched_total;
         if (!dt_mv::should_replay_custom_draw(rec, *prior, cur.cam_origin, prev.cam_origin))
             continue;
         void* target_pipe = nullptr;
@@ -588,7 +599,7 @@ void replay_custom_rigid_draws(DrawHistory& history, void* command, void* motion
             make_rigid_draw_from_custom(*prior, prev_rd);
             replay_rigid_draw(command, dt_replay_pass.pass, cur_rd, prev_rd,
                               cur.width, cur.height, cur.jitter, prev.jitter);
-            ++g_custom_rigid.replayed_total;
+            ++custom.replayed_total;
             ++history.stats.replayed;
         }
     }
@@ -598,7 +609,8 @@ void replay_custom_rigid_draws(DrawHistory& history, void* command, void* motion
 } // namespace
 
 void discard_pending_custom_draws() {
-    g_custom_rigid.discard_pending();
+    if (dt_custom_rigid_ptr)
+        dt_custom_rigid_ptr->discard_pending();
 }
 
 extern "C" const void* dt_temporal_mv_service_ptr() {
@@ -606,21 +618,25 @@ extern "C" const void* dt_temporal_mv_service_ptr() {
 }
 
 void finish_rigid_frame([[maybe_unused]] void* command, [[maybe_unused]] void* motion, void* depth, bool reset) {
-    auto& history = dt_rigid_history;
+    if (!dt_rigid_history_ptr)
+        return;
+    auto& history = *dt_rigid_history_ptr;
     auto& current = history.frames[history.frame_index];
     auto& previous = history.frames[history.frame_index ^ 1];
     const auto& camera = dt_view_history;
     const bool stock_ready = (current.sequence == camera.sequence && current.renderer == camera.renderer
                               && current.depth == depth);
-    const bool has_custom = (g_custom_rigid.pending_count > 0u);
+    const bool has_custom = (dt_custom_rigid_ptr && dt_custom_rigid_ptr->pending_count > 0u);
     if (!stock_ready && !has_custom)
         return;
 
-    if (camera.width > 0u && camera.height > 0u) {
-        g_custom_rigid.commit_pending(camera.sequence, camera.renderer, depth,
-                                      camera.width, camera.height, camera.jitter, camera.current_origin);
-    } else {
-        g_custom_rigid.discard_pending();
+    if (dt_custom_rigid_ptr) {
+        if (camera.width > 0u && camera.height > 0u) {
+            dt_custom_rigid_ptr->commit_pending(camera.sequence, camera.renderer, depth,
+                                                camera.width, camera.height, camera.jitter, camera.current_origin);
+        } else {
+            dt_custom_rigid_ptr->discard_pending();
+        }
     }
 
 #ifdef DT_REPLAY_RIGID
@@ -726,23 +742,26 @@ void finish_rigid_frame([[maybe_unused]] void* command, [[maybe_unused]] void* m
 
 #ifdef DT_REPLAY_SKIN
 bool on_rigid_render_thread() {
-    return on_render_thread(dt_rigid_history.render_thread);
+    return on_render_thread(dt_rigid_render_thread);
 }
 #endif
 
 #ifdef DT_REPLAY_RIGID
 void clear_rigid_device(void* device) {
-    auto& history = dt_rigid_history;
-    if (history.replay_device == device) {
-        if (history.replay_pipeline)
-            dt_release_graphics_pipeline(device, history.replay_pipeline);
-        if (history.replay_pipeline_32)
-            dt_release_graphics_pipeline(device, history.replay_pipeline_32);
-        history.replay_device = nullptr;
-        history.replay_pipeline = nullptr;
-        history.replay_pipeline_32 = nullptr;
+    if (dt_rigid_history_ptr) {
+        auto& history = *dt_rigid_history_ptr;
+        if (history.replay_device == device) {
+            if (history.replay_pipeline)
+                dt_release_graphics_pipeline(device, history.replay_pipeline);
+            if (history.replay_pipeline_32)
+                dt_release_graphics_pipeline(device, history.replay_pipeline_32);
+            history.replay_device = nullptr;
+            history.replay_pipeline = nullptr;
+            history.replay_pipeline_32 = nullptr;
+        }
     }
-    g_custom_rigid.reset();
+    if (dt_custom_rigid_ptr)
+        dt_custom_rigid_ptr->reset();
 #ifdef DT_REPLAY_SKIN
     clear_skin_device(device);
 #endif

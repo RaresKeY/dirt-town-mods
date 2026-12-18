@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "core-optimizations",
   "name": "Dirt Town Core Optimizations",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "summary": "GPU, pipeline cache, CPU simulation, and tow-chain optimizations. Includes exact graphics and compute pipeline caching, D3D12 background compute compilation and pre-warm, and background graphics compilation on native Windows. The integrated solver accelerates tow-chain physics on AVX2 and FMA CPUs.",
   "multiplayer": {
     "scope": "all_players",
@@ -12,6 +12,7 @@
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
   "supported_steam_builds": [
+    "27489676",
     "27427751",
     "27397682",
     "27366926",
@@ -22,6 +23,7 @@
     "27140130"
   ],
   "supported_exe_sha256": [
+    "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970",
     "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24",
     "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef",
     "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35",

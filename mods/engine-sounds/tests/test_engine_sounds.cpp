@@ -1545,6 +1545,43 @@ int main() {
 
             fb_pool.release_voice(h_hauler);
             fb_pool.release_voice(h_dozer);
+
+            // Case 10: Stock-truck profile dispatch & startup -> idle -> shutdown state transitions
+            assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("truck"), "truck_v8"));
+            assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("truck_2"), "truck_v8"));
+            assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("hooklift"), "hauler_diesel"));
+            assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("hooklift_2"), "hauler_diesel"));
+            assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("hauler"), "hauler_diesel"));
+            assert(dt_eng_mod::match_stock_machine_profile("walker") == nullptr);
+            assert(dt_eng_mod::match_stock_machine_profile("tipping_trailer") == nullptr);
+            assert(dt_eng_mod::match_stock_machine_profile("forward_station") == nullptr);
+            // Stock Pickup Truck (700 RPM idle) & Hooklift (600 RPM idle) crank -> idle -> shutdown
+            assert(dt_eng_fallback::stock_engine_active(1.0f, 0.0f, 700.0f));
+            assert(dt_eng_fallback::stock_engine_active(0.0f, 700.0f, 700.0f));
+            assert(!dt_eng_fallback::stock_engine_active(0.0f, 0.0f, 700.0f));
+            assert(dt_eng_fallback::stock_engine_active(1.0f, 0.0f, 600.0f));
+            assert(dt_eng_fallback::stock_engine_active(0.0f, 600.0f, 600.0f));
+            assert(!dt_eng_fallback::stock_engine_active(0.0f, 350.0f, 600.0f));
+            // StockMixAttenuator::is_key_attenuated tracks attenuated keys until ramp returns to 1.0
+            {
+                dt_eng_fallback::StockMixAttenuator att{};
+                att.reset();
+                dt_eng_fallback::StockReadinessTable rt{};
+                uintptr_t ks[32]{};
+                ks[0] = 0x9001u;
+                rt.publish(true, ks, 1u);
+                att.begin_block(DT_ENG_STOCK_REPLACE, rt, ks, 1u, 1u, 32);
+                float smp = 1.0f, ca = 1.0f, cb = 1.0f;
+                for (int i = 0; i < 32; ++i) att.apply_to_voice_sample(0u, smp, ca, cb);
+                assert(att.is_key_attenuated(0x9001u));
+                assert(!att.is_key_attenuated(0x9002u));
+                rt.clear_all();
+                for (int b = 0; b < 12; ++b) {
+                    att.begin_block(DT_ENG_STOCK_REPLACE, rt, ks, 1u, 1u, 32);
+                    for (int i = 0; i < 32; ++i) att.apply_to_voice_sample(0u, smp, ca, cb);
+                }
+                assert(!att.is_key_attenuated(0x9001u));
+            }
             std::printf("[PASS] Replace Stock per-voice & SDL output readiness gating, fallback, recovery & lock-free stress verified\n");
         }
     }

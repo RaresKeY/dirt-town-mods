@@ -14,6 +14,52 @@ SRC_DIR = MOD_DIR / "src"
 DLL_LIMIT_BYTES = 256 * 1024
 
 
+def _pe_metadata_link_args(work_dir: Path, dll_name: str) -> list[str]:
+    helper = MOD_DIR.parent.parent / "scripts" / "pe_metadata.py"
+    if helper.is_file():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("dt_pe_metadata", helper)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod.pe_link_args_for_mod(MOD_DIR, work_dir, dll_name)
+    import os as _os
+    import re as _re
+    import shutil as _shutil
+    meta = json.loads((MOD_DIR / "mod.json").read_text(encoding="utf-8")) if (MOD_DIR / "mod.json").is_file() else {}
+    ver = str(meta.get("version") or "0.7.3")
+    nums = [min(int(p, 10), 65535) for p in _re.findall(r"\d+", ver)[:4]]
+    while len(nums) < 4:
+        nums.append(0)
+    raw_ts = _os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+    ts = int(raw_ts, 10) if raw_ts.isdigit() and 0 < int(raw_ts, 10) <= 0xFFFFFFFF else 1797580800
+    args = ["/release", f"/timestamp:{ts}", f"/version:{nums[0]}.{nums[1]}"]
+    rc_tool = _shutil.which("llvm-rc")
+    if rc_tool:
+        name = str(meta.get("name") or MOD_DIR.name).replace("\\", "\\\\").replace('"', '""')
+        rc_path = work_dir / "version_info.rc"
+        res_path = work_dir / "version_info.res"
+        v_c = f"{nums[0]},{nums[1]},{nums[2]},{nums[3]}"
+        v_s = f"{nums[0]}.{nums[1]}.{nums[2]}.{nums[3]}"
+        rc_path.write_text(
+            f'1 VERSIONINFO\nFILEVERSION {v_c}\nPRODUCTVERSION 0,7,3,0\n'
+            f'FILEFLAGSMASK 0x3fL\nFILEFLAGS 0x0L\nFILEOS 0x40004L\nFILETYPE 0x2L\nFILESUBTYPE 0x0L\n'
+            f'BEGIN\n  BLOCK "StringFileInfo"\n  BEGIN\n    BLOCK "040904b0"\n    BEGIN\n'
+            f'      VALUE "CompanyName", "Small Loop Works\\0"\n'
+            f'      VALUE "FileDescription", "{name}\\0"\n'
+            f'      VALUE "FileVersion", "{v_s}\\0"\n'
+            f'      VALUE "InternalName", "{Path(dll_name).stem}\\0"\n'
+            f'      VALUE "OriginalFilename", "{Path(dll_name).name}\\0"\n'
+            f'      VALUE "ProductName", "Dirt Town Universal Mod Loader\\0"\n'
+            f'      VALUE "ProductVersion", "0.7.3.0\\0"\n'
+            f'    END\n  END\n  BLOCK "VarFileInfo"\n  BEGIN\n    VALUE "Translation", 0x0409, 1200\n  END\nEND\n',
+            encoding="utf-8",
+        )
+        subprocess.run([rc_tool, "/fo", str(res_path), str(rc_path)], check=True)
+        args.append(str(res_path))
+    return args
+
+
 def build_plugin_dll(output_dll: Path) -> Path:
     version = json.loads((MOD_DIR / "mod.json").read_text(encoding="utf-8"))["version"]
     version_define = "-DDT_ENGINE_SOUNDS_VERSION=" + json.dumps(version, ensure_ascii=True)
@@ -30,6 +76,7 @@ def build_plugin_dll(output_dll: Path) -> Path:
             ["llvm-dlltool", "-m", "i386:x86-64", "-d", str(SRC_DIR / "kernel32.def"), "-l", str(k32_lib)],
             check=True,
         )
+        meta_link_args = _pe_metadata_link_args(work, output_dll.name)
         # Some Clang versions duplicate the string builders at every diagnostic call site.
         candidate = work / output_dll.name
         for extra_flags in ((), ("-DDT_ENGINE_COMPACT_LOGS=1",)):
@@ -48,7 +95,8 @@ def build_plugin_dll(output_dll: Path) -> Path:
             subprocess.run(
                 [
                     "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
-                    "/machine:x64", "/timestamp:0",
+                    "/machine:x64",
+                    *meta_link_args,
                     f"/out:{candidate}",
                     str(obj), str(k32_lib),
                 ],

@@ -85,6 +85,25 @@ constexpr MpGhostProfile kMpGhost27267753 = {
     {0xFFu, 0x15u, 0x6Du, 0x8Au, 0x59u, 0x01u},
 };
 
+constexpr MpGhostProfile kMpGhost27489676 = {
+    0x1CFCE40u, 0x1CFCDE0u, 0x12E45A0u, 0x1D28720u, 0x1E0A7C0u, 0x1BBB140u,
+    0x22C1EC8u, 0x22C1EE0u, 0x22C1EA0u,
+    0x8E9510u, 0x8EECF0u,
+    0x8F1530u, 0xC100C4u, 0xC7F119u,
+    0x8EB030u, 0xC254D2u, 0xC6C2D3u,
+    0x8ECF90u, 0xC12CA9u,
+    0x8F2890u, 0xC3A44Cu,
+    0x8EE010u, 0xC32781u,
+    0x8ED0A0u, 0xC2638Bu,
+    0x8EF1E0u, 0xC411C1u,
+    0xC16770u, 0xC42889u,
+    0xC25ED0u, 0xC43F60u, 0xC25FE2u, 0xC25FA3u,
+    0xC82CE0u, 0xC0FCA0u, 0xC5CC73u,
+    0xC84EFDu,
+    0xC122D0u, 0xC12880u,
+    {0xFFu, 0x15u, 0x9Du, 0xCFu, 0x63u, 0x01u},
+};
+
 constexpr MpGhostProfile kMpGhost27427751 = {
     0x1CE5A00u, 0x1CE59A0u, 0x12CED20u, 0x1D116E0u, 0x1DF2AA0u, 0x1BA44E0u,
     0x22A9EC8u, 0x22A9EE0u, 0x22A9EA0u,
@@ -506,7 +525,8 @@ void DT_WIN_ABI hook_serialize_mach_05(const uint8_t* msg, StdVecU8* out, int32_
         || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27314317
         || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27366926
         || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27397682
-        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27427751) {
+        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27427751
+        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27489676) {
         ensure_vec_append_capacity(out, dt_mp_opt::kMachPkt05ReserveBytes, dt_mp_opt::kMachPkt05ReserveBytes);
         if (g_stock_serialize_mach05)
             g_stock_serialize_mach05(msg, out, full_precision);
@@ -952,7 +972,8 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     if (!api)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpGhost27427751
+    const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27489676) ? kMpGhost27489676
+                            : (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpGhost27427751
                             : (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpGhost27397682
                             : (g_mp_ctx.build == MpGameBuild::Build27366926) ? kMpGhost27366926
                             : (g_mp_ctx.build == MpGameBuild::Build27314317) ? kMpGhost27314317
@@ -979,7 +1000,8 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     // Public 27366926 and Staging 3 pass a byte span in RDX/R8, replacing the two vector arguments.
     const bool uses_span = g_mp_ctx.build == MpGameBuild::Build27366926
                         || g_mp_ctx.build == MpGameBuild::Build27397682
-                        || g_mp_ctx.build == MpGameBuild::Build27427751;
+                        || g_mp_ctx.build == MpGameBuild::Build27427751
+                        || g_mp_ctx.build == MpGameBuild::Build27489676;
     void* deflater = api->resolve_rva(p.deflate_wrapper);
     g_deflate_span = uses_span ? reinterpret_cast<DeflateSpanFn>(deflater) : nullptr;
     g_deflate_wrapper = uses_span ? nullptr : reinterpret_cast<DeflateWrapperFn>(deflater);

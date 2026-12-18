@@ -38,6 +38,47 @@ def load_builder(slug: str):
     return mod
 
 
+def compute_pe_checksum(data: bytes) -> int:
+    pe_off, = struct.unpack_from("<I", data, 0x3C)
+    csum_off = pe_off + 24 + 64
+    acc = 0
+    padded = data + (b"\x00" if len(data) & 1 else b"")
+    for off in range(0, len(padded), 2):
+        if off == csum_off or off == csum_off + 2:
+            continue
+        word, = struct.unpack_from("<H", padded, off)
+        acc += word
+        acc = (acc & 0xFFFF) + (acc >> 16)
+    acc = (acc & 0xFFFF) + (acc >> 16)
+    return (acc + len(data)) & 0xFFFFFFFF
+
+
+def inspect_pe_metadata(dll_path: Path) -> dict[str, object]:
+    data = dll_path.read_bytes()
+    pe_off, = struct.unpack_from("<I", data, 0x3C)
+    _, nsec, ts, _, _, opt_sz, _ = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+    opt = pe_off + 24
+    maj_img, min_img = struct.unpack_from("<HH", data, opt + 44)
+    size_of_image, _, checksum = struct.unpack_from("<III", data, opt + 56)
+    sec_off = opt + opt_sz
+    sections: dict[str, tuple[int, int]] = {}
+    for i in range(nsec):
+        s = sec_off + i * 40
+        name = data[s:s + 8].rstrip(b"\x00").decode("ascii", errors="replace")
+        vsize, _, rsize, _ = struct.unpack_from("<IIII", data, s + 8)
+        sections[name] = (vsize, rsize)
+    return {
+        "file_size": len(data),
+        "size_of_image": size_of_image,
+        "checksum": checksum,
+        "computed_checksum": compute_pe_checksum(data),
+        "timestamp": ts,
+        "major_image_version": maj_img,
+        "minor_image_version": min_img,
+        "sections": sections,
+    }
+
+
 def inspect_pe(dll_path: Path) -> tuple[set[str], set[str], int]:
     dump = subprocess.run(
         ["llvm-objdump", "-p", str(dll_path)],
@@ -101,7 +142,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 self.assertEqual(meta["multiplayer"]["scope"], "all_players")
 
     def test_all_plugins_compile_and_link_win64_freestanding(self):
-        tools = ("clang", "clang++", "lld-link", "llvm-dlltool", "llvm-objdump")
+        tools = ("clang", "clang++", "lld-link", "llvm-dlltool", "llvm-rc", "llvm-objdump")
         if any(shutil.which(t) is None for t in tools):
             self.skipTest("Clang/LLD cross-toolchain required for Win64 freestanding plugin checks")
 
@@ -218,6 +259,21 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                     self.assertEqual(exports, {"dt_mod_init"}, f"{slug}: unexpected exports {exports}")
                     self.assertGreater(pdata_size, 0, f"{slug}: missing Win64 .pdata unwind tables (-funwind-tables)")
                     self.assertLess(out_dll.stat().st_size, max_bytes, f"{slug}: unexpectedly large DLL")
+
+                    pe = inspect_pe_metadata(out_dll)
+                    self.assertGreater(pe["checksum"], 0, f"{slug}: PE CheckSum must be non-zero (/release)")
+                    self.assertEqual(pe["checksum"], pe["computed_checksum"], f"{slug}: PE CheckSum mismatch")
+                    self.assertGreaterEqual(
+                        pe["timestamp"], 1767225600,
+                        f"{slug}: TimeDateStamp must be realistic (>= 2026), got {pe['timestamp']}",
+                    )
+                    self.assertNotEqual(
+                        (pe["major_image_version"], pe["minor_image_version"]), (0, 0),
+                        f"{slug}: ImageVersion must be non-zero",
+                    )
+                    sections = pe["sections"]
+                    self.assertIn(".rsrc", sections, f"{slug}: missing .rsrc VS_VERSION_INFO section")
+                    self.assertGreater(sections[".rsrc"][0], 0, f"{slug}: empty .rsrc section")
 
     def test_qh400_helicopter_host_sim_and_audio(self):
         cxx = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
@@ -654,6 +710,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             text=True,
         )
         self.assertEqual(proc.returncode, 0, f"verify_plugin_offsets --self-test failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("self-test build 27489676", proc.stdout)
         self.assertIn("self-test build 27427751", proc.stdout)
         self.assertIn("self-test build 27397682", proc.stdout)
         self.assertIn("self-test build 27366926", proc.stdout)

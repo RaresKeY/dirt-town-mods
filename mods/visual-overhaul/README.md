@@ -1,6 +1,6 @@
 # Dirt Town Visual Overhaul (`visual-overhaul`)
 
-Unified freestanding Win64 visual runtime and multi-lane shader pack for **Dirt Town** (Steam App `5275590`, Builds `27427751`, `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849` and `27140130`).
+Unified freestanding Win64 visual runtime and multi-lane shader pack for **Dirt Town** (Steam App `5275590`, Builds `27489676`, `27427751`, `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849` and `27140130`).
 
 Combines Heavy PBR + on-the-fly CPU GeoVert8 vehicle wear, 1K Clean PBR vehicles, hex anti-tiled 1K PBR terrain/foliage/particles, pure-HLSL procedural ground & particles, selectable Grass modes (including zero-GPU-cost **Disabled (Hidden / +FPS)**), embedded SM 6.2 screen-space GTAO + sun contact shadows + colored bounce, user-editable TOML presets, and true dynamic VRAM unloading into one plugin (`visual_overhaul.dll`).
 

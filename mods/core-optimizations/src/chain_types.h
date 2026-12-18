@@ -510,7 +510,7 @@ static_assert(alignof(ChainRuntimeState) == 64);
 // External runtime state & game allocator/helper symbols (bound by linker in freestanding build,
 // or defined directly in host test harness).
 extern "C" {
-extern DT_IMAGE_DATA ChainRuntimeState dt_chain_state;
+extern DT_IMAGE_DATA ChainRuntimeState* dt_chain_state_ptr;
 DT_MS_ABI void* dt_chain_alloc(size_t bytes);
 DT_MS_ABI void dt_chain_free(void* ptr, size_t bytes);
 DT_MS_ABI DVec3* dt_stock_proxy_get_support(DVec3* out, const WrapShapeProxy* proxy, const DVec3* dir);
@@ -529,6 +529,8 @@ DT_MS_ABI void dt_stock_collide_shape_vs_hf(const HeightFieldObstacle* obs,
                                             RawVec<HFTriMeta>* out_tri_meta,
                                             void* cell_scratch);
 }
+
+#define dt_chain_state (*dt_chain_state_ptr)
 
 inline void copy_bytes(void* dst, const void* src, size_t n) noexcept {
     auto* d = static_cast<uint8_t*>(dst);

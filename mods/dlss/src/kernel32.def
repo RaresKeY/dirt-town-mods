@@ -14,9 +14,10 @@ EXPORTS
     GetModuleFileNameW
     GetProcAddress
     LoadLibraryExW
-    OutputDebugStringA
     QueryPerformanceCounter
     QueryPerformanceFrequency
     ReadFile
     SetEvent
+    VirtualAlloc
+    VirtualFree
     WaitForSingleObject

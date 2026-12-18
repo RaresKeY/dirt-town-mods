@@ -17,7 +17,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "loader"))
 
 import verify  # noqa: E402
+import core  # noqa: E402
 from core import LOADER_VERSION  # noqa: E402
+
+MIN_REALISTIC_PE_TIMESTAMP = 1767225600  # 2026-01-01T00:00:00Z
 
 
 EXPECTED_VERSION_EXPORTS = {
@@ -62,6 +65,48 @@ def make_minimal_win64_pe(is_dll: bool = True, machine: int = 0x8664, opt_magic:
     struct.pack_into("<HHIIIHH", buf, pe_off + 4, machine, 0, 0, 0, 0, 0xF0, chars)
     struct.pack_into("<H", buf, pe_off + 24, opt_magic)
     return bytes(buf)
+
+
+def compute_pe_checksum(data: bytes) -> int:
+    """Compute standard Windows PE optional-header CheckSum (ImageHlp CheckSumMappedFile)."""
+    pe_off, = struct.unpack_from("<I", data, 0x3C)
+    csum_off = pe_off + 24 + 64
+    acc = 0
+    padded = data + (b"\x00" if len(data) & 1 else b"")
+    for off in range(0, len(padded), 2):
+        if off == csum_off or off == csum_off + 2:
+            continue
+        word, = struct.unpack_from("<H", padded, off)
+        acc += word
+        acc = (acc & 0xFFFF) + (acc >> 16)
+    acc = (acc & 0xFFFF) + (acc >> 16)
+    return (acc + len(data)) & 0xFFFFFFFF
+
+
+def parse_pe_conventions(dll_path: Path) -> dict[str, object]:
+    data = dll_path.read_bytes()
+    pe_off, = struct.unpack_from("<I", data, 0x3C)
+    _, nsec, ts, _, _, opt_sz, _ = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+    opt = pe_off + 24
+    maj_img, min_img = struct.unpack_from("<HH", data, opt + 44)
+    size_of_image, _, checksum = struct.unpack_from("<III", data, opt + 56)
+    sec_off = opt + opt_sz
+    sections: dict[str, tuple[int, int]] = {}
+    for i in range(nsec):
+        s = sec_off + i * 40
+        name = data[s:s + 8].rstrip(b"\x00").decode("ascii", errors="replace")
+        vsize, _, rsize, _ = struct.unpack_from("<IIII", data, s + 8)
+        sections[name] = (vsize, rsize)
+    return {
+        "file_size": len(data),
+        "size_of_image": size_of_image,
+        "checksum": checksum,
+        "computed_checksum": compute_pe_checksum(data),
+        "timestamp": ts,
+        "major_image_version": maj_img,
+        "minor_image_version": min_img,
+        "sections": sections,
+    }
 
 
 def parse_pe_imports_and_exports(dll_path: Path) -> tuple[set[str], dict[str, int]]:
@@ -123,7 +168,7 @@ class TestHostAndVerify(unittest.TestCase):
                 verify.read_verified_provider(p, "nvngx_dlss.dll", "0" * 64, "NVIDIA DLSS")
 
     def test_host_version_dll_builds_cleanly(self):
-        tools = ("clang", "clang++", "lld-link", "llvm-dlltool", "llvm-objdump")
+        tools = ("clang", "clang++", "lld-link", "llvm-dlltool", "llvm-rc", "llvm-objdump")
         if any(shutil.which(t) is None for t in tools):
             self.skipTest("Clang/LLD cross-toolchain required to build version.dll")
 
@@ -140,12 +185,190 @@ class TestHostAndVerify(unittest.TestCase):
             self.assertIn(b"Dirt Town Native Mod Loader runtime host", dll_bytes)
             self.assertIn(f"Dirt Town Native Mod Loader runtime host v{LOADER_VERSION} (ABI v1) starting".encode(), dll_bytes)
             self.assertIn(b"Built-in MODS menu active", dll_bytes)
+            self.assertIn("Small Loop Works".encode("utf-16le"), dll_bytes)
+            self.assertIn("Dirt Town Universal Mod Loader".encode("utf-16le"), dll_bytes)
+
             imports, exports = parse_pe_imports_and_exports(out_dll)
             self.assertEqual(imports, {"kernel32.dll"}, f"Unexpected host imports: {imports}")
             self.assertEqual(len(exports), 21, f"Expected 21 exports, got {len(exports)}: {exports}")
             self.assertEqual(set(exports.keys()), EXPECTED_VERSION_EXPORTS, f"Host exports mismatch: {exports}")
             for name, ordinal in EXPECTED_CHAINLOAD_ORDINALS.items():
                 self.assertEqual(exports.get(name), ordinal, f"Export {name} ordinal mismatch: {exports}")
+
+            # Verify PE false-positive hardening conventions.
+            pe = parse_pe_conventions(out_dll)
+            self.assertGreater(pe["checksum"], 0, "version.dll PE CheckSum must be non-zero (/release)")
+            self.assertEqual(pe["checksum"], pe["computed_checksum"], "version.dll PE CheckSum mismatch")
+            self.assertGreaterEqual(
+                pe["timestamp"], MIN_REALISTIC_PE_TIMESTAMP,
+                f"version.dll TimeDateStamp must be realistic (>= 2026), got {pe['timestamp']}",
+            )
+            self.assertNotEqual(
+                (pe["major_image_version"], pe["minor_image_version"]), (0, 0),
+                "version.dll ImageVersion must be non-zero",
+            )
+            sections = pe["sections"]
+            self.assertIn(".rsrc", sections, "version.dll missing .rsrc VS_VERSION_INFO section")
+            self.assertGreater(sections[".rsrc"][0], 0, "version.dll .rsrc VirtualSize must be > 0")
+            self.assertIn(".data", sections)
+            self.assertLess(
+                sections[".data"][0], 64 * 1024,
+                f"version.dll .data VirtualSize too large ({sections['.data'][0]} B >= 64 KiB)",
+            )
+            ratio = pe["size_of_image"] / pe["file_size"]
+            self.assertLess(
+                ratio, 2.0,
+                f"version.dll SizeOfImage/FileSize ratio too high ({ratio:.2f}x >= 2.0x)",
+            )
+            dump_p = subprocess.run(
+                ["llvm-objdump", "-p", str(out_dll)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            self.assertNotIn("OutputDebugStringA", dump_p, "version.dll must not import OutputDebugStringA")
+
+    def test_pe_metadata_helper_conventions(self):
+        spec = importlib.util.spec_from_file_location("dt_pe_meta_test", ROOT / "scripts/pe_metadata.py")
+        assert spec and spec.loader
+        pe_meta = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pe_meta)
+        old_env = os.environ.get("SOURCE_DATE_EPOCH")
+        try:
+            os.environ.pop("SOURCE_DATE_EPOCH", None)
+            self.assertGreaterEqual(pe_meta.resolve_pe_timestamp(), MIN_REALISTIC_PE_TIMESTAMP)
+            os.environ["SOURCE_DATE_EPOCH"] = "1797600000"
+            self.assertEqual(pe_meta.resolve_pe_timestamp(), 1797600000)
+        finally:
+            if old_env is None:
+                os.environ.pop("SOURCE_DATE_EPOCH", None)
+            else:
+                os.environ["SOURCE_DATE_EPOCH"] = old_env
+        if shutil.which("llvm-rc"):
+            with tempfile.TemporaryDirectory(prefix="dt-pe-meta-") as td:
+                args = pe_meta.pe_link_args_for_mod(ROOT / "mods/outlines", Path(td))
+                self.assertIn("/release", args)
+                self.assertTrue(any(a.startswith("/timestamp:") for a in args))
+                self.assertTrue(any(a.startswith("/version:") for a in args))
+                self.assertFalse(any("cetcompat" in a.lower() for a in args))
+                self.assertTrue(Path(args[-1]).is_file())
+
+    def test_staging3_27489676_manifest_registered(self):
+        self.assertEqual(verify.STAGING_BUILD_27489676, "27489676")
+        self.assertEqual(
+            verify.KNOWN_STOCK_BUILDS[verify.STOCK_EXE_27489676_SHA256],
+            ("27489676", "stock-files-27489676.sha256"),
+        )
+        self.assertEqual(verify.format_build_label("27489676"), "Staging3 27489676")
+        manifest = core.load_stock_manifest(ROOT / "loader", "stock-files-27489676.sha256")
+        self.assertEqual(len(manifest), 139)
+        self.assertEqual(manifest["dirttown.exe"], verify.STOCK_EXE_27489676_SHA256)
+        self.assertIn(verify.STOCK_EXE_27489676_SHA256, core._EXPANDED_AVATAR_EXES)
+        self.assertEqual(core._GAME_COMMITS.get(verify.STOCK_EXE_27489676_SHA256), "6b14b4017d86")
+
+    def test_non_runtime_stock_docs_missing_or_modified_allowed_while_runtime_strict(self):
+        from unittest import mock
+
+        stock_exe = b"FAKE_STOCK_EXE_27489676"
+        stock_exe_sha = verify.sha256_bytes(stock_exe)
+        stock_pack = b"DIGP_STOCK_PACK_27489676"
+        stock_pack_sha = verify.sha256_bytes(stock_pack)
+        stock_steam = b"STEAM_API_64_DLL_STOCK"
+        stock_steam_sha = verify.sha256_bytes(stock_steam)
+        stock_shader = b"DXBC_STOCK_WORLD_SHADER"
+        stock_shader_sha = verify.sha256_bytes(stock_shader)
+        stock_doc = b"Third-party licenses text\n"
+        stock_doc_sha = verify.sha256_bytes(stock_doc)
+        host_bytes = make_minimal_win64_pe(is_dll=True) + core.OWN_HOST_SIGNATURE
+        plugin_bytes = make_minimal_win64_pe(is_dll=True)
+
+        with tempfile.TemporaryDirectory(prefix="dt-stock-doc-test-") as td:
+            root = Path(td)
+            kit_dir = root / "kit"
+            loader_dir = root / "loader"
+            data_dir = root / "data"
+            game_dir = root / "game"
+            mod_src = root / "mod_src"
+            for d in (kit_dir / "runtime", loader_dir, data_dir, game_dir / "shaders", mod_src):
+                d.mkdir(parents=True)
+
+            (kit_dir / "runtime/version.dll").write_bytes(host_bytes)
+            manifest_name = "stock-files-27489676.sha256"
+            (loader_dir / manifest_name).write_text(
+                f"{stock_doc_sha}  THIRD-PARTY-LICENSES.md\n"
+                f"{stock_pack_sha}  data.pack\n"
+                f"{stock_exe_sha}  dirttown.exe\n"
+                f"{stock_shader_sha}  shaders/world.dxil\n"
+                f"{stock_steam_sha}  steam_api64.dll\n",
+                encoding="utf-8",
+            )
+            (game_dir / "dirttown.exe").write_bytes(stock_exe)
+            (game_dir / "data.pack").write_bytes(stock_pack)
+            (game_dir / "steam_api64.dll").write_bytes(stock_steam)
+            (game_dir / "shaders/world.dxil").write_bytes(stock_shader)
+            # Intentionally omit THIRD-PARTY-LICENSES.md to reproduce Staging 3 apply failure.
+
+            (mod_src / "dummy.dll").write_bytes(plugin_bytes)
+            (mod_src / "mod.json").write_text(
+                '{\n'
+                '  "schema": 2,\n'
+                '  "id": "dummy-mod",\n'
+                '  "name": "Dummy Mod",\n'
+                '  "version": "1.0.0",\n'
+                '  "steam_build_id": "27489676",\n'
+                f'  "stock_exe_sha256": "{stock_exe_sha}",\n'
+                '  "supported_steam_builds": ["27489676"],\n'
+                f'  "supported_exe_sha256": ["{stock_exe_sha}"],\n'
+                '  "plugin": {"abi_version": 1, "dll": "dummy.dll", "priority": 100}\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            pkg = core.load_mod_manifest(mod_src)
+            stock_map = core.load_stock_manifest(loader_dir, manifest_name)
+
+            with mock.patch.object(core, "KNOWN_STOCK_BUILDS", {stock_exe_sha: ("27489676", manifest_name)}):
+                # 1. Missing THIRD-PARTY-LICENSES.md succeeds with non-fatal doc warning (no false data.pack warning).
+                state = core.deploy_to_steam(game_dir, [pkg], kit_dir, data_dir, loader_dir, verify_depot=True)
+                self.assertTrue(
+                    any("THIRD-PARTY-LICENSES.md" in w and "Verify integrity" in w for w in state["warnings"]),
+                    f"Expected non-fatal THIRD-PARTY-LICENSES.md warning, got: {state['warnings']}",
+                )
+                self.assertFalse(
+                    any("data.pack" in w for w in state["warnings"]),
+                    f"Did not expect false data.pack warning, got: {state['warnings']}",
+                )
+                # Save-set stock check also tolerates missing non-runtime documentation.
+                core._verify_save_set_stock(game_dir, stock_map)
+
+                # 2. Modified THIRD-PARTY-LICENSES.md also succeeds with non-fatal warning.
+                (game_dir / "THIRD-PARTY-LICENSES.md").write_bytes(b"Edited notice\n")
+                state2 = core.deploy_to_steam(
+                    game_dir, [pkg], kit_dir, data_dir, loader_dir, verify_depot=True, full_verify=True,
+                )
+                self.assertTrue(any("THIRD-PARTY-LICENSES.md" in w for w in state2["warnings"]))
+
+                # 3. Runtime files remain strictly enforced (missing data.pack, modified steam_api64.dll, missing shader).
+                (game_dir / "data.pack").unlink()
+                with self.assertRaisesRegex(ValueError, r"verification failed.*data\.pack.*Verify integrity"):
+                    core.deploy_to_steam(
+                        game_dir, [pkg], kit_dir, data_dir, loader_dir, verify_depot=True, full_verify=True,
+                    )
+                (game_dir / "data.pack").write_bytes(stock_pack)
+
+                (game_dir / "steam_api64.dll").write_bytes(b"TAMPERED_STEAM_API")
+                with self.assertRaisesRegex(ValueError, r"verification failed.*steam_api64\.dll.*Verify integrity"):
+                    core.deploy_to_steam(
+                        game_dir, [pkg], kit_dir, data_dir, loader_dir, verify_depot=True, full_verify=True,
+                    )
+                (game_dir / "steam_api64.dll").write_bytes(stock_steam)
+
+                (game_dir / "shaders/world.dxil").unlink()
+                with self.assertRaisesRegex(ValueError, r"verification failed.*shaders/world\.dxil.*Verify integrity"):
+                    core.deploy_to_steam(
+                        game_dir, [pkg], kit_dir, data_dir, loader_dir, verify_depot=True, full_verify=True,
+                    )
+                with self.assertRaisesRegex(ValueError, r"Stock verification failed.*shaders/world\.dxil"):
+                    core._verify_save_set_stock(game_dir, stock_map)
 
     def test_host_core_native_asan_ubsan(self):
         cxx_override = os.environ.get("CXX")

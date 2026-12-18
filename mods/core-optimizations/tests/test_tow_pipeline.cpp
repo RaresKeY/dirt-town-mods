@@ -9,7 +9,8 @@
 #include <vector>
 
 extern "C" {
-dt_chain::ChainRuntimeState dt_chain_state{};
+alignas(64) static dt_chain::ChainRuntimeState g_test_chain_state{};
+dt_chain::ChainRuntimeState* dt_chain_state_ptr = &g_test_chain_state;
 
 static int g_stock_cp_calls = 0;
 static int g_stock_bas_calls = 0;

@@ -775,6 +775,7 @@ static void test_dual_root_discovery_and_paths() {
 }
 
 static void test_avatar_crash_filter() {
+    assert(uses_expanded_avatar(kStockBuild27489676Sha));
     assert(uses_expanded_avatar(kStockBuild27427751Sha));
     assert(uses_expanded_avatar(kStockBuild27397682Sha));
     assert(uses_expanded_avatar(kStockBuild27366926Sha));
@@ -793,6 +794,7 @@ static void test_avatar_crash_filter() {
 
 static void test_unknown_build_survival() {
     // Known build IDs retain their own profiles across Staging updates.
+    assert(cstr_eq(resolve_known_build_id(kStockBuild27489676Sha), "27489676"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27427751Sha), "27427751"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27397682Sha), "27397682"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27366926Sha), "27366926"));
@@ -801,6 +803,7 @@ static void test_unknown_build_survival() {
     assert(cstr_eq(resolve_known_build_id(kStockBuild27267753Sha), "27267753"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27184849Sha), "27184849"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27140130Sha), "27140130"));
+    assert(is_known_build_id("27489676"));
     assert(is_known_build_id("27427751"));
     assert(is_known_build_id("27397682"));
     assert(is_known_build_id("27366926"));
@@ -811,6 +814,7 @@ static void test_unknown_build_survival() {
     assert(is_known_build_id("27140130"));
     assert(!is_known_build_id("unknown"));
     assert(!is_known_build_id(nullptr));
+    assert(cstr_eq(title_mods_button_label("27489676"), "UNIVERSAL MODS"));
     assert(cstr_eq(title_mods_button_label("27427751"), "UNIVERSAL MODS"));
     assert(cstr_eq(title_mods_button_label("27397682"), "UNIVERSAL MODS"));
     assert(cstr_eq(title_mods_button_label("27366926"), "UNIVERSAL MODS"));
@@ -2554,8 +2558,41 @@ static void test_render_translation() {
     assert(DT_HOST_HAS_FIELD(api, find_rdata_string_xref) && !DT_HOST_HAS_FIELD(api, translate_ui_render_call));
 }
 
+static void test_missing_provider_ui_notices() {
+    assert(should_show_missing_provider_graphics_row("dlss"));
+    assert(should_show_missing_provider_graphics_row("DLSS"));
+    assert(should_show_missing_provider_graphics_row("fsr"));
+    assert(!should_show_missing_provider_graphics_row("outlines"));
+    assert(!should_show_missing_provider_graphics_row(nullptr));
+
+    DiscoveredPlugin p{};
+    cstr_copy(p.id, sizeof(p.id), "dlss");
+    cstr_copy(p.name, sizeof(p.name), "Dirt Town DLSS & DLAA");
+    cstr_copy(p.skip_detail, sizeof(p.skip_detail), "nvngx_dlss.dll");
+    p.root = PluginRoot::Mods;
+
+    char ms_notice[256]{};
+    format_missing_provider_mod_settings_notice(p, ms_notice, sizeof(ms_notice));
+    assert(cstr_eq(ms_notice, "Missing nvngx_dlss.dll - place beside dirttown.exe or in mods/dlss/ and restart."));
+
+    p.root = PluginRoot::DtMods;
+    format_missing_provider_mod_settings_notice(p, ms_notice, sizeof(ms_notice));
+    assert(cstr_eq(ms_notice, "Missing nvngx_dlss.dll - place beside dirttown.exe or in dt_mods/dlss/ and restart."));
+
+    char gfx_hint[192]{};
+    format_missing_provider_graphics_hint(p, gfx_hint, sizeof(gfx_hint));
+    assert(cstr_eq(gfx_hint, "Missing nvngx_dlss.dll (place beside dirttown.exe or in mod folder)"));
+
+    // Bounded truncation safety
+    char tiny[24]{};
+    format_missing_provider_mod_settings_notice(p, tiny, sizeof(tiny));
+    assert(cstr_len(tiny) == sizeof(tiny) - 1u);
+    std::printf("[PASS] test_missing_provider_ui_notices\n");
+}
+
 int main() {
     test_render_translation();
+    test_missing_provider_ui_notices();
     test_json_scoped_manifest_parsing();
     test_versioned_requires_manifest();
     test_versioned_dependency_planning_and_choices();

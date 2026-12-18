@@ -129,6 +129,7 @@ constexpr DWORD kPageExecuteRead = 0x20u;
 constexpr DWORD kPageExecuteReadWrite = 0x40u;
 constexpr DWORD kMemCommit = 0x1000u;
 constexpr DWORD kMemReserve = 0x2000u;
+constexpr DWORD kMemRelease = 0x8000u;
 constexpr DWORD kMemFree = 0x10000u;
 constexpr DWORD kGenericRead = 0x80000000u;
 constexpr DWORD kGenericWrite = 0x40000000u;
@@ -154,6 +155,7 @@ K32_IMPORT HMODULE __stdcall LoadLibraryExW(const char16_t*, HANDLE, DWORD);
 K32_IMPORT void* __stdcall GetProcAddress(HMODULE, const char*);
 K32_IMPORT BOOL __stdcall VirtualProtect(void*, size_t, DWORD, DWORD*);
 K32_IMPORT void* __stdcall VirtualAlloc(void*, size_t, DWORD, DWORD);
+K32_IMPORT BOOL __stdcall VirtualFree(void*, size_t, DWORD);
 K32_IMPORT size_t __stdcall VirtualQuery(const void*, MemoryBasicInfo*, size_t);
 K32_IMPORT HANDLE __stdcall GetCurrentProcess(void);
 K32_IMPORT DWORD __stdcall GetCurrentProcessId(void);
@@ -161,7 +163,6 @@ K32_IMPORT DWORD __stdcall GetLastError(void);
 K32_IMPORT HANDLE __stdcall CreateEventW(void*, BOOL, BOOL, const char16_t*);
 K32_IMPORT BOOL __stdcall CreateDirectoryW(const char16_t*, void*);
 K32_IMPORT BOOL __stdcall FlushInstructionCache(HANDLE, const void*, size_t);
-K32_IMPORT void __stdcall OutputDebugStringA(const char*);
 K32_IMPORT HANDLE __stdcall CreateFileW(const char16_t*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
 K32_IMPORT BOOL __stdcall ReadFile(HANDLE, void*, DWORD, DWORD*, void*);
 K32_IMPORT BOOL __stdcall WriteFile(HANDLE, const void*, DWORD, DWORD*, void*);
@@ -195,6 +196,9 @@ constexpr const char* kVersionNames[17] = {
     "VerQueryValueW",
 };
 
+constexpr uint32_t kGraphicsTailCall27489676Rva = 0x1398007u;
+constexpr uint32_t kGraphicsTailTarget27489676Rva = 0x13DCA50u;
+constexpr uint32_t kGraphicsRowHeightOff27489676 = 0xBCu;
 constexpr uint32_t kGraphicsTailCall27427751Rva = 0x13823C7u;
 constexpr uint32_t kGraphicsTailTarget27427751Rva = 0x13C6E10u;
 constexpr uint32_t kGraphicsRowHeightOff27427751 = 0xBCu;
@@ -266,6 +270,21 @@ struct ModSettingsBuildTable {
     uint32_t add_text;
     uint32_t calc_text_size;
     uint32_t dummy;
+};
+
+constexpr ModSettingsBuildTable kModSettings27489676 = {
+    0x18DC830u,
+    {0x959B7Du, 0x98F226u, 0x9F5463u, 0xA0C6C0u},
+    0x1350320u, 0x18A9240u,
+    0x131F564u, 0x13DA260u,
+    0x22C18F0u,
+    0x18A9310u, 0x18A9330u, 0x18A9E70u, 0x18A3F30u,
+    0x139AE40u, 0x13DB330u,
+    0x1396580u, 0x18CAC90u, 0x18D75B0u,
+    0x13D9380u, 0x13DA240u, 0x139AFF0u, 0x13DBD90u,
+    0x18A3D40u,
+    0x1949AA0u, 0x18A0260u, 0x18A3ED0u, 0x1903360u,
+    0x1903250u, 0x1918B80u, 0x18A0800u, 0x1939610u,
 };
 
 constexpr ModSettingsBuildTable kModSettings27427751 = {
@@ -409,7 +428,6 @@ uint32_t g_native_load_tid = 0u;
 
 HANDLE g_log_handle = nullptr;
 constexpr size_t kBootstrapLogCap = 16384u;
-char g_log_buf[kBootstrapLogCap]{};
 size_t g_log_buf_used = 0u;
 uint32_t g_bootstrap_tid = 0u;
 uint8_t g_log_buffering = 0u;
@@ -420,25 +438,42 @@ inline uint32_t current_win64_tid() {
     return tid;
 }
 
+inline void* host_valloc(size_t bytes) {
+    return VirtualAlloc(nullptr, bytes, kMemCommit | kMemReserve, kPageReadWrite);
+}
+
+inline void host_vfree(void* ptr) {
+    if (ptr)
+        VirtualFree(ptr, 0u, kMemRelease);
+}
+
+template <typename T>
+struct ScopedVAlloc {
+    T* ptr = nullptr;
+    explicit ScopedVAlloc(size_t count = 1u)
+        : ptr(static_cast<T*>(host_valloc(count * sizeof(T)))) {}
+    ~ScopedVAlloc() { host_vfree(ptr); }
+    ScopedVAlloc(const ScopedVAlloc&) = delete;
+    ScopedVAlloc& operator=(const ScopedVAlloc&) = delete;
+    explicit operator bool() const { return ptr != nullptr; }
+    T* get() const { return ptr; }
+    T* operator->() const { return ptr; }
+    T& operator[](size_t i) const { return ptr[i]; }
+};
+
 uint8_t* g_trampoline_slab = nullptr;
 size_t g_trampoline_used = 0;
 
-CallHookRecord g_call_hooks[kMaxHooks]{};
 size_t g_call_hook_count = 0;
-SdlHookRecord g_sdl_hooks[kMaxHooks]{};
 size_t g_sdl_hook_count = 0;
-JumpHookRecord g_jump_hooks[kMaxHooks]{};
 size_t g_jump_hook_count = 0;
-PatchRecord g_patches[kMaxHooks]{};
 size_t g_patch_count = 0;
 
-GraphicsRowRecord g_graphics_rows[kMaxGraphicsRows]{};
 size_t g_graphics_row_count = 0;
 bool g_graphics_tail_hooked = false;
 uint32_t g_graphics_row_height_off = kGraphicsRowHeightOff27184849;
 bool g_graphics_row_height_indirect = false;
 
-ModSettingsSectionRecord g_mod_settings_sections[kMaxModSettingsSections]{};
 float g_mod_settings_section_heights[kMaxModSettingsSections]{};
 size_t g_mod_settings_count = 0;
 size_t g_mod_settings_page = 0;
@@ -454,16 +489,12 @@ GetForegroundWindowFn g_user32_get_foreground_window = nullptr;
 GetWindowThreadProcessIdFn g_user32_get_window_pid = nullptr;
 bool g_user32_probed = false;
 
-ServiceRegistry g_services{};
 uint64_t g_service_init_context = 0u;
 // Other threads read the immutable prefix while the init thread stages new entries.
 size_t g_committed_service_count = 0u;
-PostInitRegistry g_post_init{};
-ChainloadList g_chainloads{};
 HMODULE g_chainload_handles[kMaxChainloads]{};
 uint8_t g_chainload_states[kMaxChainloads]{};
 size_t g_chainload_ready_count = 0;
-ChainloadEntry g_chainload_entries[kMaxChainloadInventory]{};
 size_t g_chainload_entry_count = 0;
 
 struct VfsSlotState {
@@ -474,14 +505,62 @@ struct VfsSlotState {
     uint32_t patched_slots;
     uint32_t patched_modules;
 };
-VfsSlotState g_vfs_slots[kMaxChainloads]{};
+
+// Persistent host tables allocated once via VirtualAlloc during Phase 1 bootstrap
+// so version.dll keeps a minimal .data/.bss footprint on disk and in PE headers.
+struct HostHeapState {
+    char log_buf[kBootstrapLogCap];
+    CallHookRecord call_hooks[kMaxHooks];
+    SdlHookRecord sdl_hooks[kMaxHooks];
+    JumpHookRecord jump_hooks[kMaxHooks];
+    PatchRecord patches[kMaxHooks];
+    GraphicsRowRecord graphics_rows[kMaxGraphicsRows];
+    ModSettingsSectionRecord mod_settings_sections[kMaxModSettingsSections];
+    ServiceRegistry services;
+    PostInitRegistry post_init;
+    ChainloadList chainloads;
+    ChainloadEntry chainload_entries[kMaxChainloadInventory];
+    VfsSlotState vfs_slots[kMaxChainloads];
+    dt_host_ui::ModsMenuState mods_menu;
+    HookTransaction tx;
+    DiscoveredPlugin plugins[kMaxMods];
+    DtHostApi plugin_apis[kMaxMods];
+    char plugin_mod_dirs[kMaxMods][kMaxPath];
+    char config_buffer[kConfigCapacity];
+    char ingame_config_buffer[kConfigCapacity];
+    char diag_buffer[kConfigCapacity];
+};
+
+HostHeapState* g_heap = nullptr;
+
+inline bool ensure_host_heap() {
+    if (__atomic_load_n(&g_heap, __ATOMIC_ACQUIRE) != nullptr)
+        return true;
+    auto* mem = static_cast<HostHeapState*>(host_valloc(sizeof(HostHeapState)));
+    if (!mem)
+        return false;
+    __atomic_store_n(&g_heap, mem, __ATOMIC_RELEASE);
+    return true;
+}
+
+inline HostHeapState* try_host_heap() {
+    return __atomic_load_n(&g_heap, __ATOMIC_ACQUIRE);
+}
+
+inline HostHeapState& host_heap() {
+    return *__atomic_load_n(&g_heap, __ATOMIC_ACQUIRE);
+}
 
 size_t patch_module_iat_for_vfs_slot(HMODULE mod, size_t slot);
 
 template <size_t Slot>
 struct VfsThunks {
+    static inline VfsSlotState& slot_state() {
+        return host_heap().vfs_slots[Slot];
+    }
+
     static inline void* load_orig(VfsApiId id) {
-        return __atomic_load_n(&g_vfs_slots[Slot].orig[static_cast<size_t>(id)], __ATOMIC_ACQUIRE);
+        return __atomic_load_n(&slot_state().orig[static_cast<size_t>(id)], __ATOMIC_ACQUIRE);
     }
 
     static HANDLE __stdcall hk_CreateFileW(
@@ -493,7 +572,7 @@ struct VfsThunks {
         if (!fn)
             return invalid_handle();
         char16_t buf[kVfsMaxPath];
-        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, slot_state().target_rel_w, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff, access, share, sa, disp, flags, tmpl);
     }
@@ -507,7 +586,7 @@ struct VfsThunks {
         if (!fn)
             return invalid_handle();
         char buf[kVfsMaxPath];
-        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, slot_state().target_rel_a, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff, access, share, sa, disp, flags, tmpl);
     }
@@ -521,7 +600,7 @@ struct VfsThunks {
         if (!fn)
             return invalid_handle();
         char16_t buf[kVfsMaxPath];
-        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, slot_state().target_rel_w, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff, access, share, disp, ext_params);
     }
@@ -531,7 +610,7 @@ struct VfsThunks {
         if (!fn)
             return invalid_handle();
         char16_t buf[kVfsMaxPath];
-        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, slot_state().target_rel_w, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff, find_data);
     }
@@ -541,7 +620,7 @@ struct VfsThunks {
         if (!fn)
             return invalid_handle();
         char buf[kVfsMaxPath];
-        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, slot_state().target_rel_a, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff, find_data);
     }
@@ -555,7 +634,7 @@ struct VfsThunks {
         if (!fn)
             return invalid_handle();
         char16_t buf[kVfsMaxPath];
-        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, slot_state().target_rel_w, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff, info_lvl, find_data, search_op, filter, flags);
     }
@@ -569,7 +648,7 @@ struct VfsThunks {
         if (!fn)
             return invalid_handle();
         char buf[kVfsMaxPath];
-        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, slot_state().target_rel_a, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff, info_lvl, find_data, search_op, filter, flags);
     }
@@ -579,7 +658,7 @@ struct VfsThunks {
         if (!fn)
             return 0xFFFFFFFFu;
         char16_t buf[kVfsMaxPath];
-        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, slot_state().target_rel_w, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff);
     }
@@ -589,7 +668,7 @@ struct VfsThunks {
         if (!fn)
             return 0xFFFFFFFFu;
         char buf[kVfsMaxPath];
-        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, slot_state().target_rel_a, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff);
     }
@@ -601,7 +680,7 @@ struct VfsThunks {
         if (!fn)
             return 0;
         char16_t buf[kVfsMaxPath];
-        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, slot_state().target_rel_w, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff, info_lvl, info);
     }
@@ -613,7 +692,7 @@ struct VfsThunks {
         if (!fn)
             return 0;
         char buf[kVfsMaxPath];
-        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, slot_state().target_rel_a, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff, info_lvl, info);
     }
@@ -623,7 +702,7 @@ struct VfsThunks {
         if (!fn)
             return 0;
         char16_t buf[kVfsMaxPath];
-        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, slot_state().target_rel_w, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff, sa);
     }
@@ -633,7 +712,7 @@ struct VfsThunks {
         if (!fn)
             return 0;
         char buf[kVfsMaxPath];
-        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, slot_state().target_rel_a, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff, sa);
     }
@@ -643,7 +722,7 @@ struct VfsThunks {
         if (!fn)
             return 0;
         char16_t buf[kVfsMaxPath];
-        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, slot_state().target_rel_w, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff);
     }
@@ -653,7 +732,7 @@ struct VfsThunks {
         if (!fn)
             return 0;
         char buf[kVfsMaxPath];
-        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, slot_state().target_rel_a, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff);
     }
@@ -663,7 +742,7 @@ struct VfsThunks {
         if (!fn)
             return 0;
         char16_t buf[kVfsMaxPath];
-        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, slot_state().target_rel_w, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff);
     }
@@ -673,7 +752,7 @@ struct VfsThunks {
         if (!fn)
             return 0;
         char buf[kVfsMaxPath];
-        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, slot_state().target_rel_a, buf, kVfsMaxPath)
             ? buf : path;
         return fn(eff);
     }
@@ -684,9 +763,9 @@ struct VfsThunks {
             return 0;
         char16_t buf_a[kVfsMaxPath];
         char16_t buf_b[kVfsMaxPath];
-        const char16_t* es = rewrite_isolated_mods_path_w(src, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_a, kVfsMaxPath)
+        const char16_t* es = rewrite_isolated_mods_path_w(src, g_game_dir_w, slot_state().target_rel_w, buf_a, kVfsMaxPath)
             ? buf_a : src;
-        const char16_t* ed = rewrite_isolated_mods_path_w(dst, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_b, kVfsMaxPath)
+        const char16_t* ed = rewrite_isolated_mods_path_w(dst, g_game_dir_w, slot_state().target_rel_w, buf_b, kVfsMaxPath)
             ? buf_b : dst;
         return fn(es, ed);
     }
@@ -697,9 +776,9 @@ struct VfsThunks {
             return 0;
         char buf_a[kVfsMaxPath];
         char buf_b[kVfsMaxPath];
-        const char* es = rewrite_isolated_mods_path_a(src, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf_a, kVfsMaxPath)
+        const char* es = rewrite_isolated_mods_path_a(src, g_game_dir, slot_state().target_rel_a, buf_a, kVfsMaxPath)
             ? buf_a : src;
-        const char* ed = rewrite_isolated_mods_path_a(dst, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf_b, kVfsMaxPath)
+        const char* ed = rewrite_isolated_mods_path_a(dst, g_game_dir, slot_state().target_rel_a, buf_b, kVfsMaxPath)
             ? buf_b : dst;
         return fn(es, ed);
     }
@@ -712,9 +791,9 @@ struct VfsThunks {
             return 0;
         char16_t buf_a[kVfsMaxPath];
         char16_t buf_b[kVfsMaxPath];
-        const char16_t* es = rewrite_isolated_mods_path_w(src, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_a, kVfsMaxPath)
+        const char16_t* es = rewrite_isolated_mods_path_w(src, g_game_dir_w, slot_state().target_rel_w, buf_a, kVfsMaxPath)
             ? buf_a : src;
-        const char16_t* ed = rewrite_isolated_mods_path_w(dst, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_b, kVfsMaxPath)
+        const char16_t* ed = rewrite_isolated_mods_path_w(dst, g_game_dir_w, slot_state().target_rel_w, buf_b, kVfsMaxPath)
             ? buf_b : dst;
         return fn(es, ed, flags);
     }
@@ -727,9 +806,9 @@ struct VfsThunks {
             return 0;
         char buf_a[kVfsMaxPath];
         char buf_b[kVfsMaxPath];
-        const char* es = rewrite_isolated_mods_path_a(src, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf_a, kVfsMaxPath)
+        const char* es = rewrite_isolated_mods_path_a(src, g_game_dir, slot_state().target_rel_a, buf_a, kVfsMaxPath)
             ? buf_a : src;
-        const char* ed = rewrite_isolated_mods_path_a(dst, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf_b, kVfsMaxPath)
+        const char* ed = rewrite_isolated_mods_path_a(dst, g_game_dir, slot_state().target_rel_a, buf_b, kVfsMaxPath)
             ? buf_b : dst;
         return fn(es, ed, flags);
     }
@@ -742,9 +821,9 @@ struct VfsThunks {
             return 0;
         char16_t buf_a[kVfsMaxPath];
         char16_t buf_b[kVfsMaxPath];
-        const char16_t* es = rewrite_isolated_mods_path_w(src, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_a, kVfsMaxPath)
+        const char16_t* es = rewrite_isolated_mods_path_w(src, g_game_dir_w, slot_state().target_rel_w, buf_a, kVfsMaxPath)
             ? buf_a : src;
-        const char16_t* ed = rewrite_isolated_mods_path_w(dst, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_b, kVfsMaxPath)
+        const char16_t* ed = rewrite_isolated_mods_path_w(dst, g_game_dir_w, slot_state().target_rel_w, buf_b, kVfsMaxPath)
             ? buf_b : dst;
         return fn(es, ed, fail_if_exists);
     }
@@ -757,9 +836,9 @@ struct VfsThunks {
             return 0;
         char buf_a[kVfsMaxPath];
         char buf_b[kVfsMaxPath];
-        const char* es = rewrite_isolated_mods_path_a(src, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf_a, kVfsMaxPath)
+        const char* es = rewrite_isolated_mods_path_a(src, g_game_dir, slot_state().target_rel_a, buf_a, kVfsMaxPath)
             ? buf_a : src;
-        const char* ed = rewrite_isolated_mods_path_a(dst, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf_b, kVfsMaxPath)
+        const char* ed = rewrite_isolated_mods_path_a(dst, g_game_dir, slot_state().target_rel_a, buf_b, kVfsMaxPath)
             ? buf_b : dst;
         return fn(es, ed, fail_if_exists);
     }
@@ -772,9 +851,9 @@ struct VfsThunks {
             return static_cast<int32_t>(0x80004005u);
         char16_t buf_a[kVfsMaxPath];
         char16_t buf_b[kVfsMaxPath];
-        const char16_t* es = rewrite_isolated_mods_path_w(src, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_a, kVfsMaxPath)
+        const char16_t* es = rewrite_isolated_mods_path_w(src, g_game_dir_w, slot_state().target_rel_w, buf_a, kVfsMaxPath)
             ? buf_a : src;
-        const char16_t* ed = rewrite_isolated_mods_path_w(dst, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_b, kVfsMaxPath)
+        const char16_t* ed = rewrite_isolated_mods_path_w(dst, g_game_dir_w, slot_state().target_rel_w, buf_b, kVfsMaxPath)
             ? buf_b : dst;
         return fn(es, ed, ext_params);
     }
@@ -784,10 +863,10 @@ struct VfsThunks {
         if (!fn)
             return nullptr;
         char16_t buf[kVfsMaxPath];
-        const bool rw = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath);
+        const bool rw = rewrite_isolated_mods_path_w(path, g_game_dir_w, slot_state().target_rel_w, buf, kVfsMaxPath);
         const char16_t* eff = rw ? buf : path;
         HMODULE child = fn(eff);
-        if (child && (rw || is_path_under_isolated_dir_w(eff, g_game_dir_w, g_vfs_slots[Slot].target_rel_w)))
+        if (child && (rw || is_path_under_isolated_dir_w(eff, g_game_dir_w, slot_state().target_rel_w)))
             patch_module_iat_for_vfs_slot(child, Slot);
         return child;
     }
@@ -797,10 +876,10 @@ struct VfsThunks {
         if (!fn)
             return nullptr;
         char buf[kVfsMaxPath];
-        const bool rw = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath);
+        const bool rw = rewrite_isolated_mods_path_a(path, g_game_dir, slot_state().target_rel_a, buf, kVfsMaxPath);
         const char* eff = rw ? buf : path;
         HMODULE child = fn(eff);
-        if (child && (rw || is_path_under_isolated_dir_a(eff, g_game_dir, g_vfs_slots[Slot].target_rel_a)))
+        if (child && (rw || is_path_under_isolated_dir_a(eff, g_game_dir, slot_state().target_rel_a)))
             patch_module_iat_for_vfs_slot(child, Slot);
         return child;
     }
@@ -812,11 +891,11 @@ struct VfsThunks {
         if (!fn)
             return nullptr;
         char16_t buf[kVfsMaxPath];
-        const bool rw = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath);
+        const bool rw = rewrite_isolated_mods_path_w(path, g_game_dir_w, slot_state().target_rel_w, buf, kVfsMaxPath);
         const char16_t* eff = rw ? buf : path;
         HMODULE child = fn(eff, file, flags);
         if (child && (flags & 0x62u) == 0u
-            && (rw || is_path_under_isolated_dir_w(eff, g_game_dir_w, g_vfs_slots[Slot].target_rel_w)))
+            && (rw || is_path_under_isolated_dir_w(eff, g_game_dir_w, slot_state().target_rel_w)))
             patch_module_iat_for_vfs_slot(child, Slot);
         return child;
     }
@@ -828,11 +907,11 @@ struct VfsThunks {
         if (!fn)
             return nullptr;
         char buf[kVfsMaxPath];
-        const bool rw = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath);
+        const bool rw = rewrite_isolated_mods_path_a(path, g_game_dir, slot_state().target_rel_a, buf, kVfsMaxPath);
         const char* eff = rw ? buf : path;
         HMODULE child = fn(eff, file, flags);
         if (child && (flags & 0x62u) == 0u
-            && (rw || is_path_under_isolated_dir_a(eff, g_game_dir, g_vfs_slots[Slot].target_rel_a)))
+            && (rw || is_path_under_isolated_dir_a(eff, g_game_dir, slot_state().target_rel_a)))
             patch_module_iat_for_vfs_slot(child, Slot);
         return child;
     }
@@ -892,7 +971,7 @@ bool is_own_vfs_thunk(const void* fn) {
 void ensure_isolated_mods_dir_w(const char16_t* game_dir_w, const char16_t* target_rel_w) {
     if (!game_dir_w || !game_dir_w[0] || !target_rel_w || !target_rel_w[0])
         return;
-    static char16_t cur[kVfsMaxPath];
+    char16_t cur[kVfsMaxPath];
     size_t len = 0u;
     while (game_dir_w[len] && len + 2u < kVfsMaxPath) {
         cur[len] = game_dir_w[len];
@@ -918,7 +997,8 @@ void ensure_isolated_mods_dir_w(const char16_t* game_dir_w, const char16_t* targ
 }
 
 size_t patch_module_iat_for_vfs_slot(HMODULE mod, size_t slot) {
-    if (slot >= kMaxChainloads || !g_vfs_slots[slot].active)
+    auto* heap = try_host_heap();
+    if (!heap || slot >= kMaxChainloads || !heap->vfs_slots[slot].active)
         return 0u;
     if (!mod || mod == g_self_module || mod == reinterpret_cast<HMODULE>(g_exe_base))
         return 0u;
@@ -931,11 +1011,11 @@ size_t patch_module_iat_for_vfs_slot(HMODULE mod, size_t slot) {
         [](const void* p) -> bool {
             return is_own_vfs_thunk(p);
         },
-        [slot](VfsApiId id, void** iat_slot, void* cur, void* thunk) -> bool {
+        [heap, slot](VfsApiId id, void** iat_slot, void* cur, void* thunk) -> bool {
             const size_t idx = static_cast<size_t>(id);
             void* expected = nullptr;
             __atomic_compare_exchange_n(
-                &g_vfs_slots[slot].orig[idx], &expected, cur, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE
+                &heap->vfs_slots[slot].orig[idx], &expected, cur, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE
             );
             DWORD old_prot = 0u;
             if (!VirtualProtect(iat_slot, sizeof(void*), kPageReadWrite, &old_prot))
@@ -947,13 +1027,12 @@ size_t patch_module_iat_for_vfs_slot(HMODULE mod, size_t slot) {
         }
     );
     if (patched > 0u) {
-        __atomic_add_fetch(&g_vfs_slots[slot].patched_slots, static_cast<uint32_t>(patched), __ATOMIC_RELAXED);
-        __atomic_add_fetch(&g_vfs_slots[slot].patched_modules, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&heap->vfs_slots[slot].patched_slots, static_cast<uint32_t>(patched), __ATOMIC_RELAXED);
+        __atomic_add_fetch(&heap->vfs_slots[slot].patched_modules, 1u, __ATOMIC_RELAXED);
     }
     return patched;
 }
 HostUiConfig g_ui_config{};
-dt_host_ui::ModsMenuState g_mods_menu{};
 dt_host_ui::PausePanelLifetime g_pause_panel{};
 uint32_t g_unextracted_zip_count = 0u;
 
@@ -962,18 +1041,10 @@ void (*g_ms_title_same_line_chain)(float, float) = nullptr;
 void (*g_ms_pause_end_card_chain)(void*) = nullptr;
 dt_host_ui::UiFuncs g_ui_funcs{};
 
-HookTransaction g_tx{};
-
-DiscoveredPlugin g_plugins[kMaxMods]{};
 size_t g_plugin_count = 0;
-DtHostApi g_plugin_apis[kMaxMods]{};
-char g_plugin_mod_dirs[kMaxMods][kMaxPath]{};
 
 char g_base_config_hash[65]{};
 bool g_base_config_valid = false;
-char g_config_buffer[kConfigCapacity]{};
-char g_ingame_config_buffer[kConfigCapacity]{};
-char g_diag_buffer[kConfigCapacity]{};
 
 void wide_to_utf8(const char16_t* src, char* dst, size_t cap) {
     if (!cap)
@@ -1028,13 +1099,13 @@ void utf8_to_wide(const char* src, char16_t* dst, size_t cap) {
 }
 
 void flush_bootstrap_log() {
-    if (g_log_buf_used == 0u)
+    auto* heap = try_host_heap();
+    if (!heap || g_log_buf_used == 0u)
         return;
-    g_log_buf[g_log_buf_used] = '\0';
-    OutputDebugStringA(g_log_buf);
+    heap->log_buf[g_log_buf_used] = '\0';
     if (g_log_handle && g_log_handle != invalid_handle()) {
         DWORD written = 0;
-        WriteFile(g_log_handle, g_log_buf, static_cast<DWORD>(g_log_buf_used), &written, nullptr);
+        WriteFile(g_log_handle, heap->log_buf, static_cast<DWORD>(g_log_buf_used), &written, nullptr);
     }
     g_log_buf_used = 0u;
 }
@@ -1050,12 +1121,13 @@ void host_log(uint32_t level, const char* tag, const char* msg) {
     cstr_append(line, sizeof(line), msg ? msg : "");
     cstr_append(line, sizeof(line), "\r\n");
     const size_t len = cstr_len(line);
-    if (__atomic_load_n(&g_log_buffering, __ATOMIC_ACQUIRE) != 0u
+    auto* heap = try_host_heap();
+    if (heap && __atomic_load_n(&g_log_buffering, __ATOMIC_ACQUIRE) != 0u
         && current_win64_tid() == g_bootstrap_tid) {
         if (len + 1u < kBootstrapLogCap) {
             if (g_log_buf_used + len >= kBootstrapLogCap - 1u)
                 flush_bootstrap_log();
-            memcpy(g_log_buf + g_log_buf_used, line, len);
+            memcpy(heap->log_buf + g_log_buf_used, line, len);
             g_log_buf_used += len;
             // Flush immediately on warnings/errors so diagnostics are never lost on crash.
             if (level == DT_LOG_WARN || level == DT_LOG_ERROR)
@@ -1064,7 +1136,6 @@ void host_log(uint32_t level, const char* tag, const char* msg) {
         }
         flush_bootstrap_log();
     }
-    OutputDebugStringA(line);
     if (g_log_handle && g_log_handle != invalid_handle()) {
         DWORD written = 0;
         WriteFile(g_log_handle, line, static_cast<DWORD>(len), &written, nullptr);
@@ -1088,17 +1159,17 @@ bool write_protected(void* dst, const void* src, size_t len) {
 
 bool write_protected_tx(void* dst, const void* src, size_t len) {
     uint8_t orig[32];
-    if (g_tx.active) {
-        if (g_tx.write_count >= kMaxTxWrites || len > sizeof(orig)) {
-            g_tx.overflowed = true;
+    if (host_heap().tx.active) {
+        if (host_heap().tx.write_count >= kMaxTxWrites || len > sizeof(orig)) {
+            host_heap().tx.overflowed = true;
             return false;
         }
         memcpy(orig, dst, len);
     }
     if (!write_protected(dst, src, len))
         return false;
-    if (g_tx.active)
-        g_tx.record_write(dst, orig, len);
+    if (host_heap().tx.active)
+        host_heap().tx.record_write(dst, orig, len);
     return true;
 }
 
@@ -1188,16 +1259,16 @@ bool compute_rel32(uintptr_t site_end, uintptr_t target, int32_t& out_rel) {
 }
 
 uint32_t api_patch_bytes(uint32_t rva, const uint8_t* expected, const uint8_t* replacement, size_t len) {
-    if (!g_tx.active)
+    if (!host_heap().tx.active)
         return DT_MOD_ERR_INVALID_ARG;
     if (!expected || !replacement || !rva_range_valid(rva, len, g_exe_image_size) || len > 32u)
         return DT_MOD_ERR_INVALID_ARG;
     if (has_hook_overlap(rva, static_cast<uint32_t>(len),
-                         g_call_hooks, g_call_hook_count,
-                         g_sdl_hooks, g_sdl_hook_count,
-                         g_jump_hooks, g_jump_hook_count,
+                         host_heap().call_hooks, g_call_hook_count,
+                         host_heap().sdl_hooks, g_sdl_hook_count,
+                         host_heap().jump_hooks, g_jump_hook_count,
                          0xFFFFFFFFu, 0xFFFFFFFFu,
-                         g_patches, g_patch_count,
+                         host_heap().patches, g_patch_count,
                          true))
         return DT_MOD_ERR_CONFLICT;
     auto* site = static_cast<uint8_t*>(resolve_rva(rva));
@@ -1212,7 +1283,7 @@ uint32_t api_patch_bytes(uint32_t rva, const uint8_t* expected, const uint8_t* r
     if (matches_replacement)
         return DT_MOD_OK;
     for (size_t i = 0; i < g_patch_count; ++i) {
-        if (g_patches[i].rva == rva && g_patches[i].length == static_cast<uint32_t>(len))
+        if (host_heap().patches[i].rva == rva && host_heap().patches[i].length == static_cast<uint32_t>(len))
             return DT_MOD_ERR_CONFLICT;
     }
     if (!matches_expected)
@@ -1221,7 +1292,7 @@ uint32_t api_patch_bytes(uint32_t rva, const uint8_t* expected, const uint8_t* r
         return DT_MOD_ERR_LIMIT_REACHED;
     if (!write_protected_tx(site, replacement, len))
         return DT_MOD_ERR_PROTECT_FAILED;
-    g_patches[g_patch_count++] = {rva, static_cast<uint32_t>(len)};
+    host_heap().patches[g_patch_count++] = {rva, static_cast<uint32_t>(len)};
     return DT_MOD_OK;
 }
 
@@ -1255,16 +1326,16 @@ bool is_committed_exec_address(uintptr_t addr) {
 }
 
 uint32_t api_hook_call(uint32_t call_rva, uint32_t expected_target_rva, void* replacement, void** out_orig) {
-    if (!g_tx.active)
+    if (!host_heap().tx.active)
         return DT_MOD_ERR_INVALID_ARG;
     if (!replacement || !rva_range_valid(call_rva, 5u, g_exe_image_size))
         return DT_MOD_ERR_INVALID_ARG;
     if (has_hook_overlap(call_rva, 5u,
-                         g_call_hooks, g_call_hook_count,
-                         g_sdl_hooks, g_sdl_hook_count,
-                         g_jump_hooks, g_jump_hook_count,
+                         host_heap().call_hooks, g_call_hook_count,
+                         host_heap().sdl_hooks, g_sdl_hook_count,
+                         host_heap().jump_hooks, g_jump_hook_count,
                          call_rva, 0xFFFFFFFFu,
-                         g_patches, g_patch_count))
+                         host_heap().patches, g_patch_count))
         return DT_MOD_ERR_CONFLICT;
     auto* site = static_cast<uint8_t*>(resolve_rva(call_rva));
     const uintptr_t site_va = reinterpret_cast<uintptr_t>(site);
@@ -1272,8 +1343,8 @@ uint32_t api_hook_call(uint32_t call_rva, uint32_t expected_target_rva, void* re
     CallHookRecord* existing = nullptr;
     size_t existing_idx = 0;
     for (size_t i = 0; i < g_call_hook_count; ++i) {
-        if (g_call_hooks[i].site_rva == call_rva) {
-            existing = &g_call_hooks[i];
+        if (host_heap().call_hooks[i].site_rva == call_rva) {
+            existing = &host_heap().call_hooks[i];
             existing_idx = i;
             break;
         }
@@ -1349,26 +1420,26 @@ uint32_t api_hook_call(uint32_t call_rva, uint32_t expected_target_rva, void* re
     if (out_orig)
         *out_orig = prev_target;
     if (existing) {
-        g_tx.record_chain(1u, existing_idx, existing->current_target);
+        host_heap().tx.record_chain(1u, existing_idx, existing->current_target);
         existing->current_target = replacement;
     } else {
-        g_call_hooks[g_call_hook_count++] = {call_rva, expected_target_rva, opcode, replacement};
+        host_heap().call_hooks[g_call_hook_count++] = {call_rva, expected_target_rva, opcode, replacement};
     }
     return DT_MOD_OK;
 }
 
 uint32_t api_hook_sdl_thunk(uint32_t thunk_rva, uint32_t slot_rva, void* replacement, void** out_orig) {
-    if (!g_tx.active)
+    if (!host_heap().tx.active)
         return DT_MOD_ERR_INVALID_ARG;
     if (!replacement || !rva_range_valid(thunk_rva, 7u, g_exe_image_size)
         || !rva_range_valid(slot_rva, 8u, g_exe_image_size))
         return DT_MOD_ERR_INVALID_ARG;
     if (has_hook_overlap(thunk_rva, 7u,
-                         g_call_hooks, g_call_hook_count,
-                         g_sdl_hooks, g_sdl_hook_count,
-                         g_jump_hooks, g_jump_hook_count,
+                         host_heap().call_hooks, g_call_hook_count,
+                         host_heap().sdl_hooks, g_sdl_hook_count,
+                         host_heap().jump_hooks, g_jump_hook_count,
                          0xFFFFFFFFu, thunk_rva,
-                         g_patches, g_patch_count))
+                         host_heap().patches, g_patch_count))
         return DT_MOD_ERR_CONFLICT;
     auto* site = static_cast<uint8_t*>(resolve_rva(thunk_rva));
     const uintptr_t site_va = reinterpret_cast<uintptr_t>(site);
@@ -1377,8 +1448,8 @@ uint32_t api_hook_sdl_thunk(uint32_t thunk_rva, uint32_t slot_rva, void* replace
     SdlHookRecord* existing = nullptr;
     size_t existing_idx = 0;
     for (size_t i = 0; i < g_sdl_hook_count; ++i) {
-        if (g_sdl_hooks[i].thunk_rva == thunk_rva) {
-            existing = &g_sdl_hooks[i];
+        if (host_heap().sdl_hooks[i].thunk_rva == thunk_rva) {
+            existing = &host_heap().sdl_hooks[i];
             existing_idx = i;
             break;
         }
@@ -1428,25 +1499,25 @@ uint32_t api_hook_sdl_thunk(uint32_t thunk_rva, uint32_t slot_rva, void* replace
     if (out_orig)
         *out_orig = prev_target;
     if (existing) {
-        g_tx.record_chain(2u, existing_idx, existing->current_target);
+        host_heap().tx.record_chain(2u, existing_idx, existing->current_target);
         existing->current_target = replacement;
     } else {
-        g_sdl_hooks[g_sdl_hook_count++] = {thunk_rva, slot_rva, replacement};
+        host_heap().sdl_hooks[g_sdl_hook_count++] = {thunk_rva, slot_rva, replacement};
     }
     return DT_MOD_OK;
 }
 
 uint32_t api_hook_jump(uint32_t site_rva, const uint8_t* expected, size_t len, void* replacement, void** out_continue) {
-    if (!g_tx.active)
+    if (!host_heap().tx.active)
         return DT_MOD_ERR_INVALID_ARG;
     if (!expected || !replacement || len < 5 || len > 32 || !rva_range_valid(site_rva, len, g_exe_image_size))
         return DT_MOD_ERR_INVALID_ARG;
     if (has_hook_overlap(site_rva, static_cast<uint32_t>(len),
-                         g_call_hooks, g_call_hook_count,
-                         g_sdl_hooks, g_sdl_hook_count,
-                         g_jump_hooks, g_jump_hook_count,
+                         host_heap().call_hooks, g_call_hook_count,
+                         host_heap().sdl_hooks, g_sdl_hook_count,
+                         host_heap().jump_hooks, g_jump_hook_count,
                          0xFFFFFFFFu, 0xFFFFFFFFu,
-                         g_patches, g_patch_count))
+                         host_heap().patches, g_patch_count))
         return DT_MOD_ERR_CONFLICT;
     if (g_jump_hook_count >= kMaxHooks)
         return DT_MOD_ERR_LIMIT_REACHED;
@@ -1478,7 +1549,7 @@ uint32_t api_hook_jump(uint32_t site_rva, const uint8_t* expected, size_t len, v
 
     if (out_continue)
         *out_continue = reinterpret_cast<void*>(site_va + len);
-    g_jump_hooks[g_jump_hook_count++] = {site_rva, static_cast<uint32_t>(len)};
+    host_heap().jump_hooks[g_jump_hook_count++] = {site_rva, static_cast<uint32_t>(len)};
     return DT_MOD_OK;
 }
 
@@ -1487,35 +1558,35 @@ extern "C" void dt_host_graphics_row_trampoline_rbx();
 extern "C" void* dt_host_stock_graphics_tail = nullptr;
 
 void rollback_plugin_transaction() {
-    if (!g_tx.active)
+    if (!host_heap().tx.active)
         return;
-    if (g_tx.overflowed)
+    if (host_heap().tx.overflowed)
         host_log(DT_LOG_WARN, "host", "Transaction write/chain buffer overflowed during rollback");
     // Restore bytes in reverse write order so stacked writes unwind cleanly.
-    for (size_t i = g_tx.write_count; i > 0; --i) {
-        const auto& w = g_tx.writes[i - 1];
+    for (size_t i = host_heap().tx.write_count; i > 0; --i) {
+        const auto& w = host_heap().tx.writes[i - 1];
         write_protected(w.dst, w.orig_bytes, w.len);
     }
-    for (size_t i = g_tx.chain_count; i > 0; --i) {
-        const auto& c = g_tx.chains[i - 1];
-        if (c.kind == 1u && c.index < g_tx.saved_call_count)
-            g_call_hooks[c.index].current_target = c.prev_target;
-        else if (c.kind == 2u && c.index < g_tx.saved_sdl_count)
-            g_sdl_hooks[c.index].current_target = c.prev_target;
+    for (size_t i = host_heap().tx.chain_count; i > 0; --i) {
+        const auto& c = host_heap().tx.chains[i - 1];
+        if (c.kind == 1u && c.index < host_heap().tx.saved_call_count)
+            host_heap().call_hooks[c.index].current_target = c.prev_target;
+        else if (c.kind == 2u && c.index < host_heap().tx.saved_sdl_count)
+            host_heap().sdl_hooks[c.index].current_target = c.prev_target;
     }
-    g_call_hook_count = g_tx.saved_call_count;
-    g_sdl_hook_count = g_tx.saved_sdl_count;
-    g_jump_hook_count = g_tx.saved_jump_count;
-    g_patch_count = g_tx.saved_patch_count;
-    g_graphics_row_count = g_tx.saved_graphics_row_count;
-    g_mod_settings_count = g_tx.saved_mod_settings_count;
-    g_services.rollback_to(g_tx.saved_service_count);
-    g_post_init.rollback_to(g_tx.saved_post_init_count);
-    g_trampoline_used = g_tx.saved_trampoline_used;
-    g_graphics_tail_hooked = g_tx.saved_graphics_tail_hooked;
-    g_mod_settings_hooked = g_tx.saved_mod_settings_hooked;
-    dt_host_stock_graphics_tail = g_tx.saved_stock_graphics_tail;
-    g_tx.commit();
+    g_call_hook_count = host_heap().tx.saved_call_count;
+    g_sdl_hook_count = host_heap().tx.saved_sdl_count;
+    g_jump_hook_count = host_heap().tx.saved_jump_count;
+    g_patch_count = host_heap().tx.saved_patch_count;
+    g_graphics_row_count = host_heap().tx.saved_graphics_row_count;
+    g_mod_settings_count = host_heap().tx.saved_mod_settings_count;
+    host_heap().services.rollback_to(host_heap().tx.saved_service_count);
+    host_heap().post_init.rollback_to(host_heap().tx.saved_post_init_count);
+    g_trampoline_used = host_heap().tx.saved_trampoline_used;
+    g_graphics_tail_hooked = host_heap().tx.saved_graphics_tail_hooked;
+    g_mod_settings_hooked = host_heap().tx.saved_mod_settings_hooked;
+    dt_host_stock_graphics_tail = host_heap().tx.saved_stock_graphics_tail;
+    host_heap().tx.commit();
 }
 
 bool find_pe_section(const char* sec_name, uint32_t& out_va, uint32_t& out_size) {
@@ -1646,7 +1717,7 @@ bool scan_graphics_tail_hook(uint32_t& out_call_rva, uint32_t& out_target_rva,
 }
 
 uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
-    if (!g_tx.active)
+    if (!host_heap().tx.active)
         return DT_MOD_ERR_INVALID_ARG;
     if (!cb)
         return DT_MOD_ERR_INVALID_ARG;
@@ -1658,7 +1729,11 @@ uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
         uint32_t row_off = 0;
         bool indirect = false;
         bool use_rbx = false;
-        if (cstr_eq(g_build_id, "27427751")) {
+        if (cstr_eq(g_build_id, "27489676")) {
+            call_rva = kGraphicsTailCall27489676Rva;
+            target_rva = kGraphicsTailTarget27489676Rva;
+            row_off = kGraphicsRowHeightOff27489676;
+        } else if (cstr_eq(g_build_id, "27427751")) {
             call_rva = kGraphicsTailCall27427751Rva;
             target_rva = kGraphicsTailTarget27427751Rva;
             row_off = kGraphicsRowHeightOff27427751;
@@ -1707,7 +1782,7 @@ uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
             host_log(DT_LOG_WARN, "host", "Unsupported build for register_graphics_row (signature scan did not uniquely match)");
             return DT_MOD_ERR_UNSUPPORTED_BUILD;
         }
-        if (cstr_eq(g_build_id, "27427751") || cstr_eq(g_build_id, "27397682") || cstr_eq(g_build_id, "27366926")) {
+        if (cstr_eq(g_build_id, "27489676") || cstr_eq(g_build_id, "27427751") || cstr_eq(g_build_id, "27397682") || cstr_eq(g_build_id, "27366926")) {
             const auto* base = reinterpret_cast<const uint8_t*>(g_exe_base);
             if (!detect_graphics_settings_reg(base + call_rva - 3u, use_rbx) || !use_rbx)
                 return DT_MOD_ERR_BYTES_MISMATCH;
@@ -1727,7 +1802,7 @@ uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
             return rc;
         g_graphics_tail_hooked = true;
     }
-    g_graphics_rows[g_graphics_row_count++] = {cb, user_data};
+    host_heap().graphics_rows[g_graphics_row_count++] = {cb, user_data};
     return DT_MOD_OK;
 }
 
@@ -1749,10 +1824,10 @@ void on_mods_open() {
 
 void set_mod_settings_open_state(bool open) {
     if (open) {
-        if (g_mods_menu.open) {
+        if (host_heap().mods_menu.open) {
             dt_host_ui::close_mods_menu_discard(
-                g_mods_menu, g_plugins, g_plugin_count,
-                g_chainload_entries, g_chainload_entry_count
+                host_heap().mods_menu, host_heap().plugins, g_plugin_count,
+                host_heap().chainload_entries, g_chainload_entry_count
             );
         }
         if (!g_mod_settings_open) {
@@ -1806,13 +1881,13 @@ bool is_game_foreground() {
 
 void host_set_suppress_trust_warning(bool suppress) {
     g_ui_config.suppress_trust_warning = suppress;
-    g_mods_menu.suppress_trust_warning = suppress;
+    host_heap().mods_menu.suppress_trust_warning = suppress;
     uint8_t cur_mods[kMaxMods]{};
     for (size_t i = 0; i < g_plugin_count && i < kMaxMods; ++i)
-        cur_mods[i] = g_plugins[i].enabled ? 1u : 0u;
+        cur_mods[i] = host_heap().plugins[i].enabled ? 1u : 0u;
     uint8_t cur_chain[kMaxChainloadInventory]{};
     for (size_t i = 0; i < g_chainload_entry_count && i < kMaxChainloadInventory; ++i)
-        cur_chain[i] = g_chainload_entries[i].enabled ? 1u : 0u;
+        cur_chain[i] = host_heap().chainload_entries[i].enabled ? 1u : 0u;
     save_ingame_config(cur_mods, g_plugin_count, cur_chain, g_chainload_entry_count, nullptr, 0u);
 }
 
@@ -1894,7 +1969,7 @@ void draw_mod_settings_menu() {
                 ui.set_cursor(cur);
             }
             const float sec_start_y = cur.y;
-            const auto& sec = g_mod_settings_sections[i];
+            const auto& sec = host_heap().mod_settings_sections[i];
             if (sec.title[0] != '\0') {
                 using dt_host_ui::abgr;
                 dt_host_ui::draw_tinted_banner(
@@ -1981,18 +2056,18 @@ void mod_settings_title_hook(float offset, float spacing) {
     const auto& ui = g_ui_funcs;
     if (!ui.paper_button || !ui.same_line)
         return;
-    if (g_mods_menu.ready) {
+    if (host_heap().mods_menu.ready) {
         if (ui.paper_button(title_mods_button_label(g_build_id), 0u, 0u, 1.1f, nullptr)) {
-            if (g_mods_menu.open) {
+            if (host_heap().mods_menu.open) {
                 dt_host_ui::close_mods_menu_discard(
-                    g_mods_menu, g_plugins, g_plugin_count,
-                    g_chainload_entries, g_chainload_entry_count
+                    host_heap().mods_menu, host_heap().plugins, g_plugin_count,
+                    host_heap().chainload_entries, g_chainload_entry_count
                 );
             } else {
                 dt_host_ui::open_mods_menu(
-                    g_mods_menu, host_mods_menu_callbacks(),
-                    g_plugins, g_plugin_count,
-                    g_chainload_entries, g_chainload_entry_count
+                    host_heap().mods_menu, host_mods_menu_callbacks(),
+                    host_heap().plugins, g_plugin_count,
+                    host_heap().chainload_entries, g_chainload_entry_count
                 );
             }
         }
@@ -2010,19 +2085,19 @@ void mod_settings_pause_footer_hook(void* card) {
     const auto& ui = g_ui_funcs;
     if (ui.same_line && ui.paper_button && ui.font_size) {
         const float gap = ui.font_size() * 0.65f;
-        if (g_mods_menu.ready) {
+        if (host_heap().mods_menu.ready) {
             ui.same_line(0.0f, gap);
             if (ui.paper_button("MODS", 1u, 0u, 1.1f, nullptr)) {
-                if (g_mods_menu.open) {
+                if (host_heap().mods_menu.open) {
                     dt_host_ui::close_mods_menu_discard(
-                        g_mods_menu, g_plugins, g_plugin_count,
-                        g_chainload_entries, g_chainload_entry_count
+                        host_heap().mods_menu, host_heap().plugins, g_plugin_count,
+                        host_heap().chainload_entries, g_chainload_entry_count
                     );
                 } else {
                     dt_host_ui::open_mods_menu(
-                        g_mods_menu, host_mods_menu_callbacks(),
-                        g_plugins, g_plugin_count,
-                        g_chainload_entries, g_chainload_entry_count
+                        host_heap().mods_menu, host_mods_menu_callbacks(),
+                        host_heap().plugins, g_plugin_count,
+                        host_heap().chainload_entries, g_chainload_entry_count
                     );
                 }
             }
@@ -2041,22 +2116,22 @@ void mod_settings_render_hook() {
     // Stock can consume an entire ESC tap between two async key polls.
     if (g_pause_panel.begin_render(Site)) {
         set_mod_settings_open_state(false);
-        if (g_mods_menu.open) {
+        if (host_heap().mods_menu.open) {
             dt_host_ui::close_mods_menu_discard(
-                g_mods_menu, g_plugins, g_plugin_count,
-                g_chainload_entries, g_chainload_entry_count
+                host_heap().mods_menu, host_heap().plugins, g_plugin_count,
+                host_heap().chainload_entries, g_chainload_entry_count
             );
         }
     }
-    if (g_mods_menu.ready) {
+    if (host_heap().mods_menu.ready) {
         dt_host_ui::tick_and_draw_mods_menu(
-            g_mods_menu, g_ui_funcs, host_mods_menu_callbacks(),
-            g_plugins, g_plugin_count,
-            g_chainload_entries, g_chainload_entry_count,
+            host_heap().mods_menu, g_ui_funcs, host_mods_menu_callbacks(),
+            host_heap().plugins, g_plugin_count,
+            host_heap().chainload_entries, g_chainload_entry_count,
             g_unextracted_zip_count
         );
     }
-    if (!g_mods_menu.open && g_mod_settings_count > 0 && g_mod_settings_open) {
+    if (!host_heap().mods_menu.open && g_mod_settings_count > 0 && g_mod_settings_open) {
         if (g_ui_funcs.async_key_state && *g_ui_funcs.async_key_state) {
             const bool fg = is_game_foreground();
             const bool esc_down = fg && (((*g_ui_funcs.async_key_state)(0x1B) & 0x8000) != 0); // VK_ESCAPE
@@ -2073,6 +2148,7 @@ void mod_settings_render_hook() {
 }
 
 const ModSettingsBuildTable* ui_profile(const char* id) {
+    if (cstr_eq(id, "27489676")) return &kModSettings27489676;
     if (cstr_eq(id, "27427751")) return &kModSettings27427751;
     if (cstr_eq(id, "27397682")) return &kModSettings27397682;
     if (cstr_eq(id, "27366926")) return &kModSettings27366926;
@@ -2118,7 +2194,7 @@ uint32_t ensure_host_ui_hooks_installed() {
     ui.font_size = reinterpret_cast<decltype(ui.font_size)>(resolve_rva(tbl->font_size));
     ui.draw_label = reinterpret_cast<decltype(ui.draw_label)>(resolve_rva(tbl->draw_label));
     ui.paper_button = DtPaperButton::resolve(resolve_rva(tbl->paper_button),
-        tbl == &kModSettings27427751 || tbl == &kModSettings27397682 || tbl == &kModSettings27366926 || tbl == &kModSettings27314317 || tbl == &kModSettings27290801 || tbl == &kModSettings27267753);
+        tbl == &kModSettings27489676 || tbl == &kModSettings27427751 || tbl == &kModSettings27397682 || tbl == &kModSettings27366926 || tbl == &kModSettings27314317 || tbl == &kModSettings27290801 || tbl == &kModSettings27267753);
     ui.modal_setup = reinterpret_cast<decltype(ui.modal_setup)>(resolve_rva(tbl->modal_setup));
     ui.begin_window = reinterpret_cast<decltype(ui.begin_window)>(resolve_rva(tbl->begin_window));
     ui.end_window = reinterpret_cast<decltype(ui.end_window)>(resolve_rva(tbl->end_window));
@@ -2178,7 +2254,7 @@ uint32_t ensure_host_ui_hooks_installed() {
 }
 
 uint32_t api_register_mod_settings_section(const char* title, DtModSettingsSectionFn cb, void* user_data) {
-    if (!g_tx.active)
+    if (!host_heap().tx.active)
         return DT_MOD_ERR_INVALID_ARG;
     if (!cb)
         return DT_MOD_ERR_INVALID_ARG;
@@ -2192,32 +2268,77 @@ uint32_t api_register_mod_settings_section(const char* title, DtModSettingsSecti
         host_log(DT_LOG_INFO, "host", "MOD SETTINGS submenu active in Main Menu and ESC Pause Menu");
     }
 
-    auto& rec = g_mod_settings_sections[g_mod_settings_count++];
+    auto& rec = host_heap().mod_settings_sections[g_mod_settings_count++];
     cstr_copy(rec.title, sizeof(rec.title), title ? title : "");
     rec.fn = cb;
     rec.user_data = user_data;
     return DT_MOD_OK;
 }
 
+void draw_missing_provider_mod_settings_section(float row_height, void* user_data) {
+    const auto* plugin = static_cast<const DiscoveredPlugin*>(user_data);
+    const auto& ui = g_ui_funcs;
+    if (!plugin || !ui.cursor || !ui.set_cursor || !ui.available || !ui.font_size || !ui.draw_label)
+        return;
+    const float safe_unit = (ui.font_size() > 1.0f) ? ui.font_size() : 16.0f;
+    const float width = ui.available().x;
+    void* dl = ui.get_window_drawlist ? ui.get_window_drawlist() : nullptr;
+    char detail[256]{};
+    format_missing_provider_mod_settings_notice(*plugin, detail, sizeof(detail));
+    if (dl && ui.add_rect_filled && ui.add_rect && ui.add_text) {
+        dt_host_ui::draw_tinted_banner(
+            ui, dl, width, safe_unit,
+            dt_host_ui::abgr(248, 232, 198, 220),
+            dt_host_ui::abgr(182, 128, 42, 220),
+            dt_host_ui::abgr(94, 58, 12, 255),
+            detail, 3u
+        );
+    } else {
+        const UiPoint origin = ui.cursor();
+        ui.draw_label(0, {origin.x, origin.y + row_height * 0.15f}, detail, width, 0);
+        ui.set_cursor({origin.x, origin.y + row_height});
+    }
+}
+
+void draw_missing_provider_graphics_row(void*, float row_height, void* user_data) {
+    const auto* plugin = static_cast<const DiscoveredPlugin*>(user_data);
+    const auto& ui = g_ui_funcs;
+    if (!plugin || !ui.cursor || !ui.set_cursor || !ui.available || !ui.draw_label)
+        return;
+    const UiPoint origin = ui.cursor();
+    const float width = ui.available().x;
+    const float right_width = width * 0.47f;
+    const char* label = cstr_eq_ci(plugin->id, "dlss") ? "DLSS"
+        : (cstr_eq_ci(plugin->id, "fsr") ? "FSR" : plugin->name);
+    char hint[192]{};
+    format_missing_provider_graphics_hint(*plugin, hint, sizeof(hint));
+    ui.draw_label(2, {origin.x, origin.y + row_height * 0.15f}, label, 0.0f, 0);
+    ui.draw_label(0, {origin.x + width - right_width, origin.y + row_height * 0.15f}, hint, right_width, 0);
+    ui.set_cursor({origin.x, origin.y + row_height});
+}
+
 uint32_t api_register_service(const char* name, uint32_t version, const void* service_ptr) {
     const uint64_t context = __atomic_load_n(&g_service_init_context, __ATOMIC_ACQUIRE);
     const uint32_t owner = service_registration_owner(context, current_win64_tid());
-    if (!owner || !g_tx.active)
+    if (!owner || !host_heap().tx.active)
         return DT_MOD_ERR_INVALID_ARG;
-    return g_services.register_service(name, version, service_ptr, owner);
+    return host_heap().services.register_service(name, version, service_ptr, owner);
 }
 
 const void* api_query_service(const char* name, uint32_t min_version, uint32_t* out_version) {
+    auto* heap = try_host_heap();
+    if (!heap)
+        return nullptr;
     const uint64_t context = __atomic_load_n(&g_service_init_context, __ATOMIC_ACQUIRE);
     const size_t visible = service_registration_owner(context, current_win64_tid())
-        ? g_services.count : __atomic_load_n(&g_committed_service_count, __ATOMIC_ACQUIRE);
-    return g_services.query_service(name, min_version, out_version, visible);
+        ? heap->services.count : __atomic_load_n(&g_committed_service_count, __ATOMIC_ACQUIRE);
+    return heap->services.query_service(name, min_version, out_version, visible);
 }
 
 uint32_t api_register_post_init(DtPostInitFn callback, void* user_data) {
-    if (!g_tx.active)
+    if (!host_heap().tx.active)
         return DT_MOD_ERR_INVALID_ARG;
-    return g_post_init.register_callback(callback, user_data);
+    return host_heap().post_init.register_callback(callback, user_data);
 }
 
 bool read_file_text_w(const char16_t* path, char* out, size_t cap, size_t& out_len) {
@@ -2265,19 +2386,24 @@ const char* plugin_hold_reason(const char16_t* path) {
         : (uses_expanded_avatar(g_exe_sha256) ? avatar_crash_digest(size) : nullptr);
     bool match = false;
     if (expected) {
-        static uint8_t buf[65536];
-        dt_sha256::State hash;
-        dt_sha256::init(hash);
-        size_t remaining = info.file_size_low;
-        while (remaining) {
-            const size_t n = remaining < sizeof(buf) ? remaining : sizeof(buf);
-            if (!read_exact_bytes(h, buf, n)) break;
-            dt_sha256::update(hash, buf, n);
-            remaining -= n;
+        struct HoldBufScratch {
+            uint8_t buf[65536];
+        };
+        ScopedVAlloc<HoldBufScratch> scratch;
+        if (scratch) {
+            dt_sha256::State hash;
+            dt_sha256::init(hash);
+            size_t remaining = info.file_size_low;
+            while (remaining) {
+                const size_t n = remaining < sizeof(scratch->buf) ? remaining : sizeof(scratch->buf);
+                if (!read_exact_bytes(h, scratch->buf, n)) break;
+                dt_sha256::update(hash, scratch->buf, n);
+                remaining -= n;
+            }
+            char digest[65];
+            dt_sha256::final_hex(hash, digest);
+            match = !remaining && cstr_eq(digest, expected);
         }
-        char digest[65];
-        dt_sha256::final_hex(hash, digest);
-        match = !remaining && cstr_eq(digest, expected);
     }
     CloseHandle(h);
     if (!match) return nullptr;
@@ -2319,12 +2445,19 @@ bool compute_exe_sha256_cached(const char16_t* exe_path, char out_hex[65], bool&
         return false;
 
     static constexpr size_t kReadChunkBytes = 1024u * 1024u; // 1 MiB bulk reads (16x fewer Wine syscalls)
-    static uint8_t io_buf[kReadChunkBytes];
-    static uint8_t tail_buf[kExeHashSampleBytes];
-    static char cache_u8[kMaxPath];
-    static char16_t cache_w[kMaxPath];
-    static char tmp_u8[kMaxPath];
-    static char16_t tmp_w[kMaxPath];
+    struct ExeHashScratch {
+        uint8_t io_buf[kReadChunkBytes];
+        uint8_t tail_buf[kExeHashSampleBytes];
+        char cache_u8[kMaxPath];
+        char16_t cache_w[kMaxPath];
+        char tmp_u8[kMaxPath];
+        char16_t tmp_w[kMaxPath];
+    };
+    ScopedVAlloc<ExeHashScratch> scratch;
+    if (!scratch) {
+        CloseHandle(h);
+        return false;
+    }
 
     ByHandleFileInfo fi{};
     const bool have_info = GetFileInformationByHandle(h, &fi) != 0;
@@ -2347,17 +2480,17 @@ bool compute_exe_sha256_cached(const char16_t* exe_path, char out_hex[65], bool&
 
     if (have_info && file_size > 0ull) {
         head_len = (file_size < kExeHashSampleBytes) ? static_cast<size_t>(file_size) : kExeHashSampleBytes;
-        if (read_exact_bytes(h, io_buf, head_len)) {
-            if (extract_pe_timestamp_and_checksum(io_buf, head_len, probe.pe_timestamp, probe.pe_checksum)) {
-                dt_sha256::hash_bytes(io_buf, head_len, probe.head64k_sha256);
+        if (read_exact_bytes(h, scratch->io_buf, head_len)) {
+            if (extract_pe_timestamp_and_checksum(scratch->io_buf, head_len, probe.pe_timestamp, probe.pe_checksum)) {
+                dt_sha256::hash_bytes(scratch->io_buf, head_len, probe.head64k_sha256);
                 if (file_size <= kExeHashSampleBytes) {
                     memcpy(probe.tail64k_sha256, probe.head64k_sha256, 32u);
                     can_cache = true;
                 } else {
                     const int64_t tail_off = static_cast<int64_t>(file_size - kExeHashSampleBytes);
                     if (SetFilePointerEx(h, tail_off, nullptr, 0u)
-                        && read_exact_bytes(h, tail_buf, kExeHashSampleBytes)) {
-                        dt_sha256::hash_bytes(tail_buf, kExeHashSampleBytes, probe.tail64k_sha256);
+                        && read_exact_bytes(h, scratch->tail_buf, kExeHashSampleBytes)) {
+                        dt_sha256::hash_bytes(scratch->tail_buf, kExeHashSampleBytes, probe.tail64k_sha256);
                         can_cache = true;
                         need_seek_back = true;
                     }
@@ -2369,11 +2502,11 @@ bool compute_exe_sha256_cached(const char16_t* exe_path, char out_hex[65], bool&
     }
 
     if (can_cache && g_game_dir[0]) {
-        cstr_copy(cache_u8, sizeof(cache_u8), g_game_dir);
-        if (cstr_append(cache_u8, sizeof(cache_u8), "\\.dt_exe_hash.cache")) {
-            utf8_to_wide(cache_u8, cache_w, kMaxPath);
+        cstr_copy(scratch->cache_u8, sizeof(scratch->cache_u8), g_game_dir);
+        if (cstr_append(scratch->cache_u8, sizeof(scratch->cache_u8), "\\.dt_exe_hash.cache")) {
+            utf8_to_wide(scratch->cache_u8, scratch->cache_w, kMaxPath);
             ExeHashCacheRecord cached{};
-            if (read_exe_hash_cache_file(cache_w, cached) && exe_hash_cache_matches(cached, probe)) {
+            if (read_exe_hash_cache_file(scratch->cache_w, cached) && exe_hash_cache_matches(cached, probe)) {
                 CloseHandle(h);
                 dt_sha256::digest_to_hex(cached.full_exe_sha256, out_hex);
                 out_cache_hit = true;
@@ -2387,7 +2520,7 @@ bool compute_exe_sha256_cached(const char16_t* exe_path, char out_hex[65], bool&
     dt_sha256::init(st);
     uint64_t total_hashed = 0ull;
     if (head_len > 0u) {
-        dt_sha256::update(st, io_buf, head_len);
+        dt_sha256::update(st, scratch->io_buf, head_len);
         total_hashed = head_len;
         if (need_seek_back) {
             if (!SetFilePointerEx(h, static_cast<int64_t>(head_len), nullptr, 0u)) {
@@ -2402,9 +2535,9 @@ bool compute_exe_sha256_cached(const char16_t* exe_path, char out_hex[65], bool&
     if (!have_info || total_hashed < file_size) {
         for (;;) {
             DWORD got = 0u;
-            if (!ReadFile(h, io_buf, static_cast<DWORD>(sizeof(io_buf)), &got, nullptr) || got == 0u)
+            if (!ReadFile(h, scratch->io_buf, static_cast<DWORD>(sizeof(scratch->io_buf)), &got, nullptr) || got == 0u)
                 break;
-            dt_sha256::update(st, io_buf, got);
+            dt_sha256::update(st, scratch->io_buf, got);
             total_hashed += got;
         }
     }
@@ -2414,13 +2547,13 @@ bool compute_exe_sha256_cached(const char16_t* exe_path, char out_hex[65], bool&
     dt_sha256::digest_to_hex(probe.full_exe_sha256, out_hex);
 
     if (can_cache && total_hashed == file_size && g_game_dir[0]) {
-        cstr_copy(cache_u8, sizeof(cache_u8), g_game_dir);
-        cstr_copy(tmp_u8, sizeof(tmp_u8), g_game_dir);
-        if (cstr_append(cache_u8, sizeof(cache_u8), "\\.dt_exe_hash.cache")
-            && cstr_append(tmp_u8, sizeof(tmp_u8), "\\.dt_exe_hash.cache.tmp")) {
-            utf8_to_wide(cache_u8, cache_w, kMaxPath);
-            utf8_to_wide(tmp_u8, tmp_w, kMaxPath);
-            write_exe_hash_cache_file(cache_w, tmp_w, probe);
+        cstr_copy(scratch->cache_u8, sizeof(scratch->cache_u8), g_game_dir);
+        cstr_copy(scratch->tmp_u8, sizeof(scratch->tmp_u8), g_game_dir);
+        if (cstr_append(scratch->cache_u8, sizeof(scratch->cache_u8), "\\.dt_exe_hash.cache")
+            && cstr_append(scratch->tmp_u8, sizeof(scratch->tmp_u8), "\\.dt_exe_hash.cache.tmp")) {
+            utf8_to_wide(scratch->cache_u8, scratch->cache_w, kMaxPath);
+            utf8_to_wide(scratch->tmp_u8, scratch->tmp_w, kMaxPath);
+            write_exe_hash_cache_file(scratch->cache_w, scratch->tmp_w, probe);
         }
     }
     return true;
@@ -2438,17 +2571,17 @@ bool read_base_config(char (&digest)[65]) {
     char16_t path[kMaxPath];
     config_path("\\dt_mods.toml", path);
     size_t size = 0;
-    if (!read_file_text_w(path, g_config_buffer, sizeof(g_config_buffer), size)) {
+    if (!read_file_text_w(path, host_heap().config_buffer, sizeof(host_heap().config_buffer), size)) {
         if (GetFileAttributesW(path) != 0xffffffffu)
             return false;
         size = 0;
-        g_config_buffer[0] = '\0';
+        host_heap().config_buffer[0] = '\0';
     }
-    if (size == sizeof(g_config_buffer) - 1)
+    if (size == sizeof(host_heap().config_buffer) - 1)
         return false;
     dt_sha256::State hash;
     dt_sha256::init(hash);
-    dt_sha256::update(hash, reinterpret_cast<const uint8_t*>(g_config_buffer), size);
+    dt_sha256::update(hash, reinterpret_cast<const uint8_t*>(host_heap().config_buffer), size);
     dt_sha256::final_hex(hash, digest);
     return true;
 }
@@ -2456,7 +2589,7 @@ bool read_base_config(char (&digest)[65]) {
 bool read_mod_choice(size_t index, DtModChoice* choice) {
     if (index >= g_plugin_count || !choice)
         return false;
-    const auto& plugin = g_plugins[index];
+    const auto& plugin = host_heap().plugins[index];
     *choice = {plugin.id, plugin.name, static_cast<uint8_t>(plugin.enabled)};
     return true;
 }
@@ -2464,7 +2597,7 @@ bool read_mod_choice(size_t index, DtModChoice* choice) {
 bool api_read_mod_status(size_t index, DtModStatus* out_status) {
     if (index >= g_plugin_count || !out_status)
         return false;
-    populate_mod_status(g_plugins[index], *out_status);
+    populate_mod_status(host_heap().plugins[index], *out_status);
     return true;
 }
 
@@ -2486,7 +2619,7 @@ uint32_t save_ingame_config(
         return DT_MOD_ERR_INVALID_ARG;
     }
     if (mod_count > 0u) {
-        const uint32_t val_rc = validate_mod_choices_ex(g_plugins, g_plugin_count, mod_enabled, detail_out, detail_cap);
+        const uint32_t val_rc = validate_mod_choices_ex(host_heap().plugins, g_plugin_count, mod_enabled, detail_out, detail_cap);
         if (val_rc != DT_MOD_OK)
             return val_rc;
     }
@@ -2507,39 +2640,47 @@ uint32_t save_ingame_config(
     // these choices to the desktop deployment from which the menu was opened.
     if (!serialize_ingame_toml(
             current_hash,
-            g_plugins, mod_count, mod_enabled,
-            g_chainload_entries, chain_count, chain_enabled,
-            g_ingame_config_buffer, sizeof(g_ingame_config_buffer),
+            host_heap().plugins, mod_count, mod_enabled,
+            host_heap().chainload_entries, chain_count, chain_enabled,
+            host_heap().ingame_config_buffer, sizeof(host_heap().ingame_config_buffer),
             g_ui_config.suppress_trust_warning)) {
         if (detail_out && detail_cap)
             cstr_copy(detail_out, detail_cap, "In-game configuration exceeded 64 KiB buffer limit.");
         return DT_MOD_ERR_LIMIT_REACHED;
     }
 
-    static char16_t path[kMaxPath];
-    static char16_t temp[kMaxPath];
-    config_path("\\dt_mods.ingame.toml", path);
-    config_path("\\dt_mods.ingame.toml.tmp", temp);
-    HANDLE file = CreateFileW(temp, kGenericWrite, 0, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
+    struct PathPairScratch {
+        char16_t path[kMaxPath];
+        char16_t temp[kMaxPath];
+    };
+    ScopedVAlloc<PathPairScratch> scratch;
+    if (!scratch) {
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "Out of memory saving dt_mods.ingame.toml.");
+        return DT_MOD_ERR_PROTECT_FAILED;
+    }
+    config_path("\\dt_mods.ingame.toml", scratch->path);
+    config_path("\\dt_mods.ingame.toml.tmp", scratch->temp);
+    HANDLE file = CreateFileW(scratch->temp, kGenericWrite, 0, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
     if (file == invalid_handle() || !file) {
         if (detail_out && detail_cap)
             cstr_copy(detail_out, detail_cap, "Could not open dt_mods.ingame.toml.tmp for writing.");
         return DT_MOD_ERR_PROTECT_FAILED;
     }
-    const auto size = static_cast<DWORD>(cstr_len(g_ingame_config_buffer));
+    const auto size = static_cast<DWORD>(cstr_len(host_heap().ingame_config_buffer));
     DWORD written = 0;
-    const bool ok = WriteFile(file, g_ingame_config_buffer, size, &written, nullptr) && written == size;
+    const bool ok = WriteFile(file, host_heap().ingame_config_buffer, size, &written, nullptr) && written == size;
     CloseHandle(file);
-    if (!ok || !MoveFileExW(temp, path, 0x9u)) { // Replace existing, write through.
-        DeleteFileW(temp);
+    if (!ok || !MoveFileExW(scratch->temp, scratch->path, 0x9u)) { // Replace existing, write through.
+        DeleteFileW(scratch->temp);
         if (detail_out && detail_cap)
             cstr_copy(detail_out, detail_cap, "Could not save dt_mods.ingame.toml atomically.");
         return DT_MOD_ERR_PROTECT_FAILED;
     }
     for (size_t i = 0; i < mod_count; ++i)
-        g_plugins[i].enabled = (mod_enabled[i] != 0u);
+        host_heap().plugins[i].enabled = (mod_enabled[i] != 0u);
     for (size_t i = 0; i < chain_count; ++i)
-        g_chainload_entries[i].enabled = (chain_enabled[i] != 0u);
+        host_heap().chainload_entries[i].enabled = (chain_enabled[i] != 0u);
     return DT_MOD_OK;
 }
 
@@ -2553,7 +2694,7 @@ bool export_diagnostics_file(char* detail_out, size_t detail_cap) {
     snap.build_id = g_build_id;
     snap.exe_sha256 = g_exe_sha256;
     snap.exe_commit_id = g_exe_commit_id;
-    snap.active_hotkey_vk = g_mods_menu.hotkey_vk;
+    snap.active_hotkey_vk = host_heap().mods_menu.hotkey_vk;
     snap.builtin_mods_menu_enabled = g_ui_config.mods_menu;
     snap.ui_hooks_installed = g_mod_settings_hooked;
     snap.ep_bounced = g_ep_bounced;
@@ -2565,24 +2706,32 @@ bool export_diagnostics_file(char* detail_out, size_t detail_cap) {
     snap.graphics_row_count = g_graphics_row_count;
     snap.mod_settings_count = g_mod_settings_count;
     snap.service_count = __atomic_load_n(&g_committed_service_count, __ATOMIC_ACQUIRE);
-    snap.post_init_count = g_post_init.count;
-    snap.mods = g_plugins;
+    snap.post_init_count = host_heap().post_init.count;
+    snap.mods = host_heap().plugins;
     snap.mod_count = g_plugin_count;
-    snap.chainloads = g_chainload_entries;
+    snap.chainloads = host_heap().chainload_entries;
     snap.chainload_count = g_chainload_entry_count;
 
-    const size_t report_len = format_diagnostics_report(snap, g_diag_buffer, sizeof(g_diag_buffer));
+    const size_t report_len = format_diagnostics_report(snap, host_heap().diag_buffer, sizeof(host_heap().diag_buffer));
     if (report_len == 0u) {
         if (detail_out && detail_cap)
             cstr_copy(detail_out, detail_cap, "Could not format diagnostics report.");
         return false;
     }
 
-    static char16_t path[kMaxPath];
-    static char16_t temp[kMaxPath];
-    config_path("\\dt_diagnostics.txt", path);
-    config_path("\\dt_diagnostics.txt.tmp", temp);
-    HANDLE file = CreateFileW(temp, kGenericWrite, 0, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
+    struct DiagPathScratch {
+        char16_t path[kMaxPath];
+        char16_t temp[kMaxPath];
+    };
+    ScopedVAlloc<DiagPathScratch> scratch;
+    if (!scratch) {
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "Out of memory saving dt_diagnostics.txt.");
+        return false;
+    }
+    config_path("\\dt_diagnostics.txt", scratch->path);
+    config_path("\\dt_diagnostics.txt.tmp", scratch->temp);
+    HANDLE file = CreateFileW(scratch->temp, kGenericWrite, 0, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
     if (file == invalid_handle() || !file) {
         if (detail_out && detail_cap)
             cstr_copy(detail_out, detail_cap, "Could not open dt_diagnostics.txt.tmp for writing.");
@@ -2590,10 +2739,10 @@ bool export_diagnostics_file(char* detail_out, size_t detail_cap) {
     }
     const auto size = static_cast<DWORD>(report_len);
     DWORD written = 0u;
-    const bool ok = WriteFile(file, g_diag_buffer, size, &written, nullptr) && written == size;
+    const bool ok = WriteFile(file, host_heap().diag_buffer, size, &written, nullptr) && written == size;
     CloseHandle(file);
-    if (!ok || !MoveFileExW(temp, path, 0x9u)) {
-        DeleteFileW(temp);
+    if (!ok || !MoveFileExW(scratch->temp, scratch->path, 0x9u)) {
+        DeleteFileW(scratch->temp);
         if (detail_out && detail_cap)
             cstr_copy(detail_out, detail_cap, "Could not save dt_diagnostics.txt atomically.");
         return false;
@@ -2610,9 +2759,9 @@ uint32_t save_mod_choices_ex(const uint8_t* enabled, size_t count, char* detail_
             cstr_copy(detail_out, detail_cap, "Invalid mod choice selection.");
         return DT_MOD_ERR_INVALID_ARG;
     }
-    static uint8_t cur_chain[kMaxChainloadInventory];
+    uint8_t cur_chain[kMaxChainloadInventory];
     for (size_t i = 0; i < g_chainload_entry_count && i < kMaxChainloadInventory; ++i)
-        cur_chain[i] = g_chainload_entries[i].enabled ? 1u : 0u;
+        cur_chain[i] = host_heap().chainload_entries[i].enabled ? 1u : 0u;
     return save_ingame_config(enabled, count, cur_chain, g_chainload_entry_count, detail_out, detail_cap);
 }
 
@@ -2624,23 +2773,28 @@ __attribute__((noinline))
 void apply_ingame_choices() {
     if (!g_base_config_valid || !g_base_config_hash[0] || g_plugin_count == 0u)
         return;
-    static DiscoveredPlugin choices[kMaxMods];
-    static char16_t path[kMaxPath];
-    config_path("\\dt_mods.ingame.toml", path);
-    size_t size = 0;
-    if (!read_file_text_w(path, g_ingame_config_buffer, sizeof(g_ingame_config_buffer), size)
-        || size == 0u || size >= sizeof(g_ingame_config_buffer) - 1u)
+    struct IngameChoicesScratch {
+        DiscoveredPlugin choices[kMaxMods];
+        char16_t path[kMaxPath];
+        uint8_t enabled[kMaxMods];
+    };
+    ScopedVAlloc<IngameChoicesScratch> scratch;
+    if (!scratch)
         return;
-    const char* body = match_ingame_toml_base_hash(g_ingame_config_buffer, g_base_config_hash);
+    config_path("\\dt_mods.ingame.toml", scratch->path);
+    size_t size = 0;
+    if (!read_file_text_w(scratch->path, host_heap().ingame_config_buffer, kConfigCapacity, size)
+        || size == 0u || size >= kConfigCapacity - 1u)
+        return;
+    const char* body = match_ingame_toml_base_hash(host_heap().ingame_config_buffer, g_base_config_hash);
     if (!body)
         return;
 
-    memcpy(choices, g_plugins, g_plugin_count * sizeof(DiscoveredPlugin));
-    parse_dt_mods_toml(body, choices, g_plugin_count, nullptr, nullptr);
-    static uint8_t enabled[kMaxMods];
+    memcpy(scratch->choices, host_heap().plugins, g_plugin_count * sizeof(DiscoveredPlugin));
+    parse_dt_mods_toml(body, scratch->choices, g_plugin_count, nullptr, nullptr);
     for (size_t i = 0; i < g_plugin_count; ++i)
-        enabled[i] = choices[i].enabled ? 1u : 0u;
-    const uint32_t vrc = validate_mod_choices(g_plugins, g_plugin_count, enabled);
+        scratch->enabled[i] = scratch->choices[i].enabled ? 1u : 0u;
+    const uint32_t vrc = validate_mod_choices(host_heap().plugins, g_plugin_count, scratch->enabled);
     if (vrc != DT_MOD_OK) {
         host_log(DT_LOG_WARN, "host",
                  vrc == DT_MOD_ERR_MISSING_REQUIREMENT
@@ -2649,20 +2803,20 @@ void apply_ingame_choices() {
         return;
     }
     for (size_t i = 0; i < g_plugin_count; ++i)
-        g_plugins[i].enabled = enabled[i] != 0;
+        host_heap().plugins[i].enabled = scratch->enabled[i] != 0;
 }
 
 __attribute__((noinline))
 void load_ingame_chainload_overrides() {
     if (!g_base_config_valid || !g_base_config_hash[0])
         return;
-    static char16_t path[kMaxPath];
+    char16_t path[kMaxPath];
     config_path("\\dt_mods.ingame.toml", path);
     size_t size = 0u;
-    if (!read_file_text_w(path, g_ingame_config_buffer, sizeof(g_ingame_config_buffer), size)
-        || size == 0u || size >= sizeof(g_ingame_config_buffer) - 1u)
+    if (!read_file_text_w(path, host_heap().ingame_config_buffer, kConfigCapacity, size)
+        || size == 0u || size >= kConfigCapacity - 1u)
         return;
-    if (parse_ingame_toml_chainload(g_ingame_config_buffer, g_base_config_hash, g_chainloads, &g_ui_config))
+    if (parse_ingame_toml_chainload(host_heap().ingame_config_buffer, g_base_config_hash, host_heap().chainloads, &g_ui_config))
         host_log(DT_LOG_INFO, "host", "Applied [chainload]/[ui] overrides from dt_mods.ingame.toml");
 }
 
@@ -2696,8 +2850,11 @@ bool ends_with_dirttown_exe(const char16_t* path) {
 
 void* find_chainload_proc(const char* symbol_name, const void* self_fn) {
     const size_t ready_count = __atomic_load_n(&g_chainload_ready_count, __ATOMIC_ACQUIRE);
+    auto* heap = try_host_heap();
+    if (ready_count == 0u || !heap)
+        return nullptr;
     return resolve_chainload_symbol(
-        g_chainloads,
+        heap->chainloads,
         ready_count,
         g_self_module,
         symbol_name,
@@ -2722,8 +2879,8 @@ void* find_chainload_proc(const char* symbol_name, const void* self_fn) {
 bool file_exists_non_dir_u8(const char* dir_u8, const char* filename_u8) {
     if (!dir_u8 || !dir_u8[0] || !filename_u8 || !filename_u8[0])
         return false;
-    static char full_u8[kMaxPath];
-    static char16_t full_w[kMaxPath];
+    char full_u8[kMaxPath];
+    char16_t full_w[kMaxPath];
     full_u8[0] = '\0';
     if (!cstr_append(full_u8, sizeof(full_u8), dir_u8)
         || !cstr_append(full_u8, sizeof(full_u8), "\\")
@@ -2736,49 +2893,54 @@ bool file_exists_non_dir_u8(const char* dir_u8, const char* filename_u8) {
 }
 
 void discover_plugins_in_root(PluginRoot root) {
+    struct DiscoverScratch {
+        char pat_u8[kMaxPath];
+        char16_t pat_w[kMaxPath];
+        Win32FindDataW fd;
+        char json_buf[kMaxJsonBytes];
+        char mpath_u8[kMaxPath];
+        char16_t mpath_w[kMaxPath];
+        DiscoveredPlugin parsed;
+    };
+    ScopedVAlloc<DiscoverScratch> scratch;
+    if (!scratch)
+        return;
     const char* root_name = plugin_root_dirname(root);
-    static char pat_u8[kMaxPath];
-    cstr_copy(pat_u8, sizeof(pat_u8), g_game_dir);
-    cstr_append(pat_u8, sizeof(pat_u8), "\\");
-    cstr_append(pat_u8, sizeof(pat_u8), root_name);
-    cstr_append(pat_u8, sizeof(pat_u8), "\\*");
-    static char16_t pat_w[kMaxPath];
-    utf8_to_wide(pat_u8, pat_w, kMaxPath);
+    cstr_copy(scratch->pat_u8, sizeof(scratch->pat_u8), g_game_dir);
+    cstr_append(scratch->pat_u8, sizeof(scratch->pat_u8), "\\");
+    cstr_append(scratch->pat_u8, sizeof(scratch->pat_u8), root_name);
+    cstr_append(scratch->pat_u8, sizeof(scratch->pat_u8), "\\*");
+    utf8_to_wide(scratch->pat_u8, scratch->pat_w, kMaxPath);
 
-    static Win32FindDataW fd{};
-    HANDLE find = FindFirstFileExW(pat_w, 1u, &fd, 0u, nullptr, 0u);
+    HANDLE find = FindFirstFileExW(scratch->pat_w, 1u, &scratch->fd, 0u, nullptr, 0u);
     if (find == invalid_handle() || !find)
         return;
 
-    static char json_buf[kMaxJsonBytes];
-    static char mpath_u8[kMaxPath];
-    static char16_t mpath_w[kMaxPath];
-    static DiscoveredPlugin parsed{};
     do {
-        if ((fd.attributes & kFileAttrDir) == 0) {
+        if ((scratch->fd.attributes & kFileAttrDir) == 0) {
             char fname[128];
-            wide_to_utf8(fd.file_name, fname, sizeof(fname));
+            wide_to_utf8(scratch->fd.file_name, fname, sizeof(fname));
             if (is_zip_filename(fname))
                 ++g_unextracted_zip_count;
             continue;
         }
         char dir_id[64];
-        wide_to_utf8(fd.file_name, dir_id, sizeof(dir_id));
+        wide_to_utf8(scratch->fd.file_name, dir_id, sizeof(dir_id));
         if (!is_safe_segment(dir_id))
             continue;
 
-        cstr_copy(mpath_u8, sizeof(mpath_u8), g_game_dir);
-        cstr_append(mpath_u8, sizeof(mpath_u8), "\\");
-        cstr_append(mpath_u8, sizeof(mpath_u8), root_name);
-        cstr_append(mpath_u8, sizeof(mpath_u8), "\\");
-        cstr_append(mpath_u8, sizeof(mpath_u8), dir_id);
-        cstr_append(mpath_u8, sizeof(mpath_u8), "\\mod.json");
-        utf8_to_wide(mpath_u8, mpath_w, kMaxPath);
+        cstr_copy(scratch->mpath_u8, sizeof(scratch->mpath_u8), g_game_dir);
+        cstr_append(scratch->mpath_u8, sizeof(scratch->mpath_u8), "\\");
+        cstr_append(scratch->mpath_u8, sizeof(scratch->mpath_u8), root_name);
+        cstr_append(scratch->mpath_u8, sizeof(scratch->mpath_u8), "\\");
+        cstr_append(scratch->mpath_u8, sizeof(scratch->mpath_u8), dir_id);
+        cstr_append(scratch->mpath_u8, sizeof(scratch->mpath_u8), "\\mod.json");
+        utf8_to_wide(scratch->mpath_u8, scratch->mpath_w, kMaxPath);
 
         size_t jlen = 0;
-        if (!read_file_text_w(mpath_w, json_buf, sizeof(json_buf), jlen) || jlen == 0)
+        if (!read_file_text_w(scratch->mpath_w, scratch->json_buf, sizeof(scratch->json_buf), jlen) || jlen == 0)
             continue;
-        if (jlen >= sizeof(json_buf) - 1) {
+        if (jlen >= sizeof(scratch->json_buf) - 1) {
             char msg[200];
             cstr_copy(msg, sizeof(msg), "Skipping oversized mod.json (>64 KiB): ");
             cstr_append(msg, sizeof(msg), root_name);
@@ -2788,13 +2950,13 @@ void discover_plugins_in_root(PluginRoot root) {
             continue;
         }
 
-        if (cstr_len(json_buf) != jlen || !parse_plugin_manifest(json_buf, dir_id, parsed, root))
+        if (cstr_len(scratch->json_buf) != jlen || !parse_plugin_manifest(scratch->json_buf, dir_id, scratch->parsed, root))
             continue;
 
-        if (should_skip_superseded_plugin(parsed.id, g_ui_config.mods_menu)) {
+        if (should_skip_superseded_plugin(scratch->parsed.id, g_ui_config.mods_menu)) {
             char msg[240];
             cstr_copy(msg, sizeof(msg), "Skipping superseded legacy plugin '");
-            cstr_append(msg, sizeof(msg), parsed.id);
+            cstr_append(msg, sizeof(msg), scratch->parsed.id);
             cstr_append(msg, sizeof(msg), "' in ");
             cstr_append(msg, sizeof(msg), root_name);
             cstr_append(msg, sizeof(msg), "/ (built-in MODS menu active; set [ui] mods_menu = false to use legacy plugin)");
@@ -2802,18 +2964,18 @@ void discover_plugins_in_root(PluginRoot root) {
             continue;
         }
 
-        const PluginAddResult add_res = add_discovered_plugin(g_plugins, g_plugin_count, parsed, kMaxMods);
+        const PluginAddResult add_res = add_discovered_plugin(host_heap().plugins, g_plugin_count, scratch->parsed, kMaxMods);
         if (add_res == PluginAddResult::SkippedDuplicate) {
             const char* winner_root = root_name;
             for (size_t k = 0; k < g_plugin_count; ++k) {
-                if (cstr_eq_ci(g_plugins[k].id, parsed.id)) {
-                    winner_root = plugin_root_dirname(g_plugins[k].root);
+                if (cstr_eq_ci(host_heap().plugins[k].id, scratch->parsed.id)) {
+                    winner_root = plugin_root_dirname(host_heap().plugins[k].root);
                     break;
                 }
             }
             char msg[240];
             cstr_copy(msg, sizeof(msg), "Skipping duplicate plugin '");
-            cstr_append(msg, sizeof(msg), parsed.id);
+            cstr_append(msg, sizeof(msg), scratch->parsed.id);
             cstr_append(msg, sizeof(msg), "' in ");
             cstr_append(msg, sizeof(msg), root_name);
             cstr_append(msg, sizeof(msg), "/ (using ");
@@ -2825,10 +2987,10 @@ void discover_plugins_in_root(PluginRoot root) {
             cstr_copy(msg, sizeof(msg), "Plugin discovery capacity reached (256); skipping ");
             cstr_append(msg, sizeof(msg), root_name);
             cstr_append(msg, sizeof(msg), "/");
-            cstr_append(msg, sizeof(msg), parsed.id);
+            cstr_append(msg, sizeof(msg), scratch->parsed.id);
             host_log(DT_LOG_WARN, "host", msg);
         }
-    } while (FindNextFileW(find, &fd));
+    } while (FindNextFileW(find, &scratch->fd));
     FindClose(find);
 }
 
@@ -2838,15 +3000,22 @@ bool file_has_own_host_signature_w(const char16_t* path_w) {
     HANDLE h = CreateFileW(path_w, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kFileAttrNormal, nullptr);
     if (!h || h == invalid_handle())
         return false;
-    static uint8_t scan_buf[16384];
+    struct ScanSigScratch {
+        uint8_t scan_buf[16384];
+    };
+    ScopedVAlloc<ScanSigScratch> scratch;
+    if (!scratch) {
+        CloseHandle(h);
+        return false;
+    }
     constexpr size_t kMaxScanBytes = 16u * 1024u * 1024u;
     size_t scanned = 0u;
     OwnHostSignatureMatcher matcher{};
     while (scanned < kMaxScanBytes && !matcher.matched) {
         DWORD got = 0u;
-        if (!ReadFile(h, scan_buf, sizeof(scan_buf), &got, nullptr) || got == 0u)
+        if (!ReadFile(h, scratch->scan_buf, sizeof(scratch->scan_buf), &got, nullptr) || got == 0u)
             break;
-        matcher.feed(scan_buf, got);
+        matcher.feed(scratch->scan_buf, got);
         scanned += got;
     }
     CloseHandle(h);
@@ -2854,89 +3023,94 @@ bool file_has_own_host_signature_w(const char16_t* path_w) {
 }
 
 void auto_discover_chainload_dlls() {
-    static char pat_u8[kMaxPath];
-    static char16_t pat_w[kMaxPath];
-    cstr_copy(pat_u8, sizeof(pat_u8), g_game_dir);
-    cstr_append(pat_u8, sizeof(pat_u8), "\\dt_chainload_*.dll");
-    utf8_to_wide(pat_u8, pat_w, kMaxPath);
+    constexpr size_t kMaxAutoCandidates = kMaxChainloadInventory;
+    struct AutoDiscoverScratch {
+        char pat_u8[kMaxPath];
+        char16_t pat_w[kMaxPath];
+        Win32FindDataW fd;
+        char candidates[kMaxAutoCandidates][kMaxChainloadName];
+    };
+    ScopedVAlloc<AutoDiscoverScratch> scratch;
+    if (!scratch)
+        return;
+    cstr_copy(scratch->pat_u8, sizeof(scratch->pat_u8), g_game_dir);
+    cstr_append(scratch->pat_u8, sizeof(scratch->pat_u8), "\\dt_chainload_*.dll");
+    utf8_to_wide(scratch->pat_u8, scratch->pat_w, kMaxPath);
 
-    static Win32FindDataW fd{};
-    HANDLE find = FindFirstFileExW(pat_w, 1u, &fd, 0u, nullptr, 0u);
+    HANDLE find = FindFirstFileExW(scratch->pat_w, 1u, &scratch->fd, 0u, nullptr, 0u);
     if (!find || find == invalid_handle())
         return;
 
-    constexpr size_t kMaxAutoCandidates = kMaxChainloadInventory;
-    static char candidates[kMaxAutoCandidates][kMaxChainloadName];
     size_t cand_count = 0u;
     do {
-        if (fd.attributes & kFileAttrDir)
+        if (scratch->fd.attributes & kFileAttrDir)
             continue;
         char name_u8[kMaxChainloadName];
-        wide_to_utf8(fd.file_name, name_u8, sizeof(name_u8));
+        wide_to_utf8(scratch->fd.file_name, name_u8, sizeof(name_u8));
         if (!is_auto_chainload_filename(name_u8))
             continue;
         if (cand_count < kMaxAutoCandidates) {
-            cstr_copy(candidates[cand_count], sizeof(candidates[cand_count]), name_u8);
+            cstr_copy(scratch->candidates[cand_count], sizeof(scratch->candidates[cand_count]), name_u8);
             ++cand_count;
         }
-    } while (FindNextFileW(find, &fd));
+    } while (FindNextFileW(find, &scratch->fd));
     FindClose(find);
 
     // Insertion-sort candidates case-insensitively for deterministic load order across filesystems.
     for (size_t i = 1u; i < cand_count; ++i) {
         char key[kMaxChainloadName];
-        cstr_copy(key, sizeof(key), candidates[i]);
+        cstr_copy(key, sizeof(key), scratch->candidates[i]);
         size_t j = i;
-        while (j > 0u && cstr_cmp_ci(key, candidates[j - 1u]) < 0) {
-            cstr_copy(candidates[j], sizeof(candidates[j]), candidates[j - 1u]);
+        while (j > 0u && cstr_cmp_ci(key, scratch->candidates[j - 1u]) < 0) {
+            cstr_copy(scratch->candidates[j], sizeof(scratch->candidates[j]), scratch->candidates[j - 1u]);
             --j;
         }
-        cstr_copy(candidates[j], sizeof(candidates[j]), key);
+        cstr_copy(scratch->candidates[j], sizeof(scratch->candidates[j]), key);
     }
 
     for (size_t i = 0u; i < cand_count; ++i) {
         bool already_enabled = false;
-        for (size_t k = 0; k < g_chainloads.count; ++k) {
-            if (cstr_eq_ci(g_chainloads.names[k], candidates[i])) {
+        for (size_t k = 0; k < host_heap().chainloads.count; ++k) {
+            if (cstr_eq_ci(host_heap().chainloads.names[k], scratch->candidates[i])) {
                 already_enabled = true;
                 break;
             }
         }
         if (already_enabled) {
             upsert_chainload_entry(
-                g_chainload_entries, g_chainload_entry_count,
-                candidates[i], true, true, ChainloadEntryStatus::Pending
+                host_heap().chainload_entries, g_chainload_entry_count,
+                scratch->candidates[i], true, true, ChainloadEntryStatus::Pending
             );
             continue;
         }
-        if (!g_chainloads.auto_discover) {
+        if (!host_heap().chainloads.auto_discover) {
             upsert_chainload_entry(
-                g_chainload_entries, g_chainload_entry_count,
-                candidates[i], false, true, ChainloadEntryStatus::Disabled, "auto_discover = false"
+                host_heap().chainload_entries, g_chainload_entry_count,
+                scratch->candidates[i], false, true, ChainloadEntryStatus::Disabled, "auto_discover = false"
             );
             continue;
         }
-        if (g_chainloads.is_disabled(candidates[i])) {
+        if (host_heap().chainloads.is_disabled(scratch->candidates[i])) {
             upsert_chainload_entry(
-                g_chainload_entries, g_chainload_entry_count,
-                candidates[i], false, true, ChainloadEntryStatus::Disabled, "Disabled for this launch"
+                host_heap().chainload_entries, g_chainload_entry_count,
+                scratch->candidates[i], false, true, ChainloadEntryStatus::Disabled, "Disabled for this launch"
             );
             continue;
         }
-        const size_t prev_count = g_chainloads.count;
-        if (g_chainloads.add_auto_discovered(candidates[i]) && g_chainloads.count > prev_count) {
+        const size_t prev_count = host_heap().chainloads.count;
+        if (host_heap().chainloads.add_auto_discovered(scratch->candidates[i]) && host_heap().chainloads.count > prev_count) {
             upsert_chainload_entry(
-                g_chainload_entries, g_chainload_entry_count,
-                candidates[i], true, true, ChainloadEntryStatus::Pending
+                host_heap().chainload_entries, g_chainload_entry_count,
+                scratch->candidates[i], true, true, ChainloadEntryStatus::Pending
             );
             char msg[200];
             cstr_copy(msg, sizeof(msg), "Auto-discovered chainload DLL: ");
-            cstr_append(msg, sizeof(msg), candidates[i]);
+            cstr_append(msg, sizeof(msg), scratch->candidates[i]);
             host_log(DT_LOG_INFO, "host", msg);
         } else {
             upsert_chainload_entry(
-                g_chainload_entries, g_chainload_entry_count,
-                candidates[i], false, true, ChainloadEntryStatus::Disabled, "Chainload slot capacity reached"
+                host_heap().chainload_entries, g_chainload_entry_count,
+                scratch->candidates[i], false, true, ChainloadEntryStatus::Disabled, "Chainload slot capacity reached"
             );
         }
     }
@@ -2944,10 +3118,10 @@ void auto_discover_chainload_dlls() {
 
 void set_chainload_inventory_status(const char* name, ChainloadEntryStatus status, const char* detail) {
     for (size_t i = 0; i < g_chainload_entry_count; ++i) {
-        if (cstr_eq_ci(g_chainload_entries[i].name, name)) {
-            g_chainload_entries[i].status = status;
+        if (cstr_eq_ci(host_heap().chainload_entries[i].name, name)) {
+            host_heap().chainload_entries[i].status = status;
             if (detail)
-                cstr_copy(g_chainload_entries[i].detail, sizeof(g_chainload_entries[i].detail), detail);
+                cstr_copy(host_heap().chainload_entries[i].detail, sizeof(host_heap().chainload_entries[i].detail), detail);
             return;
         }
     }
@@ -3005,6 +3179,9 @@ void* dt_resolve_version_export(uint32_t idx) {
 }
 
 void dt_host_dispatch_graphics_rows(void* settings_ptr, const uint8_t* caller_rsp) {
+    auto* heap = try_host_heap();
+    if (!heap)
+        return;
     float row_height = 0.0f;
     if (caller_rsp) {
         if (g_graphics_row_height_indirect) {
@@ -3017,7 +3194,7 @@ void dt_host_dispatch_graphics_rows(void* settings_ptr, const uint8_t* caller_rs
         }
     }
     for (size_t i = 0; i < g_graphics_row_count; ++i)
-        g_graphics_rows[i].fn(settings_ptr, row_height, g_graphics_rows[i].user_data);
+        heap->graphics_rows[i].fn(settings_ptr, row_height, heap->graphics_rows[i].user_data);
 }
 
 uint32_t dt_host_bootstrap_phase1() {
@@ -3030,27 +3207,46 @@ uint32_t dt_host_bootstrap_phase1() {
     for (uint32_t i = 0; i < 17u; ++i)
         dt_resolve_version_export(i);
 
+    struct Phase1Scratch {
+        char16_t primary_path_w[kMaxPath];
+        char log_path_u8[kMaxPath];
+        char16_t log_path_w[kMaxPath];
+        char chain_u8[kMaxPath];
+        char16_t chain_w[kMaxPath];
+    };
+    ScopedVAlloc<Phase1Scratch> scratch;
+    if (!scratch) {
+        if (g_ep_hooked && dt_ep_address) {
+            write_protected(dt_ep_address, g_saved_ep, sizeof(g_saved_ep));
+            g_ep_hooked = false;
+        }
+        return 0u;
+    }
+
     // 2. Guard against an older runtime host copy chainloading this DLL: if another
     //    version.dll module is already loaded in this process and carries our host
     //    signature, restore EP and exit before opening dt_mod_loader.log.
     HMODULE primary_ver = GetModuleHandleW(u"version.dll");
     if (primary_ver && primary_ver != g_self_module) {
-        static char16_t primary_path_w[kMaxPath];
-        const DWORD plen = GetModuleFileNameW(primary_ver, primary_path_w, kMaxPath - 1);
+        const DWORD plen = GetModuleFileNameW(primary_ver, scratch->primary_path_w, kMaxPath - 1);
         if (plen > 0u && plen < kMaxPath - 1) {
-            primary_path_w[plen] = 0;
-            if (file_has_own_host_signature_w(primary_path_w)) {
+            scratch->primary_path_w[plen] = 0;
+            if (file_has_own_host_signature_w(scratch->primary_path_w)) {
                 if (g_ep_hooked && dt_ep_address) {
                     write_protected(dt_ep_address, g_saved_ep, sizeof(g_saved_ep));
                     g_ep_hooked = false;
                 }
-                OutputDebugStringA(
-                    "[WARN]  [host] Skipping duplicate runtime host bootstrap "
-                    "(another Dirt Town Native Mod Loader version.dll is already active)\r\n"
-                );
                 return 0u;
             }
         }
+    }
+
+    if (!ensure_host_heap()) {
+        if (g_ep_hooked && dt_ep_address) {
+            write_protected(dt_ep_address, g_saved_ep, sizeof(g_saved_ep));
+            g_ep_hooked = false;
+        }
+        return 0u;
     }
 
     // 3. Resolve executable path, game directory, and open dt_mod_loader.log.
@@ -3073,12 +3269,10 @@ uint32_t dt_host_bootstrap_phase1() {
     g_game_dir_w[sep] = 0;
     wide_to_utf8(g_game_dir_w, g_game_dir, sizeof(g_game_dir));
 
-    static char log_path_u8[kMaxPath];
-    cstr_copy(log_path_u8, sizeof(log_path_u8), g_game_dir);
-    cstr_append(log_path_u8, sizeof(log_path_u8), "\\dt_mod_loader.log");
-    static char16_t log_path_w[kMaxPath];
-    utf8_to_wide(log_path_u8, log_path_w, kMaxPath);
-    g_log_handle = CreateFileW(log_path_w, kGenericWrite, kFileShareRead, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
+    cstr_copy(scratch->log_path_u8, sizeof(scratch->log_path_u8), g_game_dir);
+    cstr_append(scratch->log_path_u8, sizeof(scratch->log_path_u8), "\\dt_mod_loader.log");
+    utf8_to_wide(scratch->log_path_u8, scratch->log_path_w, kMaxPath);
+    g_log_handle = CreateFileW(scratch->log_path_w, kGenericWrite, kFileShareRead, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
     g_log_buf_used = 0u;
     g_bootstrap_tid = current_win64_tid();
     __atomic_store_n(&g_log_buffering, 1u, __ATOMIC_RELEASE);
@@ -3131,46 +3325,46 @@ uint32_t dt_host_bootstrap_phase1() {
 
     // 5. Read dt_mods.toml [chainload]/[ui] directives, apply base-hash-matched
     //    dt_mods.ingame.toml [chainload] overrides, and auto-discover dt_chainload_*.dll.
-    g_chainloads.reset();
+    host_heap().chainloads.reset();
     g_ui_config.reset();
     g_chainload_entry_count = 0u;
     for (size_t i = 0; i < kMaxChainloads; ++i) {
         __atomic_store_n(&g_chainload_handles[i], nullptr, __ATOMIC_RELAXED);
         __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Pending), __ATOMIC_RELAXED);
-        g_vfs_slots[i].active = false;
-        g_vfs_slots[i].target_rel_a[0] = '\0';
-        g_vfs_slots[i].target_rel_w[0] = 0;
-        g_vfs_slots[i].patched_slots = 0u;
-        g_vfs_slots[i].patched_modules = 0u;
+        host_heap().vfs_slots[i].active = false;
+        host_heap().vfs_slots[i].target_rel_a[0] = '\0';
+        host_heap().vfs_slots[i].target_rel_w[0] = 0;
+        host_heap().vfs_slots[i].patched_slots = 0u;
+        host_heap().vfs_slots[i].patched_modules = 0u;
         for (size_t k = 0; k < kVfsApiCount; ++k)
-            __atomic_store_n(&g_vfs_slots[i].orig[k], nullptr, __ATOMIC_RELAXED);
+            __atomic_store_n(&host_heap().vfs_slots[i].orig[k], nullptr, __ATOMIC_RELAXED);
     }
     g_base_config_hash[0] = '\0';
     g_base_config_valid = read_base_config(g_base_config_hash);
     if (g_base_config_valid) {
-        parse_dt_mods_toml(g_config_buffer, nullptr, 0u, &g_chainloads, &g_ui_config);
+        parse_dt_mods_toml(host_heap().config_buffer, nullptr, 0u, &host_heap().chainloads, &g_ui_config);
         load_ingame_chainload_overrides();
     } else {
         host_log(DT_LOG_WARN, "host", "Could not read dt_mods.toml (oversized or locked); using manifest defaults and disabling in-game choice saving");
     }
-    for (size_t i = 0; i < g_chainloads.count; ++i) {
+    for (size_t i = 0; i < host_heap().chainloads.count; ++i) {
         upsert_chainload_entry(
-            g_chainload_entries, g_chainload_entry_count,
-            g_chainloads.names[i], true, false, ChainloadEntryStatus::Pending
+            host_heap().chainload_entries, g_chainload_entry_count,
+            host_heap().chainloads.names[i], true, false, ChainloadEntryStatus::Pending
         );
     }
-    for (size_t i = 0; i < g_chainloads.disabled_count; ++i) {
+    for (size_t i = 0; i < host_heap().chainloads.disabled_count; ++i) {
         upsert_chainload_entry(
-            g_chainload_entries, g_chainload_entry_count,
-            g_chainloads.disabled_names[i], false, false, ChainloadEntryStatus::Disabled, "Disabled in config"
+            host_heap().chainload_entries, g_chainload_entry_count,
+            host_heap().chainloads.disabled_names[i], false, false, ChainloadEntryStatus::Disabled, "Disabled in config"
         );
     }
     auto_discover_chainload_dlls();
-    __atomic_store_n(&g_chainload_ready_count, g_chainloads.count, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_chainload_ready_count, host_heap().chainloads.count, __ATOMIC_RELEASE);
     g_phase1_ready = true;
 
     // 6. Fast path when no third-party DLLs are chainloaded: restore EP immediately and fall into Phase 2.
-    if (g_chainloads.count == 0u) {
+    if (host_heap().chainloads.count == 0u) {
         if (g_ep_hooked && dt_ep_address) {
             write_protected(dt_ep_address, g_saved_ep, sizeof(g_saved_ep));
             g_ep_hooked = false;
@@ -3193,55 +3387,53 @@ uint32_t dt_host_bootstrap_phase1() {
     }
 
     flush_bootstrap_log();
-    for (size_t i = 0; i < g_chainloads.count; ++i) {
-        static char chain_u8[kMaxPath];
-        static char16_t chain_w[kMaxPath];
-        cstr_copy(chain_u8, sizeof(chain_u8), g_game_dir);
-        cstr_append(chain_u8, sizeof(chain_u8), "\\");
-        cstr_append(chain_u8, sizeof(chain_u8), g_chainloads.names[i]);
-        utf8_to_wide(chain_u8, chain_w, kMaxPath);
-        if (file_has_own_host_signature_w(chain_w)) {
+    for (size_t i = 0; i < host_heap().chainloads.count; ++i) {
+        cstr_copy(scratch->chain_u8, sizeof(scratch->chain_u8), g_game_dir);
+        cstr_append(scratch->chain_u8, sizeof(scratch->chain_u8), "\\");
+        cstr_append(scratch->chain_u8, sizeof(scratch->chain_u8), host_heap().chainloads.names[i]);
+        utf8_to_wide(scratch->chain_u8, scratch->chain_w, kMaxPath);
+        if (file_has_own_host_signature_w(scratch->chain_w)) {
             __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Failed), __ATOMIC_RELEASE);
-            set_chainload_inventory_status(g_chainloads.names[i], ChainloadEntryStatus::Failed, "Skipped: duplicate runtime host");
+            set_chainload_inventory_status(host_heap().chainloads.names[i], ChainloadEntryStatus::Failed, "Skipped: duplicate runtime host");
             char smsg[256];
             cstr_copy(smsg, sizeof(smsg), "Skipping self-host chainload DLL (another copy of Dirt Town Native Mod Loader runtime host): ");
-            cstr_append(smsg, sizeof(smsg), g_chainloads.names[i]);
+            cstr_append(smsg, sizeof(smsg), host_heap().chainloads.names[i]);
             host_log(DT_LOG_WARN, "host", smsg);
             continue;
         }
-        const char* iso_mods_dir = g_chainloads.find_isolated_mods_dir(g_chainloads.names[i]);
+        const char* iso_mods_dir = host_heap().chainloads.find_isolated_mods_dir(host_heap().chainloads.names[i]);
         if (iso_mods_dir) {
             size_t k = 0u;
             while (iso_mods_dir[k] && k + 1u < kMaxIsolatedModsDir) {
                 const char c = (iso_mods_dir[k] == '/') ? '\\' : iso_mods_dir[k];
-                g_vfs_slots[i].target_rel_a[k] = c;
-                g_vfs_slots[i].target_rel_w[k] = static_cast<char16_t>(static_cast<uint8_t>(c));
+                host_heap().vfs_slots[i].target_rel_a[k] = c;
+                host_heap().vfs_slots[i].target_rel_w[k] = static_cast<char16_t>(static_cast<uint8_t>(c));
                 ++k;
             }
-            g_vfs_slots[i].target_rel_a[k] = '\0';
-            g_vfs_slots[i].target_rel_w[k] = 0;
-            g_vfs_slots[i].active = (k > 0u);
-            if (g_vfs_slots[i].active) {
-                ensure_isolated_mods_dir_w(g_game_dir_w, g_vfs_slots[i].target_rel_w);
+            host_heap().vfs_slots[i].target_rel_a[k] = '\0';
+            host_heap().vfs_slots[i].target_rel_w[k] = 0;
+            host_heap().vfs_slots[i].active = (k > 0u);
+            if (host_heap().vfs_slots[i].active) {
+                ensure_isolated_mods_dir_w(g_game_dir_w, host_heap().vfs_slots[i].target_rel_w);
                 set_chainload_entry_isolation(
-                    g_chainload_entries, g_chainload_entry_count, g_chainloads.names[i], iso_mods_dir, 0u
+                    host_heap().chainload_entries, g_chainload_entry_count, host_heap().chainloads.names[i], iso_mods_dir, 0u
                 );
             }
         }
-        HMODULE ch = LoadLibraryExW(chain_w, nullptr, kLoadWithAlteredSearchPath);
+        HMODULE ch = LoadLibraryExW(scratch->chain_w, nullptr, kLoadWithAlteredSearchPath);
         char cmsg[240];
         if (ch) {
             if (ch != g_self_module) {
                 ++g_chainload_ok_count;
                 __atomic_store_n(&g_chainload_handles[i], ch, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Loaded), __ATOMIC_RELEASE);
-                set_chainload_inventory_status(g_chainloads.names[i], ChainloadEntryStatus::Loaded, "Loaded");
+                set_chainload_inventory_status(host_heap().chainloads.names[i], ChainloadEntryStatus::Loaded, "Loaded");
             } else {
                 __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Failed), __ATOMIC_RELEASE);
-                set_chainload_inventory_status(g_chainloads.names[i], ChainloadEntryStatus::Failed, "Skipped: self module");
+                set_chainload_inventory_status(host_heap().chainloads.names[i], ChainloadEntryStatus::Failed, "Skipped: self module");
             }
             cstr_copy(cmsg, sizeof(cmsg), "Pre-chainloaded sibling DLL: ");
-            cstr_append(cmsg, sizeof(cmsg), g_chainloads.names[i]);
+            cstr_append(cmsg, sizeof(cmsg), host_heap().chainloads.names[i]);
             host_log(DT_LOG_INFO, "host", cmsg);
             if (ch != g_self_module) {
                 const bool has_api = GetProcAddress(ch, "ModLoaderApi") != nullptr;
@@ -3261,34 +3453,34 @@ uint32_t dt_host_bootstrap_phase1() {
                     if (has_notice) append_sym("ModLoaderNoticeBottom");
                     if (has_ver) append_sym("ModLoaderVersion");
                     if (has_disp) append_sym("ModLoaderMachineDisplay");
-                    set_chainload_inventory_status(g_chainloads.names[i], ChainloadEntryStatus::Loaded, syms);
+                    set_chainload_inventory_status(host_heap().chainloads.names[i], ChainloadEntryStatus::Loaded, syms);
                     char fmsg[256];
                     cstr_copy(fmsg, sizeof(fmsg), "Forwarding third-party chainload exports via ");
-                    cstr_append(fmsg, sizeof(fmsg), g_chainloads.names[i]);
+                    cstr_append(fmsg, sizeof(fmsg), host_heap().chainloads.names[i]);
                     cstr_append(fmsg, sizeof(fmsg), " (");
                     cstr_append(fmsg, sizeof(fmsg), syms);
                     cstr_append(fmsg, sizeof(fmsg), ")");
                     host_log(DT_LOG_INFO, "host", fmsg);
                 }
-                if (iso_mods_dir && g_vfs_slots[i].active) {
+                if (iso_mods_dir && host_heap().vfs_slots[i].active) {
                     const size_t patched_iat = patch_module_iat_for_vfs_slot(ch, i);
                     set_chainload_entry_isolation(
-                        g_chainload_entries,
+                        host_heap().chainload_entries,
                         g_chainload_entry_count,
-                        g_chainloads.names[i],
+                        host_heap().chainloads.names[i],
                         iso_mods_dir,
                         static_cast<uint32_t>(patched_iat)
                     );
                     if (!has_api && !has_notice && !has_ver && !has_disp) {
                         set_chainload_inventory_status(
-                            g_chainloads.names[i],
+                            host_heap().chainloads.names[i],
                             ChainloadEntryStatus::Loaded,
                             patched_iat > 0u ? "Loaded (IAT isolated)" : "Loaded (no IAT file imports)"
                         );
                     }
                     char imsg[256];
                     cstr_copy(imsg, sizeof(imsg), "Opt-in IAT mods/ virtualization for ");
-                    cstr_append(imsg, sizeof(imsg), g_chainloads.names[i]);
+                    cstr_append(imsg, sizeof(imsg), host_heap().chainloads.names[i]);
                     cstr_append(imsg, sizeof(imsg), " -> ");
                     cstr_append(imsg, sizeof(imsg), iso_mods_dir);
                     cstr_append(imsg, sizeof(imsg), " (");
@@ -3298,7 +3490,7 @@ uint32_t dt_host_bootstrap_phase1() {
                     if (has_api) {
                         char wmsg[256];
                         cstr_copy(wmsg, sizeof(wmsg), "Note: ");
-                        cstr_append(wmsg, sizeof(wmsg), g_chainloads.names[i]);
+                        cstr_append(wmsg, sizeof(wmsg), host_heap().chainloads.names[i]);
                         cstr_append(
                             wmsg,
                             sizeof(wmsg),
@@ -3311,9 +3503,9 @@ uint32_t dt_host_bootstrap_phase1() {
             }
         } else {
             __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Failed), __ATOMIC_RELEASE);
-            set_chainload_inventory_status(g_chainloads.names[i], ChainloadEntryStatus::Failed, "LoadLibraryExW failed");
+            set_chainload_inventory_status(host_heap().chainloads.names[i], ChainloadEntryStatus::Failed, "LoadLibraryExW failed");
             cstr_copy(cmsg, sizeof(cmsg), "Failed to chainload sibling DLL: ");
-            cstr_append(cmsg, sizeof(cmsg), g_chainloads.names[i]);
+            cstr_append(cmsg, sizeof(cmsg), host_heap().chainloads.names[i]);
             host_log(DT_LOG_WARN, "host", cmsg);
         }
     }
@@ -3338,7 +3530,7 @@ uint32_t dt_host_bootstrap_phase1() {
 }
 
 void dt_host_bootstrap_phase2() {
-    if (!g_phase1_ready)
+    if (!g_phase1_ready || !try_host_heap())
         return;
 
     // 1. Always restore original dirttown.exe entry point bytes before initializing native plugins.
@@ -3346,6 +3538,16 @@ void dt_host_bootstrap_phase2() {
         write_protected(dt_ep_address, g_saved_ep, sizeof(g_saved_ep));
         g_ep_hooked = false;
     }
+
+    struct Phase2Scratch {
+        size_t load_order[kMaxMods];
+        uint8_t runtime_active_flags[kMaxMods];
+        char dll_u8[kMaxPath];
+        char16_t dll_w[kMaxPath];
+    };
+    ScopedVAlloc<Phase2Scratch> scratch;
+    if (!scratch)
+        return;
 
     g_bootstrap_tid = current_win64_tid();
     __atomic_store_n(&g_log_buffering, 1u, __ATOMIC_RELEASE);
@@ -3375,13 +3577,13 @@ void dt_host_bootstrap_phase2() {
     // 2b. Install shared UI hooks cleanly on known builds when the built-in MODS menu is enabled,
     //     even if 0 plugins or 0 MOD SETTINGS sections are installed.
     if (slab_ok && g_ui_config.mods_menu && !g_mod_settings_hooked) {
-        g_tx.begin(g_call_hook_count, g_sdl_hook_count, g_jump_hook_count, g_patch_count,
+        host_heap().tx.begin(g_call_hook_count, g_sdl_hook_count, g_jump_hook_count, g_patch_count,
                    g_graphics_row_count, g_trampoline_used, g_graphics_tail_hooked,
                    dt_host_stock_graphics_tail, g_mod_settings_count, g_mod_settings_hooked,
-                   g_services.count, g_post_init.count);
+                   host_heap().services.count, host_heap().post_init.count);
         const uint32_t ui_rc = ensure_host_ui_hooks_installed();
         if (ui_rc == DT_MOD_OK) {
-            g_tx.commit();
+            host_heap().tx.commit();
         } else {
             rollback_plugin_transaction();
             if (ui_rc != DT_MOD_ERR_UNSUPPORTED_BUILD) {
@@ -3396,20 +3598,18 @@ void dt_host_bootstrap_phase2() {
 
     // 3. Apply dt_mods.toml [enabled]/[priority] overrides + in-game overlay choices if present.
     if (g_base_config_valid) {
-        parse_dt_mods_toml(g_config_buffer, g_plugins, g_plugin_count, nullptr, nullptr);
+        parse_dt_mods_toml(host_heap().config_buffer, host_heap().plugins, g_plugin_count, nullptr, nullptr);
         apply_ingame_choices();
     }
 
     // 4. Resolve conflicts, transitive requires, cycles, and topological load order.
-    static size_t load_order[kMaxMods];
-    memset(load_order, 0, sizeof(load_order));
     const size_t planned_count = slab_ok
-        ? plan_plugin_load_order(g_plugins, g_plugin_count, g_exe_sha256, load_order, kMaxMods)
+        ? plan_plugin_load_order(host_heap().plugins, g_plugin_count, g_exe_sha256, scratch->load_order, kMaxMods)
         : 0u;
 
     // Log skipped plugins cleanly without mutating their configured `enabled` bit (preserved for F6 UI).
     for (size_t i = 0; i < g_plugin_count; ++i) {
-        const auto& p = g_plugins[i];
+        const auto& p = host_heap().plugins[i];
         char msg[256];
         switch (p.skip_reason) {
         case SkipReason::None:
@@ -3458,16 +3658,14 @@ void dt_host_bootstrap_phase2() {
 
     // 5. Load each planned plugin DLL in topological order with transactional hook rollback,
     //    persistent per-plugin DtHostApi / mod_dir storage, and dual-ABI ModLoaderApi isolation.
-    static uint8_t runtime_active_flags[kMaxMods];
-    memset(runtime_active_flags, 0, sizeof(runtime_active_flags));
     uint32_t loaded_ok = 0;
     for (size_t step = 0; step < planned_count; ++step) {
-        const size_t idx = load_order[step];
-        auto& p = g_plugins[idx];
+        const size_t idx = scratch->load_order[step];
+        auto& p = host_heap().plugins[idx];
 
         // Cascade-skip if any dependency failed LoadLibraryExW or dt_mod_init().
         char failed_dep[64];
-        if (!requires_satisfied_against(p, g_plugins, g_plugin_count, runtime_active_flags,
+        if (!requires_satisfied_against(p, host_heap().plugins, g_plugin_count, scratch->runtime_active_flags,
                                         failed_dep, sizeof(failed_dep))) {
             p.skip_reason = SkipReason::MissingRequirement;
             cstr_copy(p.skip_detail, sizeof(p.skip_detail), failed_dep);
@@ -3481,7 +3679,7 @@ void dt_host_bootstrap_phase2() {
             continue;
         }
         if (!runtime_services_satisfied(
-                p, g_plugins, g_plugin_count, runtime_active_flags, g_services,
+                p, host_heap().plugins, g_plugin_count, scratch->runtime_active_flags, host_heap().services,
                 __atomic_load_n(&g_committed_service_count, __ATOMIC_ACQUIRE),
                 p.skip_detail, sizeof(p.skip_detail))) {
             p.skip_reason = SkipReason::MissingRequirement;
@@ -3494,7 +3692,7 @@ void dt_host_bootstrap_phase2() {
             continue;
         }
 
-        char* mod_dir = g_plugin_mod_dirs[idx];
+        char* mod_dir = host_heap().plugin_mod_dirs[idx];
         if (!format_plugin_mod_dir(g_game_dir, p, mod_dir, kMaxPath)) {
             p.skip_reason = SkipReason::InitFailed;
             cstr_copy(p.skip_detail, sizeof(p.skip_detail), "mod_dir path too long");
@@ -3523,7 +3721,7 @@ void dt_host_bootstrap_phase2() {
             continue;
         }
 
-        auto& api = g_plugin_apis[idx];
+        auto& api = host_heap().plugin_apis[idx];
         memset(&api, 0, sizeof(api));
         api.api_version = DT_HOST_API_VERSION;
         api.struct_size = sizeof(DtHostApi);
@@ -3555,17 +3753,15 @@ void dt_host_bootstrap_phase2() {
         api.find_rdata_string_xref = api_find_rdata_string_xref;
         api.translate_ui_render_call = api_translate_ui_render_call;
 
-        static char dll_u8[kMaxPath];
-        if (!format_plugin_dll_path(mod_dir, p, dll_u8, sizeof(dll_u8))) {
+        if (!format_plugin_dll_path(mod_dir, p, scratch->dll_u8, sizeof(scratch->dll_u8))) {
             p.skip_reason = SkipReason::InitFailed;
             cstr_copy(p.skip_detail, sizeof(p.skip_detail), "dll path too long");
             host_log(DT_LOG_ERROR, "host", "Plugin DLL path exceeded buffer limit");
             continue;
         }
-        static char16_t dll_w[kMaxPath];
-        utf8_to_wide(dll_u8, dll_w, kMaxPath);
+        utf8_to_wide(scratch->dll_u8, scratch->dll_w, kMaxPath);
 
-        if (const char* reason = plugin_hold_reason(dll_w)) {
+        if (const char* reason = plugin_hold_reason(scratch->dll_w)) {
             p.skip_reason = SkipReason::UnsupportedBuild;
             cstr_copy(p.skip_detail, sizeof(p.skip_detail), reason);
             host_log(DT_LOG_ERROR, p.id, p.skip_detail);
@@ -3576,14 +3772,14 @@ void dt_host_bootstrap_phase2() {
         // native mod.json plugins (supporting both dt_mod_init and MLBind) initialize cleanly via
         // dt_mod_init and participate in DtHostApi chaining/rollback.
         __atomic_store_n(&g_native_load_tid, current_win64_tid(), __ATOMIC_RELEASE);
-        HMODULE mod = LoadLibraryExW(dll_w, nullptr, kLoadWithAlteredSearchPath);
+        HMODULE mod = LoadLibraryExW(scratch->dll_w, nullptr, kLoadWithAlteredSearchPath);
         __atomic_store_n(&g_native_load_tid, 0u, __ATOMIC_RELEASE);
         if (!mod) {
             p.skip_reason = SkipReason::InitFailed;
             cstr_copy(p.skip_detail, sizeof(p.skip_detail), "LoadLibraryExW failed");
             char msg[256];
             cstr_copy(msg, sizeof(msg), "LoadLibraryExW failed for ");
-            cstr_append(msg, sizeof(msg), dll_u8);
+            cstr_append(msg, sizeof(msg), scratch->dll_u8);
             host_log(DT_LOG_ERROR, "host", msg);
             continue;
         }
@@ -3598,19 +3794,19 @@ void dt_host_bootstrap_phase2() {
             continue;
         }
 
-        g_tx.begin(g_call_hook_count, g_sdl_hook_count, g_jump_hook_count, g_patch_count,
+        host_heap().tx.begin(g_call_hook_count, g_sdl_hook_count, g_jump_hook_count, g_patch_count,
                    g_graphics_row_count, g_trampoline_used, g_graphics_tail_hooked,
                    dt_host_stock_graphics_tail, g_mod_settings_count, g_mod_settings_hooked,
-                   g_services.count, g_post_init.count);
+                   host_heap().services.count, host_heap().post_init.count);
         __atomic_store_n(&g_service_init_context, service_registration_context(current_win64_tid(), idx),
                          __ATOMIC_RELEASE);
         const uint32_t rc = init_fn(&api);
         __atomic_store_n(&g_service_init_context, 0u, __ATOMIC_RELEASE);
         if (rc == DT_MOD_OK) {
-            g_tx.commit();
-            __atomic_store_n(&g_committed_service_count, g_services.count, __ATOMIC_RELEASE);
+            host_heap().tx.commit();
+            __atomic_store_n(&g_committed_service_count, host_heap().services.count, __ATOMIC_RELEASE);
             p.runtime_active = true;
-            runtime_active_flags[idx] = 1u;
+            scratch->runtime_active_flags[idx] = 1u;
             ++loaded_ok;
         } else {
             rollback_plugin_transaction();
@@ -3633,6 +3829,36 @@ void dt_host_bootstrap_phase2() {
         host_log(rc == DT_MOD_OK ? DT_LOG_INFO : DT_LOG_ERROR, "host", msg);
     }
 
+    // Surface read-only setup notices in MOD SETTINGS (and Settings -> Graphics for upscaler
+    // plugins such as DLSS/FSR) whenever an enabled plugin was skipped due to a missing provider DLL.
+    if (slab_ok) {
+        for (size_t i = 0; i < g_plugin_count; ++i) {
+            auto& p = host_heap().plugins[i];
+            if (p.skip_reason != SkipReason::MissingProvider)
+                continue;
+            const char* section_title = p.name[0] ? p.name : p.id;
+            host_heap().tx.begin(g_call_hook_count, g_sdl_hook_count, g_jump_hook_count, g_patch_count,
+                       g_graphics_row_count, g_trampoline_used, g_graphics_tail_hooked,
+                       dt_host_stock_graphics_tail, g_mod_settings_count, g_mod_settings_hooked,
+                       host_heap().services.count, host_heap().post_init.count);
+            if (api_register_mod_settings_section(section_title, &draw_missing_provider_mod_settings_section, &p) == DT_MOD_OK)
+                host_heap().tx.commit();
+            else
+                rollback_plugin_transaction();
+
+            if (g_mod_settings_hooked && should_show_missing_provider_graphics_row(p.id)) {
+                host_heap().tx.begin(g_call_hook_count, g_sdl_hook_count, g_jump_hook_count, g_patch_count,
+                           g_graphics_row_count, g_trampoline_used, g_graphics_tail_hooked,
+                           dt_host_stock_graphics_tail, g_mod_settings_count, g_mod_settings_hooked,
+                           host_heap().services.count, host_heap().post_init.count);
+                if (api_register_graphics_row(&draw_missing_provider_graphics_row, &p) == DT_MOD_OK)
+                    host_heap().tx.commit();
+                else
+                    rollback_plugin_transaction();
+            }
+        }
+    }
+
     // Enforce W^X on trampoline slab once all startup hooks are installed.
     if (g_trampoline_slab) {
         DWORD old_prot = 0;
@@ -3645,9 +3871,9 @@ void dt_host_bootstrap_phase2() {
     const int32_t active_hotkey_vk = resolve_mods_menu_hotkey_vk(g_ui_config.hotkey, g_chainload_ok_count > 0u);
     if (g_ui_config.mods_menu && g_mod_settings_hooked) {
         dt_host_ui::init_mods_menu(
-            g_mods_menu, active_hotkey_vk,
-            g_plugins, g_plugin_count,
-            g_chainload_entries, g_chainload_entry_count,
+            host_heap().mods_menu, active_hotkey_vk,
+            host_heap().plugins, g_plugin_count,
+            host_heap().chainload_entries, g_chainload_entry_count,
             g_ui_config.suppress_trust_warning
         );
         char mmsg[224];
@@ -3663,9 +3889,9 @@ void dt_host_bootstrap_phase2() {
     // and trampoline memory is locked RX. Flush startup logs first so plugin
     // diagnostics are durable before post_init runs.
     flush_bootstrap_log();
-    for (size_t i = 0; i < g_post_init.count; ++i) {
-        if (g_post_init.records[i].fn)
-            g_post_init.records[i].fn(g_post_init.records[i].user_data);
+    for (size_t i = 0; i < host_heap().post_init.count; ++i) {
+        if (host_heap().post_init.records[i].fn)
+            host_heap().post_init.records[i].fn(host_heap().post_init.records[i].user_data);
     }
 
     char done_msg[256];
@@ -3683,21 +3909,21 @@ void dt_host_bootstrap_phase2() {
     cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_graphics_row_count));
     cstr_append(done_msg, sizeof(done_msg), " mod_settings=");
     cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_mod_settings_count));
-    if (g_mods_menu.ready) {
+    if (host_heap().mods_menu.ready) {
         cstr_append(done_msg, sizeof(done_msg), " mods_ui=");
         cstr_append(done_msg, sizeof(done_msg), hotkey_vk_label(active_hotkey_vk));
     }
     cstr_append(done_msg, sizeof(done_msg), " svc=");
-    cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_services.count));
-    if (g_post_init.count > 0) {
+    cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(host_heap().services.count));
+    if (host_heap().post_init.count > 0) {
         cstr_append(done_msg, sizeof(done_msg), " post_init=");
-        cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_post_init.count));
+        cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(host_heap().post_init.count));
     }
-    if (g_chainloads.count > 0) {
+    if (host_heap().chainloads.count > 0) {
         cstr_append(done_msg, sizeof(done_msg), " chain=");
         cstr_append_u32(done_msg, sizeof(done_msg), g_chainload_ok_count);
         cstr_append(done_msg, sizeof(done_msg), "/");
-        cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_chainloads.count));
+        cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(host_heap().chainloads.count));
         if (g_ep_bounced)
             cstr_append(done_msg, sizeof(done_msg), " ep_bounce=1");
     }

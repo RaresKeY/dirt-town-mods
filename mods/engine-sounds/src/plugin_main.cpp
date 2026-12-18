@@ -1,7 +1,7 @@
 /* Dirt Town Engine Sounds Mod — Standalone Native Runtime Plugin (engine_sounds.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Supports Steam App 5275590 Builds 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Loads 12 original clean-room 48 kHz mono PCM16 engine WAV banks (204 WAVs + 5 shared
@@ -102,6 +102,7 @@ using dt_eng_mod::SettingsField;
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
@@ -161,6 +162,23 @@ struct EngineSoundsBuildTable {
     uint32_t off_voice_idle_rpm;
     uint32_t off_voice_cab_res_a;
     uint32_t off_voice_cab_res_b;
+};
+
+constexpr EngineSoundsBuildTable kBuild27489676 = {
+    0x98E077u, 0x95B020u,
+    0xCE3BC2u, 0xCC9530u,
+    0xBF8064u, 0x1498C20u,
+    0xBC1913u, 0xBBD290u,
+    0xBBA9D0u, {0xBBEBE8u, 0xBBEE5Fu, 0xBBF1FAu},
+    0x1A318B0u, 0x1A31AE0u,
+    0x7F6630u, 0xBA34C0u, 0x14u, 0x1D286B0u,
+    0x139E60, 0x233F80u,
+    0x139AE40u, 0x13DB330u, 0x18A9240u,
+    0x18A9310u, 0x18A9330u, 0x18A3F30u,
+    0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B20u,
+    0xEFCCu, 0xEFD0u,
+    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
+    0x1A3Cu, 0x1A40u,
 };
 
 constexpr EngineSoundsBuildTable kBuild27427751 = {
@@ -382,8 +400,10 @@ AudioMutexLockFn g_audio_mutex_lock = nullptr;
 AudioMutexUnlockFn g_audio_mutex_unlock = nullptr;
 
 // Active MixBlock suppression state (only read/written while audio_obj+off_audio_mutex is held)
+constexpr uint32_t kMaxScannedStockVoices = 256u;
 uint8_t* g_mix_voices_base = nullptr;
 size_t g_mix_voice_count = 0u;
+uint8_t g_mix_voice_to_slot[kMaxScannedStockVoices]{};
 dt_eng_fallback::StockReadinessTable g_stock_readiness{};
 dt_eng_fallback::StockMixAttenuator g_mix_atten{};
 
@@ -1083,10 +1103,13 @@ float WIN_ABI hook_sample_engine(void* audio_obj, void* voice) {
                              : (stride == kStockVoiceStride2718) ? (diff / kStockVoiceStride2718)
                              : (diff / stride);
             if (idx < g_mix_voice_count && idx * stride == diff) {
-                auto* vraw = static_cast<uint8_t*>(voice);
-                auto& cab_a = *reinterpret_cast<float*>(vraw + g_build->off_voice_cab_res_a);
-                auto& cab_b = *reinterpret_cast<float*>(vraw + g_build->off_voice_cab_res_b);
-                g_mix_atten.apply_to_voice_sample(static_cast<uint32_t>(idx), s, cab_a, cab_b);
+                const uint8_t slot = g_mix_voice_to_slot[idx];
+                if (slot < kMaxStockMirrors) {
+                    auto* vraw = static_cast<uint8_t*>(voice);
+                    auto& cab_a = *reinterpret_cast<float*>(vraw + g_build->off_voice_cab_res_a);
+                    auto& cab_b = *reinterpret_cast<float*>(vraw + g_build->off_voice_cab_res_b);
+                    g_mix_atten.apply_to_voice_sample(static_cast<uint32_t>(slot), s, cab_a, cab_b);
+                }
             }
         }
     }
@@ -1115,27 +1138,46 @@ float WIN_ABI hook_audio_mix_block(void* audio_obj, int frames) {
 
     uintptr_t voice_keys[kMaxStockMirrors]{};
     uint32_t matched_mask = 0u;
+    uint32_t slot_count = 0u;
     uint8_t* v_beg = nullptr;
-    size_t count = 0u;
+    size_t scan_count = 0u;
 
     auto* base = static_cast<uint8_t*>(audio_obj);
     v_beg = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices);
     auto* v_end = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices + 8u);
     if (v_beg && v_end > v_beg) {
-        count = static_cast<size_t>(v_end - v_beg) / g_build->voice_stride;
-        if (count > kMaxStockMirrors) count = kMaxStockMirrors;
-        for (size_t i = 0; i < count; ++i) {
-            const uint8_t* v = v_beg + i * g_build->voice_stride;
-            voice_keys[i] = *reinterpret_cast<const uintptr_t*>(v + 0x00u);
-            if (read_voice_profile_locked(v) != nullptr) {
-                matched_mask |= (1u << static_cast<uint32_t>(i));
+        scan_count = static_cast<size_t>(v_end - v_beg) / g_build->voice_stride;
+        if (scan_count > kMaxScannedStockVoices) scan_count = kMaxScannedStockVoices;
+        for (size_t i = 0; i < scan_count; ++i) {
+            g_mix_voice_to_slot[i] = 0xFFu;
+        }
+        // Pack matched engines into the 32-slot attenuator so walkers, trailers, and
+        // parked vehicles in AudioManager::voices never crowd out running machines past index 31.
+        for (uint32_t pass = 0u; pass < 2u && slot_count < kMaxStockMirrors; ++pass) {
+            for (size_t i = 0; i < scan_count && slot_count < kMaxStockMirrors; ++i) {
+                if (g_mix_voice_to_slot[i] != 0xFFu) continue;
+                const uint8_t* v = v_beg + i * g_build->voice_stride;
+                if (read_voice_profile_locked(v) == nullptr) continue;
+                const uintptr_t key = *reinterpret_cast<const uintptr_t*>(v + 0x00u);
+                if (pass == 0u) {
+                    const float rpm = *reinterpret_cast<const float*>(v + g_build->off_voice_rpm);
+                    const float starter = *reinterpret_cast<const float*>(v + g_build->off_voice_starter);
+                    const float rpm_target = *reinterpret_cast<const float*>(v + g_build->off_voice_rpm_target);
+                    const bool active_or_ramping = (rpm >= 1.0f || starter > 0.0f || rpm_target > 1.0f)
+                        || g_mix_atten.is_key_attenuated(key);
+                    if (!active_or_ramping) continue;
+                }
+                g_mix_voice_to_slot[i] = static_cast<uint8_t>(slot_count);
+                voice_keys[slot_count] = key;
+                matched_mask |= (1u << slot_count);
+                ++slot_count;
             }
         }
     }
 
     g_mix_voices_base = v_beg;
-    g_mix_voice_count = count;
-    g_mix_atten.begin_block(mode, g_stock_readiness, voice_keys, static_cast<uint32_t>(count), matched_mask, frames);
+    g_mix_voice_count = scan_count;
+    g_mix_atten.begin_block(mode, g_stock_readiness, voice_keys, slot_count, matched_mask, frames);
 
     const float peak = orig ? orig(audio_obj, frames) : 0.0f;
 
@@ -1200,7 +1242,7 @@ void sync_stock_mirror_voices(float dt) {
         auto* v_end = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices + 8u);
         if (v_beg && v_end > v_beg) {
             size_t count = static_cast<size_t>(v_end - v_beg) / g_build->voice_stride;
-            if (count > kMaxStockMirrors) count = kMaxStockMirrors;
+            if (count > kMaxScannedStockVoices) count = kMaxScannedStockVoices;
             g_stock_snapshot.stock_voices = static_cast<uint32_t>(count);
             for (size_t i = 0; i < count && snap_n < kMaxStockMirrors; ++i) {
                 const uint8_t* v = v_beg + i * g_build->voice_stride;
@@ -1356,12 +1398,14 @@ void sync_stock_mirror_voices(float dt) {
             in.active = 1u;
             g_pool.update_voice(h, in);
 
-            if (!newly_acquired) {
-                if (prev_run == 0u && sn.running != 0u) {
+            if (newly_acquired) {
+                if (sn.starting) {
                     g_pool.trigger_oneshot(h, DT_ENG_SHOT_START, 0.85f);
-                } else if (prev_run != 0u && sn.running == 0u) {
-                    g_pool.trigger_oneshot(h, DT_ENG_SHOT_STOP, 0.80f);
                 }
+            } else if (prev_run == 0u && sn.running != 0u) {
+                g_pool.trigger_oneshot(h, DT_ENG_SHOT_START, 0.85f);
+            } else if (prev_run != 0u && sn.running == 0u) {
+                g_pool.trigger_oneshot(h, DT_ENG_SHOT_STOP, 0.80f);
             }
         }
     }
@@ -1762,7 +1806,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
     g_api = api;
 
-    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27427751Sha)) {
+    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27489676Sha)) {
+        g_build = &kBuild27489676;
+    } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27427751Sha)) {
         g_build = &kBuild27427751;
     } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27397682Sha)) {
         g_build = &kBuild27397682;

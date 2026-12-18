@@ -401,6 +401,14 @@ struct StockMixAttenuator {
         return initialized && any_attenuated;
     }
 
+    bool is_key_attenuated(uintptr_t key) const {
+        if (!initialized || !any_attenuated || key == 0u) return false;
+        for (uint32_t i = 0u; i < prev_count; ++i) {
+            if (slot_keys[i] == key) return cur_scale[i] < 0.9995f;
+        }
+        return false;
+    }
+
     static float desired_scale(uint32_t stock_mode, bool voice_ready) {
         return dt_eng_mod::stock_voice_gain_multiplier(stock_mode, voice_ready);
     }

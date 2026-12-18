@@ -1,6 +1,6 @@
 # Dirt Town Vehicle Framework (`vehicle-framework`)
 
-Vehicle Framework supplies the native Win64 runtime (`vehicle_framework.dll`) for Dirt Town vehicle packs. It supports Public `27366926`, Staging 3 `27427751` and `27397682` and earlier builds `27314317`, `27290801`, `27267753`, `27184849` and `27140130`. The DLL checks the game executable's SHA-256 before registering `dt.vehicle_framework` or installing hooks. If the hash is unknown, the framework skips loading even when the loader allows a trial launch.
+Vehicle Framework supplies the native Win64 runtime (`vehicle_framework.dll`) for Dirt Town vehicle packs. It supports Public `27366926`, Staging 3 `27489676`, `27427751` and `27397682` and earlier builds `27314317`, `27290801`, `27267753`, `27184849` and `27140130`. The DLL checks the game executable's SHA-256 before registering `dt.vehicle_framework` or installing hooks. If the hash is unknown, the framework skips loading even when the loader allows a trial launch.
 
 ## Capabilities
 - **Hierarchical Arrangement (`vf_arrangement.h`)**: 64-part acyclic DAG forward kinematics, modular attachment visibility groups, seats (honoring per-seat `hide_avatar_in_cab`), cameras, lights, and moving-part anchors.

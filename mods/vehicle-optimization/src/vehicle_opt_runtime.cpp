@@ -1,7 +1,7 @@
 /* Dirt Town Stock Vehicle Optimization — Native Runtime Plugin (vehicle_optimization.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 55).
- * Supports Steam App 5275590 Builds 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Distance-based Multi-LOD + Dynamic Load: chains ReadPackOrFile (LoadDigm,
@@ -123,6 +123,7 @@ using namespace dt_vopt;
 
 constexpr char kTag[] = "vehicle-opt";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
+constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
@@ -360,6 +361,19 @@ constexpr VehicleOptBuildTable kBuild27366926 = {
     0x615E0, 0x144E80u,
     0x13418B0u, 0x17D0210u, 0x17D0230u, 0x17D0D70u, 0x12DE280u,
     0x17D04B0u, 0x1861DA0u, 0x1862400u, 0x1871290u, 0x17D16E0u,
+};
+
+constexpr VehicleOptBuildTable kBuild27489676 = {
+    0x93E3EAu, 0xF6E232u, 0xFAED79u, 0x140EC00u,
+    0xFAED51u, 0x140C0D0u,
+    0xCAC7EEu, 0x14228D0u,
+    0xCE5D97u, 0xCE51B8u, 0xCC9F55u, 0xCB9810u,
+    0xB80u, 0x8D30u, 0x169F0u,
+    0x61Cu, 0x62Cu, 0x63Cu, 0x878u,
+    0x1424527u, 0x142465Du, 0x1423BD0u,
+    0x139E60, 0x233F80u,
+    0x1419730u, 0x18A9310u, 0x18A9330u, 0x18A9E70u, 0x139AE40u,
+    0x18A95B0u, 0x193AEA0u, 0x193B500u, 0x194A390u, 0x18AA7E0u,
 };
 
 constexpr VehicleOptBuildTable kBuild27427751 = {
@@ -2341,7 +2355,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const VehicleOptBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
+        tbl = &kBuild27489676;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
         tbl = &kBuild27427751;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27397682Sha)) {
         tbl = &kBuild27397682;

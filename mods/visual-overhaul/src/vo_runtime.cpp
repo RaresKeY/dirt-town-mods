@@ -1,7 +1,7 @@
 /* Dirt Town Visual Overhaul — Unified Runtime Plugin (visual_overhaul.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 38).
- * Supports Steam App 5275590 Builds 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Multi-lane shader composer routing shaders/ (Heavy PBR + GeoVert8), shaders_clean/
@@ -119,6 +119,7 @@ using namespace dt_vo;
 #endif
 
 constexpr char kTag[] = "visual-overhaul";
+constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
@@ -456,6 +457,18 @@ struct VisualBuildTable {
     uint32_t ui_selectable;
     uint32_t ui_default_focus;
     uint32_t renderer_look_delta;
+};
+
+constexpr VisualBuildTable kBuild27489676 = {
+    0xCD19B0u, 0x139E60, 0x233F80u, 0x68u,
+    0xBA34C0u, 0x28u, 0x93Cu,
+    0xCAC7EEu, 0xCAC814u, 0x14228D0u,
+    0x1424527u, 0x142465Du, 0x1423BD0u,
+    0xCE3BC2u, 0xCC9530u,
+    {0x959B7Du, 0x98F226u, 0x9F5463u, 0xA0C6C0u}, 0x18DC830u,
+    0x1419730u, 0x18A9310u, 0x18A9330u, 0x18A9E70u, 0x139AE40u,
+    0x18A95B0u, 0x193AEA0u, 0x193B500u, 0x194A390u, 0x18AA7E0u,
+    0x8u,
 };
 
 constexpr VisualBuildTable kBuild27427751 = {
@@ -4209,7 +4222,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const VisualBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
+        tbl = &kBuild27489676;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
         tbl = &kBuild27427751;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27397682Sha)) {
         tbl = &kBuild27397682;

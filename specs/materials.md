@@ -1,6 +1,6 @@
 # Unified Materials & Shaders Spec (`mods/materials/`)
 
-Staging 3 `27427751` and `27397682`, Public `27366926` and Staging 2 `27314317` use the same
+Staging 3 `27489676`, `27427751` and `27397682`, Public `27366926` and Staging 2 `27314317` use the same
 renderer offsets for grass distances (`0x5A0`, `0x5C0`), terrain LOD (`0x788`),
 quality preset (`0x878`) and clod reach (`0x93C`). Both newer profiles use
 the same shader deltas as Staging 2. The loader selects each variant by
@@ -8,7 +8,7 @@ stock digest, including the grass vertex and three terrain fragment shaders.
 
 ## Scope
 
-Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `materials.dll` + 32 PBR shaders (30 on Legacy) + 2 stock-input vertex variants + 7 pure-HLSL procedural ground `.dxilpatch` deltas + single shared 20-layer 1K `materials.dtmat`) targeting Dirt Town on Staging builds `27427751`, `27397682`, `27314317`, `27290801`, and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`.
+Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `materials.dll` + 32 PBR shaders (30 on Legacy) + 2 stock-input vertex variants + 7 pure-HLSL procedural ground `.dxilpatch` deltas + single shared 20-layer 1K `materials.dtmat`) targeting Dirt Town on Staging builds `27489676`, `27427751`, `27397682`, `27314317`, `27290801`, and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`.
 
 ## Vertex layouts and grass coverage
 
@@ -21,7 +21,7 @@ the Vehicle Optimization service is available. If either selected vertex
 shader or either shared `skin_vs` and `tube_vs` variant is absent, the
 vehicle group stays stock. Other categories remain available.
 
-On builds from `27267753` through `27427751`, `grass_fs` must shade and clip
+On builds from `27267753` through `27489676`, `grass_fs` must shade and clip
 blades before the interaction grid bounds check. The in-grid and out-of-grid
 paths both receive the shaded color, preserving the game's interaction tint,
 decal color, normals and depth. This applies to Materials, Heavy and Visual

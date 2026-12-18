@@ -46,6 +46,7 @@ class FlightProfileTests(unittest.TestCase):
             ("27366926", 0x71E0, 0x1844, 0x148, 0x170, 0x5C0),
             ("27397682", 0x7200, 0x1864, 0x158, 0x180, 0x5E0),
             ("27427751", 0x7200, 0x1864, 0x158, 0x180, 0x5E0),
+            ("27489676", 0x7240, 0x18A4, 0x158, 0x180, 0x5E0),
         ):
             with self.subTest(build=build):
                 glider = self.glider[build]
@@ -59,5 +60,5 @@ class FlightProfileTests(unittest.TestCase):
         for slug in ("baja-buggy", "s70-skidsteer", "tx240-trencher", "qh400-helicopter", "ridge10-glider"):
             with self.subTest(slug=slug):
                 builds = supported_builds(slug)
-                for build in ("27366926", "27397682", "27427751"):
+                for build in ("27366926", "27397682", "27427751", "27489676"):
                     self.assertEqual(builds[build], offsets.BUILD_SHAS[build])

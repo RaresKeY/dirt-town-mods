@@ -4,7 +4,7 @@
 #include <cassert>
 #include <cstring>
 
-using Walker = std::array<uint8_t, 0x71E0>;
+using Walker = std::array<uint8_t, 0x7240>;
 
 static void check_layout(uint32_t riding, uint32_t first, uint32_t second,
                          uint32_t third, uint32_t fourth, uint32_t fifth) {
@@ -15,6 +15,7 @@ static void check_layout(uint32_t riding, uint32_t first, uint32_t second,
     if (riding == 0x1160) std::memcpy(&avatar[0x1198], &callback, sizeof(callback));
     if (riding == 0x1180) std::memcpy(&avatar[0x11B8], &callback, sizeof(callback));
     if (riding == 0x11A0) std::memcpy(&avatar[0x11D8], &callback, sizeof(callback));
+    if (riding == 0x11E0) std::memcpy(&avatar[0x1218], &callback, sizeof(callback));
     Walker expected = avatar;
     std::memset(&expected[first], 0, 5);
     std::memset(&expected[second], 0, 12);
@@ -33,6 +34,7 @@ int main() {
     check_layout(0x1160, 0x13B8, 0x13C0, 0x1400, 0x151C, 0x170C);
     check_layout(0x1180, 0x13D8, 0x13E0, 0x1420, 0x153C, 0x172C);
     check_layout(0x11A0, 0x13F8, 0x1400, 0x1440, 0x155C, 0x174C);
+    check_layout(0x11E0, 0x1438, 0x1440, 0x1480, 0x159C, 0x178C);
     Walker avatar;
     avatar.fill(0xFF);
     const Walker before = avatar;

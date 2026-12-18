@@ -176,7 +176,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION)
         return DT_MOD_ERR_INVALID_ARG;
     dt_mp_opt::MpGameBuild build = dt_mp_opt::MpGameBuild::Build27184849;
-    if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27427751Sha)) {
+    if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27489676Sha)) {
+        build = dt_mp_opt::MpGameBuild::Build27489676;
+    } else if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27427751Sha)) {
         build = dt_mp_opt::MpGameBuild::Build27427751;
     } else if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27397682Sha)) {
         build = dt_mp_opt::MpGameBuild::Build27397682;

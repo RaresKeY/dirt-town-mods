@@ -2,15 +2,17 @@
 
 The standalone **STRATA TX240 Tracked Rock Trencher** pack and Vehicle
 Framework manifests declare Dirt Town Steam App `5275590` builds
-`27427751`, `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849`, and `27140130`.
-The pack registers through the shared vehicle service. Use the matching
-Vehicle Framework for terrain queries on your installed build.
+`27489676`, `27427751`, `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849`, and `27140130`.
+The pack registers through the shared vehicle service (`allow_unknown_build: true`,
+`requires_versions: {"vehicle-framework": "0.2.0"}`) and carries zero hardcoded game
+offsets, so it loads whenever a compatible Vehicle Framework initializes for the
+installed build. Use the matching Vehicle Framework for terrain queries on your installed build.
 
 ## Architecture & Packaging
 
 - **Mod ID / Plugin:** `tx240-trencher` -> freestanding Win64 DLL `tx240_trencher.dll` (`priority: 23`, imports `kernel32.dll` only, exports `dt_mod_init` only).
-- **Dependencies:** `requires: ["vehicle-framework"]`, `recommended: []` (engine synthesis runs natively inside `vehicle-framework`).
-- **Blueprint Registration:** `vehicle-framework` builds `dt_trencher_tx240` inside `vf_trencher.h` (`init_tx240_trencher_blueprint`) and gates it (`valid = 0`) until `tx240_trencher.dll` calls `dt.vehicle_framework::register_vehicle_pack("dt_trencher_tx240", mod_dir)`.
+- **Dependencies:** `requires: ["vehicle-framework"]`, `requires_versions: {"vehicle-framework": "0.2.0"}`, `allow_unknown_build: true`, `recommended: []` (engine synthesis runs natively inside `vehicle-framework`).
+- **Blueprint Registration:** `vehicle-framework` builds `dt_trencher_tx240` inside `vf_trencher.h` (`init_tx240_trencher_blueprint`) and gates it (`valid = 0`) until `tx240_trencher.dll` calls `dt.vehicle_framework::register_vehicle_pack("dt_trencher_tx240", mod_dir)`. `load_pack_audio_toml` reads `assets/audio/tx240_audio.toml` via Win32 `CreateFileW` so pack registration during host bootstrap never invokes SDL before `dirttown.exe` initializes.
 
 ## 47-Part Rig, Kinematics & Generalized Framework Extensions
 

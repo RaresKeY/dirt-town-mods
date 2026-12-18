@@ -189,9 +189,14 @@ void invoke_slot_hook(uint32_t rva, LeafRegisters& regs) {
 }
 
 void check_slot_banks(const std::string& build) {
+    const bool is_27489676 = (build == "27489676");
     const bool is_27427751 = (build == "27427751");
-    const bool staging3 = is_27427751 || (build == "27397682");
-    const auto sites = is_27427751
+    const bool uses_rsi_avatar = is_27489676 || is_27427751;
+    const bool staging3 = uses_rsi_avatar || (build == "27397682");
+    const auto sites = is_27489676
+        ? SlotHooks{0xC4A421,0xC49B56,0xC3C331,0xD7134A,0x10F7252,0x10F705E,0xC4CBD8,0x1049750,0x1009E02,
+                    0x15C50,0x10E10,0x120A0}
+        : is_27427751
         ? SlotHooks{0xC3FD61,0xC3F496,0xC31C71,0xD6594A,0x10E4C52,0x10E4A5E,0xC42518,0x1038290,0xFF88AA,
                     0x15BB0,0x10DD0,0x12048}
         : staging3
@@ -269,7 +274,7 @@ void check_slot_banks(const std::string& build) {
         require((staging3 ? regs.rsi : regs.rbx) == 0, "disconnected peer still present");
     }
     LeafRegisters avatar;
-    (is_27427751 ? avatar.rsi : avatar.rbx) = 8;
+    (uses_rsi_avatar ? avatar.rsi : avatar.rbx) = 8;
     (staging3 ? avatar.r14 : avatar.r12) = base;
     invoke_slot_hook(sites.avatar, avatar);
     require(avatar.rdi == base + sites.avatar_offset, "avatar descriptor did not wrap");
@@ -319,6 +324,7 @@ struct Sites {
     bool v02 = false;
 };
 Sites sites_for(const std::string& build) {
+    if (build == "27489676") return {0xC4610E, 0xC2267C, 0x8E9510, 0xC2638B, true};
     if (build == "27427751") return {0xC3BA4E, 0xC17FBC, 0x8DF390, 0xC1BCCB, true};
     if (build == "27397682") return {0xC2C28E, 0xC087EC, 0x8D1B50, 0xC0C50B, true};
     if (build == "27366926") return {0xBC56BE, 0xBA1AEC, 0x886960, 0xBA558B, true};

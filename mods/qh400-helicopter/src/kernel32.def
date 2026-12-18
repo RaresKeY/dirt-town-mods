@@ -16,7 +16,6 @@ EXPORTS
     GetTickCount64
     LoadLibraryExW
     MultiByteToWideChar
-    OutputDebugStringA
     QueryPerformanceCounter
     QueryPerformanceFrequency
     ReadFile

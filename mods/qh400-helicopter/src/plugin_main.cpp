@@ -1,7 +1,7 @@
 /* Dirt Town Quartz QH-400 Utility Helicopter — Standalone Runtime Plugin (qh400_heli.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590, Builds 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
+ * Targets Steam App 5275590, Builds 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  */
 
 #include "dt_avatar_tools.h"
@@ -108,6 +108,7 @@ namespace {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
@@ -220,6 +221,33 @@ struct Qh400BuildTable {
     uint32_t mesh_draw_cab_shadow_site;
     uint32_t mesh_draw_target;
     uint32_t off_vtable_get_seat_pose;
+};
+
+constexpr Qh400BuildTable kBuild27489676 = {
+    0xCC1FB4u, 0xD412E0u, 0xD42230u, true, 0x48A2A0u, 0x5CAB60u, 0x7F6630u, 0xBA34C0u, 0x14u, 0x1D286B0u,
+    0x139E60, 0x233F80u, 0x13A880, 0x139AE40u, 0x1419730u, 0x13DB330u, 0x139AFF0u,
+    0x98E077u, 0x95B020u, 0xCE3BC2u, 0xCC9530u,
+    {0x959B7Du, 0x98F226u, 0x9F5463u, 0xA0C6C0u}, 0x18DC830u,
+    0x4E81DEu, 0x4E4DA0u, 0x11366A0u, 0x5D90u,
+    0x1222D5Fu, 0xDFBC40u, 0x1222D67u, 0xDFE1E0u, 0x1224204u, 0xED55B0u, 0x1222F50u, 0xD68F20u,
+    0xD690ADu, 0x5D44E0u, 0x5D7769u, 0x5D2E20u, 0xD690F7u,
+    0x1316B4Eu, 0x1306B70u, 0x1307156u, 0x13072E7u, 0x1307689u,
+    0x130D431u, 0x139B980u, 0x13220F6u, 0x13E7740u,
+    0x1317260u, 0x1FB50u,
+    0x4AB0u, 0x122F0u, 0x153D0u, 0x154A0u, 0x1589Cu, 0x158A0u, 0x158B0u, 0x15AA8u, 0x15954u, 0x15958u, 0x7240u,
+    0x1028u, 0x1120u, 0x11E0u, 0x68u,
+    0x10D38u, 0x10CB0u, 0x5E0u, 0xB8u, 0x1C0u, 0x420u,
+    0x4846F0u, 0x4865A0u, 0x487090u, 0x48C8A0u, 0x4926C0u, 0x48E410u,
+    0x17CF9A0u, 0x1AC7050u, 0x1A9CDD0u,
+    0x1F1CD30u, 0x1F1CC60u, 0x1F1C1B0u,
+    0x1CFCED0u, 0x1CFCDF0u,
+    0xE74B7Cu, 0xE741B0u,
+    0xE48150u, 4u, {0xE5C14Eu, 0xE5C2CFu, 0xE5C3BDu, 0xE5D9F4u},
+    0xE78000u, {0xE78AFCu, 0xE78F9Cu, 0xE7AC39u, 0xE7AC50u, 0xE7BCE7u, 0xE7BCFEu, 0xE813DAu, 0xE81D87u, 0xE85E70u, 0u},
+    0x1D169A0u, 0x1D28710u, 0x17B8u,
+    0x48A8C0u, 0x1759F60u,
+    0xCE5D97u, 0xCE634Du, 0xCB9810u,
+    0x158u,
 };
 
 constexpr Qh400BuildTable kBuild27427751 = {
@@ -3658,7 +3686,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || !DT_HOST_HAS_FIELD(api, find_rdata_string_xref))
         return DT_MOD_ERR_INVALID_ARG;
 
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
+        g_build = &kBuild27489676;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
         g_build = &kBuild27427751;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27397682Sha)) {
         g_build = &kBuild27397682;
@@ -3675,7 +3705,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         g_build = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping QH-400");
+        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping QH-400");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
@@ -3804,7 +3834,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_ui.pop_id              = reinterpret_cast<decltype(g_ui.pop_id)>(api->resolve_rva(0x1799CB0u + id));
     g_ui.dummy               = reinterpret_cast<decltype(g_ui.dummy)>(api->resolve_rva(0x17FED90u + id));
     g_ui.paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
+        g_build == &kBuild27489676 || g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
         g_build == &kBuild27314317 || g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui.header              = reinterpret_cast<decltype(g_ui.header)>(api->resolve_rva(g_build->ui_header));
     g_ui.checkbox            = reinterpret_cast<decltype(g_ui.checkbox)>(api->resolve_rva(0x180F220u + id));

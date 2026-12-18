@@ -17,6 +17,8 @@
 #include "mp_shared_state.h"
 #include "mp_terrain_opt.h"
 
+extern "C" __declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, uint32_t, uint32_t);
+
 // Symbols shared with the naked mid-function backpressure trampoline.
 extern "C" {
 void* dt_terrain_diff_proceed_addr = nullptr;
@@ -139,6 +141,23 @@ constexpr MpTerrainProfile kMpTerrain27267753 = {
     0xAFE3F0u, 0xAFEBD3u, 0xAFED2Cu,
     0xB04B13u, 0xB04BFFu,
     0x105C0u, 0x105C4u,
+    17u, 0x18u, 0x30u, 0x48u, 0x60u,
+};
+
+constexpr MpTerrainProfile kMpTerrain27489676 = {
+    0x1CFCE40u, 0x1CFCDC0u,
+    0x1966650u, 0x1966800u, 0x19669B0u, 0x1966A40u, 0x1966CE0u,
+    0x8B5FC0u, 0x8C4B00u,
+    0x1C2BA00u, 0x1C2B5E0u, 0x1CB2BE0u,
+    0xC208B0u, 0xC20E8Eu, 0xC2A124u,
+    0x8E9562u,
+    0x8FBAD0u, 0xC2B9DFu, 0xC50E60u, 0xC6F945u,
+    0x8E9AE0u, 0xC33D4Bu, 0x8ECE9Au, 0xC66F0Cu,
+    0x8E97E0u, 0xC34066u, 0x8ECE0Au,
+    0xC2B08Eu, 0xC2B127u, 0xC2B75Fu, 0xC2B782u,
+    0xC2CCB0u, 0xC2D493u, 0xC2D5ECu,
+    0xC33793u, 0xC3387Fu,
+    0x101A8u, 0x101ACu,
     17u, 0x18u, 0x30u, 0x48u, 0x60u,
 };
 
@@ -381,29 +400,38 @@ UsetEraseU32Fn g_uset_erase_u32 = nullptr;
 UsetInsertU32Fn g_uset_insert_u32 = nullptr;
 VecU32ReallocAppendFn g_vec_u32_realloc_append = nullptr;
 
-// Persistent 320 KiB tdefl_compressor pool slot (64-byte aligned in .bss).
-alignas(64) uint8_t g_deflate_pool_storage[kDeflatePoolSlotBytes];
+// Heap-allocated persistent deflate pool, scratch buffers, and cohort/dedup caches
+// (allocated once via VirtualAlloc in init_mp_terrain_opt) to keep PE .data small.
+struct MpTerrainHeapState {
+    alignas(64) uint8_t deflate_pool_storage[kDeflatePoolSlotBytes];
+    alignas(64) uint8_t pkt07_raw_buf[kPkt07ScratchRawBytes];
+    Pkt07CohortCache pkt07_cohort_cache;
+    Pkt0CCohortCache pkt0c_cohort_cache;
+    Pkt14CohortCache pkt14_cohort_cache;
+    WholeBlockDedupCache whole_block_dedup;
+};
+MpTerrainHeapState* g_terrain_heap = nullptr;
+#define g_deflate_pool_storage (g_terrain_heap->deflate_pool_storage)
+#define g_pkt07_raw_buf (g_terrain_heap->pkt07_raw_buf)
+#define g_pkt07_cohort_cache (g_terrain_heap->pkt07_cohort_cache)
+#define g_pkt0c_cohort_cache (g_terrain_heap->pkt0c_cohort_cache)
+#define g_pkt14_cohort_cache (g_terrain_heap->pkt14_cohort_cache)
+#define g_whole_block_dedup (g_terrain_heap->whole_block_dedup)
+
 DeflatePoolSlot g_deflate_pool{};
 
 // Persistent zero-alloc Packet 0x07 scratch buffers + 4-slot cohort wire cache.
 volatile uint32_t g_pkt07_scratch_in_use = 0u;
 uint32_t g_pkt07_indices[kPkt07ScratchMaxCells];
 uint32_t g_pkt07_sort_tmp[kPkt07ScratchMaxCells];
-alignas(64) uint8_t g_pkt07_raw_buf[kPkt07ScratchRawBytes];
-Pkt07CohortCache g_pkt07_cohort_cache{};
 
 // Persistent game-allocator-backed scratch buffer & 8-slot cohort cache for Packet 0x0C.
 volatile uint32_t g_pkt0c_scratch_in_use = 0u;
 StdVecU8 g_pkt0c_raw_scratch{};
-Pkt0CCohortCache g_pkt0c_cohort_cache{};
 
-// Persistent .bss 4 KiB staging buffer & 16-slot cohort cache for Packet 0x14.
+// Persistent 4 KiB staging buffer & 16-slot cohort cache for Packet 0x14.
 volatile uint32_t g_pkt14_scratch_in_use = 0u;
 alignas(64) uint32_t g_pkt14_raw_buf[kPkt14WaterCells];
-Pkt14CohortCache g_pkt14_cohort_cache{};
-
-// Per-peer O(1) lazy-resynced bitset cache for whole-block queue deduplication.
-WholeBlockDedupCache g_whole_block_dedup{};
 
 // ---------------------------------------------------------------------------
 // Fast freestanding memory helpers & StdVecU8 capacity management
@@ -1089,6 +1117,8 @@ uint8_t DT_WIN_ABI hook_enqueue_whole_block_dedup(
 } // namespace
 
 void reset_mp_terrain_session_caches() {
+    if (!g_terrain_heap)
+        return;
     g_pkt07_cohort_cache.reset();
     g_pkt0c_cohort_cache.reset();
     g_pkt14_cohort_cache.reset();
@@ -1096,6 +1126,8 @@ void reset_mp_terrain_session_caches() {
 }
 
 void reset_mp_terrain_peer_dedup_cache() {
+    if (!g_terrain_heap)
+        return;
     g_whole_block_dedup.reset();
 }
 
@@ -1103,7 +1135,8 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
     if (!api || !api->patch_bytes || !api->hook_call || !api->hook_jump)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const MpTerrainProfile& p = (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpTerrain27427751
+    const MpTerrainProfile& p = (g_mp_ctx.build == MpGameBuild::Build27489676) ? kMpTerrain27489676
+                              : (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpTerrain27427751
                               : (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpTerrain27397682
                               : (g_mp_ctx.build == MpGameBuild::Build27366926) ? kMpTerrain27366926
                               : (g_mp_ctx.build == MpGameBuild::Build27314317) ? kMpTerrain27314317
@@ -1129,6 +1162,13 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
     g_vec_u32_realloc_append = reinterpret_cast<VecU32ReallocAppendFn>(game_va(p.vec_u32_realloc_append));
 
     // Initialize persistent zero-alloc pools & caches.
+    if (!g_terrain_heap) {
+        g_terrain_heap = static_cast<MpTerrainHeapState*>(
+            VirtualAlloc(nullptr, sizeof(MpTerrainHeapState), 0x3000u, 0x04u)
+        );
+        if (!g_terrain_heap)
+            return DT_MOD_ERR_LIMIT_REACHED;
+    }
     g_deflate_pool.init(g_deflate_pool_storage, kDeflatePoolSlotBytes);
     reset_mp_terrain_session_caches();
     g_pkt0c_raw_scratch = {nullptr, nullptr, nullptr};

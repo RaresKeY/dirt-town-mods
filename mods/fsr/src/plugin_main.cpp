@@ -68,9 +68,10 @@ __declspec(dllimport) void* __stdcall LoadLibraryExW(const char16_t*, void*, uin
 __declspec(dllimport) void* __stdcall GetProcAddress(void*, const char*);
 __declspec(dllimport) int32_t __stdcall FreeLibrary(void*);
 __declspec(dllimport) uint32_t __stdcall GetModuleFileNameW(void*, char16_t*, uint32_t);
-__declspec(dllimport) void __stdcall OutputDebugStringA(const char*);
 __declspec(dllimport) int32_t __stdcall QueryPerformanceCounter(int64_t*);
 __declspec(dllimport) int32_t __stdcall QueryPerformanceFrequency(int64_t*);
+__declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, uint32_t, uint32_t);
+__declspec(dllimport) int32_t __stdcall VirtualFree(void*, size_t, uint32_t);
 __declspec(dllimport) uint32_t __stdcall GetEnvironmentVariableA(const char*, char*, uint32_t);
 
 static void (*g_host_log)(uint32_t, const char*, const char*) = nullptr;
@@ -89,13 +90,13 @@ uint32_t dt_module_filename(void* mod, char16_t* buf, uint32_t cap) {
     return GetModuleFileNameW(mod, buf, cap);
 }
 void dt_debug_string(const char* text) {
-    OutputDebugStringA(text);
+    char env[8]{};
+    if (g_host_log && text && GetEnvironmentVariableA("DT_FSR_LOG", env, sizeof(env)) == 1u && env[0] == '1')
+        g_host_log(DT_LOG_INFO, "fsr", text);
 }
 void dt_fsr_log(uint32_t level, const char* text) {
-    if (g_host_log)
+    if (g_host_log && text)
         g_host_log(level, "fsr", text);
-    else if (text)
-        OutputDebugStringA(text);
 }
 const char16_t* dt_fsr_mod_dir_w() {
     return g_fsr_mod_dir_w;
@@ -119,10 +120,17 @@ alignas(64) uint8_t dt_temporal_meta[64];
 alignas(64) uint8_t dt_fsr_session[128];
 alignas(64) uint8_t dt_temporal_runtime[32];
 alignas(64) uint8_t dt_temporal_controls[32];
-alignas(64) uint8_t dt_rigid_history[2 * 1024 * 1024];
 alignas(64) uint8_t dt_tow_ranges[2048];
-alignas(64) uint8_t dt_skin_history[1792 * 1024];
 alignas(64) uint8_t dt_skin_stats[256];
+
+/* Large temporal motion-vector history blocks live on VirtualAlloc (zero PE .bss expansion). */
+uintptr_t dt_rigid_render_thread = 0;
+void* dt_rigid_history_ptr = nullptr;
+void* dt_skin_history_ptr = nullptr;
+void* dt_custom_rigid_ptr = nullptr;
+extern size_t dt_rigid_history_bytes();
+extern size_t dt_skin_history_bytes();
+extern size_t dt_custom_rigid_bytes();
 
 /* Indirect jump target pointers consumed by game_thunks.S and rigid-hooks.S. */
 void* dt_ptr_dt_stock_post = nullptr;
@@ -248,6 +256,7 @@ void dt_upload_skin_27267753();
 void dt_begin_tow_range();
 void dt_begin_tow_range_27184849();
 void dt_begin_tow_range_27267753();
+void dt_begin_tow_range_27489676();
 void dt_begin_tow_range_27427751();
 void dt_begin_tow_range_27397682();
 void dt_begin_tow_range_27366926();
@@ -256,6 +265,7 @@ void dt_begin_tow_range_27290801();
 void dt_end_tow_range();
 void dt_end_tow_range_27184849();
 void dt_end_tow_range_27267753();
+void dt_end_tow_range_27489676();
 void dt_end_tow_range_27427751();
 void dt_end_tow_range_27397682();
 void dt_end_tow_range_27366926();
@@ -268,9 +278,43 @@ void dt_fxaa_pass_hook();
 void dt_screenshot_hook();
 const void* dt_temporal_mv_service_ptr();
 
-int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
+static void free_temporal_history_buffers() {
+    constexpr uint32_t kMemRelease = 0x8000u;
+    if (dt_custom_rigid_ptr) {
+        VirtualFree(dt_custom_rigid_ptr, 0, kMemRelease);
+        dt_custom_rigid_ptr = nullptr;
+    }
+    if (dt_skin_history_ptr) {
+        VirtualFree(dt_skin_history_ptr, 0, kMemRelease);
+        dt_skin_history_ptr = nullptr;
+    }
+    if (dt_rigid_history_ptr) {
+        VirtualFree(dt_rigid_history_ptr, 0, kMemRelease);
+        dt_rigid_history_ptr = nullptr;
+    }
+}
+
+static bool alloc_temporal_history_buffers() {
+    constexpr uint32_t kMemCommitReserve = 0x3000u;
+    constexpr uint32_t kPageReadWrite = 0x04u;
+    if (!dt_rigid_history_ptr)
+        dt_rigid_history_ptr = VirtualAlloc(nullptr, dt_rigid_history_bytes(), kMemCommitReserve, kPageReadWrite);
+    if (!dt_skin_history_ptr)
+        dt_skin_history_ptr = VirtualAlloc(nullptr, dt_skin_history_bytes(), kMemCommitReserve, kPageReadWrite);
+    if (!dt_custom_rigid_ptr)
+        dt_custom_rigid_ptr = VirtualAlloc(nullptr, dt_custom_rigid_bytes(), kMemCommitReserve, kPageReadWrite);
+    if (!dt_rigid_history_ptr || !dt_skin_history_ptr || !dt_custom_rigid_ptr) {
+        free_temporal_history_buffers();
+        return false;
+    }
+    return true;
+}
+
+int32_t __stdcall DllMain(void* mod, uint32_t reason, void* reserved) {
     if (reason == 1u)
         DisableThreadLibraryCalls(mod);
+    else if (reason == 0u && !reserved)
+        free_temporal_history_buffers();
     return 1;
 }
 
@@ -278,6 +322,7 @@ int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
 
 namespace {
 
+constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
@@ -347,6 +392,31 @@ struct TemporalBuildTable {
     uint32_t screenshot_target;
     // Staging 3 includes a tail call. The host preserves the original branch opcode.
     uint32_t screenshot_sites[6];
+};
+
+constexpr TemporalBuildTable kBuild27489676 = {
+    27489676u, 0x139E60, 0x233F80u, 0x13A880,
+    0xCB9810u, 0x1C034F0u, 0x1BAE260u, 0x1BADCA0u,
+    0xB9A910u, 0xBA34C0u, 0xB9C090u, 0x2Cu, 0x1CD8B40u, 0x1A212E0u, 0xCA1090u,
+    0x1419730u, 0x139AE40u, 0x1398007u, 0xBA1CE2u,
+    0xCA1021u, 0xCC1FB4u, 0xCE5186u,
+    {0x48, 0x8d, 0x84, 0x24, 0x70, 0x03, 0x00, 0x00},
+    {0x48, 0x8b, 0x84, 0x24, 0x50, 0x00, 0x00, 0x00},
+    0xCE3BC2u, 0xCC9530u,
+    0xCE135Du, {0x4c, 0x8b, 0xa3, 0x50, 0x90, 0x00, 0x00},
+    0xA0C20Fu, 0x98D959u, 0x14224D0u,
+    0x1397D74u, {0x8b, 0x43, 0x2c, 0x83, 0xf8, 0x4b},
+    0xBA1C8Bu, {0xe8, 0x60, 0x18, 0x06, 0x01},
+    0xBA4639u, 0xB9C4EDu,
+    {0x94BFDDu, 0x94EA3Du, 0x94EB2Du, 0x94EC1Du, 0x94ED0Du, 0x9B9145u},
+    0xCE5D97u, 0xCE51B8u,
+    {0xCBB549u, 0xCBD0A8u, 0xCBD336u},
+    {0xCBE54Fu, 0xCBE56Fu},
+    0xE60C30u, 12u, {0x48, 0x69, 0x44, 0x24, 0x68, 0x20, 0x04, 0x00, 0x00, 0x48, 0x01, 0xd0, 0x00, 0x00, 0x00},
+    0xE618BDu, {0x49, 0xb8, 0xe1, 0x83, 0x0f, 0x3e, 0xf8, 0xe0, 0x83, 0x0f},
+    0x68u, 0x169F0u, 0x16D48u, 0x16D60u, 0x16DD0u, 0x171E4u,
+    0xCC974Au, 0xCC9260u,
+    0xCCB660u, {0x97CFEDu, 0x9B8EF1u, 0x9B9059u, 0x9F55BFu, 0u, 0u},
 };
 
 constexpr TemporalBuildTable kBuild27427751 = {
@@ -616,14 +686,19 @@ void utf8_to_utf16(const char* src, char16_t* dst, size_t dst_cap) {
 } // namespace
 
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
-    if (!api || api->api_version != DT_HOST_API_VERSION || !DT_HOST_HAS_FIELD(api, find_rdata_string_xref))
+    if (!api || api->api_version != DT_HOST_API_VERSION || !DT_HOST_HAS_FIELD(api, hook_jump)) {
+        if (api && DT_HOST_HAS_FIELD(api, log) && api->log)
+            api->log(DT_LOG_ERROR, "fsr", "Incompatible runtime host (update version.dll from Dirt Town Universal Mod Loader)");
         return DT_MOD_ERR_INVALID_ARG;
+    }
     g_host_log = api->log;
     if (api->mod_dir && api->mod_dir[0] != '\0')
         utf8_to_utf16(api->mod_dir, g_fsr_mod_dir_w, sizeof(g_fsr_mod_dir_w) / sizeof(g_fsr_mod_dir_w[0]));
 
     const TemporalBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
+        tbl = &kBuild27489676;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
         tbl = &kBuild27427751;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27397682Sha)) {
         tbl = &kBuild27397682;
@@ -640,17 +715,18 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, "fsr", "Unsupported Dirt Town build (requires Steam build 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping FSR");
+        api->log(DT_LOG_WARN, "fsr", "Unsupported Dirt Town build (requires Steam build 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping FSR");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
+    const bool is_27489676 = tbl->build_id == 27489676u;
     const bool is_27427751 = tbl->build_id == 27427751u;
     const bool is_27397682 = tbl->build_id == 27397682u;
     const bool is_27366926 = tbl->build_id == 27366926u;
     const bool is_27314317 = tbl->build_id == 27314317u;
     const bool is_27290801 = tbl->build_id == 27290801u;
     const bool uses_staging_layout = tbl->build_id == 27267753u || is_27290801 || is_27314317
-        || is_27366926 || is_27397682 || is_27427751;
+        || is_27366926 || is_27397682 || is_27427751 || is_27489676;
     const bool is_27184849 = tbl->build_id == 27184849u;
 
     dt_off_renderer_tail = tbl->off_renderer_tail;
@@ -716,10 +792,16 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_ptr_dt_temporal_graphics_continue = api->resolve_rva(tbl->graphics_continue);
     dt_ptr_dt_temporal_read_continue = api->resolve_rva(tbl->read_continue);
 
+    if (!alloc_temporal_history_buffers()) {
+        api->log(DT_LOG_ERROR, "fsr", "Failed to allocate temporal motion-vector history buffers");
+        return DT_MOD_ERR_LIMIT_REACHED;
+    }
+
 #define CHECK_OK(expr, label) do { \
     const uint32_t _rc = (expr); \
     if (_rc != DT_MOD_OK) { \
         api->log(DT_LOG_ERROR, "fsr", "Hook failed: " label); \
+        free_temporal_history_buffers(); \
         return _rc; \
     } \
 } while (0)
@@ -810,7 +892,10 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
             ? reinterpret_cast<void*>(&dt_end_tow_range_27267753)
             : (is_27184849 ? reinterpret_cast<void*>(&dt_end_tow_range_27184849) : reinterpret_cast<void*>(&dt_end_tow_range));
         // The tow hooks read the World draw range and simulation tick at build-specific offsets.
-        if (is_27427751) {
+        if (is_27489676) {
+            fn_tb = reinterpret_cast<void*>(&dt_begin_tow_range_27489676);
+            fn_te = reinterpret_cast<void*>(&dt_end_tow_range_27489676);
+        } else if (is_27427751) {
             fn_tb = reinterpret_cast<void*>(&dt_begin_tow_range_27427751);
             fn_te = reinterpret_cast<void*>(&dt_end_tow_range_27427751);
         } else if (is_27397682) {

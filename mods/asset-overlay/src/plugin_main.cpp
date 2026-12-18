@@ -2,7 +2,7 @@
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
  *
  * Clean-room freestanding Win64 C++20 DLL (kernel32.dll-only imports, dt_mod_init-only export):
- *   - Known builds (27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130): hooks Dirt Town's 6 central data.pack reader/query
+ *   - Known builds (27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130): hooks Dirt Town's 6 central data.pack reader/query
  *     call sites (readEntry, findEntry x2, isDir x2, listDir) with full in-memory loose-file
  *     overrides, ordered overlay roots (dt_overlays/order.toml), full-.toml key-level merging
  *     (including multiline arrays/strings, subtables, and explicit deletions), in-memory
@@ -183,11 +183,22 @@ struct AssetOverlayProfile {
     uint32_t ui_font_size;
 };
 
+constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
+
+constexpr AssetOverlayProfile kOverlay27489676 = {
+    0x140EC69u, 0x140A5B0u,
+    0x140BF76u, 0x140C12Eu, 0x140A0D0u,
+    0x140BDD6u, 0x140C22Bu, 0x140A1F0u,
+    0x140DCE1u, 0x140C2B0u,
+    0x1CFCE40u, 0x1CFCDE0u,
+    0x139AE40u, 0x13DB330u, 0x18A9240u,
+    0x18A9310u, 0x18A9330u, 0x18A3F30u,
+};
 
 constexpr AssetOverlayProfile kOverlay27427751 = {
     0x13F9029u, 0x13F4970u,
@@ -364,7 +375,22 @@ char g_survival_cache_dir[kMaxDiskPath]{};
 
 Win32CriticalSection g_lock{};
 bool g_lock_initialized = false;
-OverlayIndex g_index{};
+
+// Heap-allocated persistent overlay tables (allocated once via VirtualAlloc in dt_mod_init)
+// to avoid multi-MiB unbacked .bss in PE section headers.
+struct OverlayHeapState {
+    OverlayIndex index;
+    ServiceMemFile svc_mem_files[kMaxServiceMemFiles];
+    ServiceMemPatch svc_mem_patches[kMaxServiceMemPatches];
+    ServiceDiskRoot svc_disk_roots[kMaxServiceDiskRoots];
+    SiteEditEntry svc_site_edits[kMaxServiceSiteEdits];
+};
+OverlayHeapState* g_overlay_heap = nullptr;
+#define g_index (g_overlay_heap->index)
+#define g_svc_mem_files (g_overlay_heap->svc_mem_files)
+#define g_svc_mem_patches (g_overlay_heap->svc_mem_patches)
+#define g_svc_disk_roots (g_overlay_heap->svc_disk_roots)
+#define g_svc_site_edits (g_overlay_heap->svc_site_edits)
 
 // Lock-free atomic rule/dir counters enabling zero-lock early-out on hot Pack hooks
 // whenever no active overrides/patches/site_edits are mounted.
@@ -378,14 +404,10 @@ inline void refresh_active_counts_locked() {
     __atomic_store_n(&g_active_dir_count, g_index.dir_count, __ATOMIC_RELEASE);
 }
 
-// Single-owner service registration tables preserved across rescan_overlays() and freed on detach.
-ServiceMemFile g_svc_mem_files[kMaxServiceMemFiles]{};
+// Single-owner service registration counts preserved across rescan_overlays() and freed on detach.
 size_t g_svc_mem_file_count = 0;
-ServiceMemPatch g_svc_mem_patches[kMaxServiceMemPatches]{};
 size_t g_svc_mem_patch_count = 0;
-ServiceDiskRoot g_svc_disk_roots[kMaxServiceDiskRoots]{};
 size_t g_svc_disk_root_count = 0;
-SiteEditEntry g_svc_site_edits[kMaxServiceSiteEdits]{};
 size_t g_svc_site_edit_count = 0;
 
 // Mounted mod-subroot IDs tracked so post-init can unmount any mod whose dt_mod_init() failed.
@@ -772,7 +794,11 @@ void scan_disk_root_locked(const char* root_disk_u8, int32_t priority, bool merg
     if (!dir_exists_u8(root_disk_u8))
         return;
 
-    static WalkItem queue[kWalkQueueCap];
+    auto* queue = static_cast<WalkItem*>(
+        VirtualAlloc(nullptr, sizeof(WalkItem) * kWalkQueueCap, kMemCommit | kMemReserve, kPageReadWrite)
+    );
+    if (!queue)
+        return;
     static Win32FindDataW fd{};
     static char cur_disk[kMaxDiskPath];
     static char cur_prefix[kMaxPackPath];
@@ -873,6 +899,7 @@ void scan_disk_root_locked(const char* root_disk_u8, int32_t priority, bool merg
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
+    VirtualFree(queue, 0, kMemRelease);
     ++g_index.disk_root_count;
 }
 
@@ -880,7 +907,6 @@ __attribute__((noinline))
 void load_ordered_roots_locked() {
     static char order_path[kMaxDiskPath];
     static char root_dir[kMaxDiskPath];
-    static OverlayRootSpec roots[kMaxOverlayRoots];
 
     str_copy(order_path, sizeof(order_path), g_api->game_dir);
     append_str(order_path, sizeof(order_path), "\\dt_overlays\\order.toml");
@@ -888,6 +914,14 @@ void load_ordered_roots_locked() {
     uint8_t* raw = read_disk_file_alloc(order_path, kMaxTomlMergeBytes, fsz);
     if (!raw)
         return;
+
+    auto* roots = static_cast<OverlayRootSpec*>(
+        VirtualAlloc(nullptr, sizeof(OverlayRootSpec) * kMaxOverlayRoots, kMemCommit | kMemReserve, kPageReadWrite)
+    );
+    if (!roots) {
+        VirtualFree(raw, 0, kMemRelease);
+        return;
+    }
 
     const size_t n = parse_order_toml(reinterpret_cast<const char*>(raw), fsz, roots, kMaxOverlayRoots);
     VirtualFree(raw, 0, kMemRelease);
@@ -898,6 +932,7 @@ void load_ordered_roots_locked() {
         if (dir_exists_u8(root_dir))
             scan_disk_root_locked(root_dir, roots[i].priority, roots[i].merge_toml);
     }
+    VirtualFree(roots, 0, kMemRelease);
 }
 
 __attribute__((noinline))
@@ -1013,7 +1048,11 @@ bool candidate_mounts_before(const ModOverlayCandidate& a, const ModOverlayCandi
 
 __attribute__((noinline))
 void scan_mod_subroot_overlays_locked() {
-    static ModOverlayCandidate candidates[kMaxModCandidates];
+    auto* candidates = static_cast<ModOverlayCandidate*>(
+        VirtualAlloc(nullptr, sizeof(ModOverlayCandidate) * kMaxModCandidates, kMemCommit | kMemReserve, kPageReadWrite)
+    );
+    if (!candidates)
+        return;
     static ModOverlayCandidate tmp_cand;
     size_t count = 0;
 
@@ -1037,6 +1076,7 @@ void scan_mod_subroot_overlays_locked() {
         if (g_mounted_mod_count < kMaxModCandidates)
             str_copy(g_mounted_mod_ids[g_mounted_mod_count++], kMaxOverlayId, candidates[i].id);
     }
+    VirtualFree(candidates, 0, kMemRelease);
 }
 
 __attribute__((noinline))
@@ -2177,20 +2217,23 @@ void cleanup_on_detach() {
     __atomic_store_n(&g_survival_cache_used, 0u, __ATOMIC_RELEASE);
     g_survival_cache_dir[0] = '\0';
 
-    for (size_t i = 0; i < g_svc_mem_file_count; ++i) {
-        if (g_svc_mem_files[i].data) {
-            VirtualFree(g_svc_mem_files[i].data, 0, kMemRelease);
-            g_svc_mem_files[i].data = nullptr;
+    if (g_overlay_heap) {
+        for (size_t i = 0; i < g_svc_mem_file_count; ++i) {
+            if (g_svc_mem_files[i].data) {
+                VirtualFree(g_svc_mem_files[i].data, 0, kMemRelease);
+                g_svc_mem_files[i].data = nullptr;
+            }
         }
+        for (size_t i = 0; i < g_svc_mem_patch_count; ++i) {
+            if (g_svc_mem_patches[i].data) {
+                VirtualFree(g_svc_mem_patches[i].data, 0, kMemRelease);
+                g_svc_mem_patches[i].data = nullptr;
+            }
+        }
+        VirtualFree(g_overlay_heap, 0, kMemRelease);
+        g_overlay_heap = nullptr;
     }
     g_svc_mem_file_count = 0;
-
-    for (size_t i = 0; i < g_svc_mem_patch_count; ++i) {
-        if (g_svc_mem_patches[i].data) {
-            VirtualFree(g_svc_mem_patches[i].data, 0, kMemRelease);
-            g_svc_mem_patches[i].data = nullptr;
-        }
-    }
     g_svc_mem_patch_count = 0;
     g_svc_disk_root_count = 0;
     g_svc_site_edit_count = 0;
@@ -2222,7 +2265,11 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_api = api;
 
     const bool has_sha = api->exe_sha256 && *api->exe_sha256;
-    if (has_sha && str_eq(api->exe_sha256, kBuild27427751Sha))
+    if (has_sha && str_eq(api->exe_sha256, kBuild27489676Sha))
+        g_profile = &kOverlay27489676;
+    else if (str_eq(api->build_id, "27489676"))
+        return DT_MOD_ERR_UNSUPPORTED_BUILD;
+    else if (has_sha && str_eq(api->exe_sha256, kBuild27427751Sha))
         g_profile = &kOverlay27427751;
     else if (str_eq(api->build_id, "27427751"))
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
@@ -2253,6 +2300,13 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         InitializeCriticalSection(&g_lock);
         g_lock_initialized = true;
     }
+    if (!g_overlay_heap) {
+        g_overlay_heap = static_cast<OverlayHeapState*>(
+            VirtualAlloc(nullptr, sizeof(OverlayHeapState), kMemCommit | kMemReserve, kPageReadWrite)
+        );
+        if (!g_overlay_heap)
+            return DT_MOD_ERR_LIMIT_REACHED;
+    }
     g_index.reset();
     __atomic_store_n(&g_active_rule_count, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_active_dir_count, 0u, __ATOMIC_RELEASE);
@@ -2277,7 +2331,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         g_game_delete = reinterpret_cast<GameOpDeleteFn>(api->resolve_rva(p.op_delete));
         g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(p.ui_draw_label));
         g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(p.ui_paper_button),
-            g_profile == &kOverlay27427751 || g_profile == &kOverlay27397682 || g_profile == &kOverlay27366926 || g_profile == &kOverlay27314317 || g_profile == &kOverlay27290801 || g_profile == &kOverlay27267753);
+            g_profile == &kOverlay27489676 || g_profile == &kOverlay27427751 || g_profile == &kOverlay27397682 || g_profile == &kOverlay27366926 || g_profile == &kOverlay27314317 || g_profile == &kOverlay27290801 || g_profile == &kOverlay27267753);
         g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(p.ui_same_line));
         g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(p.ui_cursor));
         g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(p.ui_set_cursor));

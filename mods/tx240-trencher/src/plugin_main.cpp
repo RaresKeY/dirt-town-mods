@@ -49,16 +49,29 @@ int32_t __stdcall DllMain(void* self, uint32_t reason, void*) {
 
 __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
-    if (!api->mod_dir || !api->mod_dir[0] || !DT_HOST_HAS_FIELD(api, query_service) || !api->query_service)
+    if (!api->mod_dir || !api->mod_dir[0] || !DT_HOST_HAS_FIELD(api, query_service) || !api->query_service) {
+        if (api->log) {
+            api->log(DT_LOG_ERROR, kLogTag,
+                     "Requires Dirt Town Native Mod Loader with service registry (v0.4.0+)");
+        }
         return DT_MOD_ERR_MISSING_REQUIREMENT;
+    }
 
     uint32_t version = 0u;
     const auto* vf = static_cast<const DtVehicleFrameworkApi*>(
         api->query_service(DT_VEHICLE_FRAMEWORK_SERVICE_NAME, DT_VEHICLE_FRAMEWORK_API_VERSION, &version));
-    if (!DT_VF_HAS_FIELD(vf, register_vehicle_pack) || !vf->register_vehicle_pack)
+    if (!vf || !DT_VF_HAS_FIELD(vf, register_vehicle_pack) || !vf->register_vehicle_pack) {
+        if (api->log) {
+            api->log(DT_LOG_ERROR, kLogTag,
+                     "Requires active Dirt Town Vehicle Framework (dt.vehicle_framework v1.2+); check that Vehicle Framework loaded for this game build");
+        }
         return DT_MOD_ERR_MISSING_REQUIREMENT;
+    }
     if (!vf->register_vehicle_pack(kBlueprintId, api->mod_dir)) {
-        if (api->log) api->log(DT_LOG_ERROR, kLogTag, "Vehicle Framework rejected the pack blueprint");
+        if (api->log) {
+            api->log(DT_LOG_ERROR, kLogTag,
+                     "Vehicle Framework rejected the dt_trencher_tx240 pack blueprint (update Vehicle Framework to v0.2.0+)");
+        }
         return DT_MOD_ERR_INVALID_ARG;
     }
     if (api->log) api->log(DT_LOG_INFO, kLogTag, "Registered STRATA TX240 Tracked Rock Trencher pack with dt.vehicle_framework");
