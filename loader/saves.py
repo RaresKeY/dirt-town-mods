@@ -67,6 +67,9 @@ VEHICLE_SIDECAR_RE = re.compile(
     re.ASCII | re.IGNORECASE,
 )
 _SAFE_BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_BACKUP_ID_STAMP_ONLY_RE = re.compile(r"^\d{8}-\d{6}$")
+_BACKUP_ID_SUFFIX_RE = re.compile(r"^(?P<base>.+?)-(?P<suffix>\d+)$")
+_MAX_TRACKED_SUFFIX_BASES = 32
 _SAFE_SAVE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}\.save$", re.ASCII | re.IGNORECASE)
 _MAP_EDIT_BACKUP_RE = re.compile(r"[0-9]{8}-[0-9]{6}-site-edits-[a-z0-9_-]+")
 _MAP_EDIT_META_NAME = "map-edits.json"
@@ -169,6 +172,7 @@ class LoaderBackupRecord:
     active_mods: tuple[str, ...] = ()
     stamps: dict[str, tuple[str, ...]] = field(default_factory=dict)
     vehicle_sidecar_count: int = 0
+    created_seq: int = 0
 
 
 BACKUP_KIND_LABELS = {
@@ -853,6 +857,52 @@ def _collect_profile_snapshot_files(
     return items, norm_stamps, fp_hasher.hexdigest(), members, sidecar_coverage_complete
 
 
+def _parse_backup_timestamp(raw: str) -> tuple[int, int, int, int, int, int, int, int]:
+    if not raw:
+        return (0, 0, 0, 0, 0, 0, 0, 0)
+    try:
+        normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        parsed = dt.datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        else:
+            parsed = parsed.astimezone(dt.timezone.utc)
+        return (
+            1,
+            parsed.year,
+            parsed.month,
+            parsed.day,
+            parsed.hour,
+            parsed.minute,
+            parsed.second,
+            parsed.microsecond,
+        )
+    except (ValueError, OverflowError, OSError):
+        return (0, 0, 0, 0, 0, 0, 0, 0)
+
+
+def _backup_id_natural_key(backup_id: str) -> tuple[str, int]:
+    if _BACKUP_ID_STAMP_ONLY_RE.fullmatch(backup_id):
+        return (backup_id, 1)
+    match = _BACKUP_ID_SUFFIX_RE.fullmatch(backup_id)
+    if match:
+        return (match.group("base"), int(match.group("suffix")))
+    return (backup_id, 1)
+
+
+def _backup_sort_key(
+    record: LoaderBackupRecord,
+) -> tuple[tuple[int, int, int, int, int, int, int, int], int, tuple[str, int], str]:
+    """Chronological newest-first sort key (reverse=True) across new and legacy snapshots."""
+    seq = record.created_seq if type(record.created_seq) is int and record.created_seq > 0 else 0
+    return (
+        _parse_backup_timestamp(record.created_at),
+        seq,
+        _backup_id_natural_key(record.backup_id),
+        record.backup_id,
+    )
+
+
 def _is_backup_id(name: str) -> bool:
     return _SAFE_BACKUP_ID_RE.fullmatch(name) is not None and ".." not in name
 
@@ -884,6 +934,8 @@ def list_loader_backups(profile_dir: Path) -> list[LoaderBackupRecord]:
                     for sk, sv in stamps_raw.items():
                         if isinstance(sk, str) and isinstance(sv, list):
                             stamps_clean[sk] = tuple(str(x) for x in sv if isinstance(x, str))
+                raw_seq = raw.get("created_seq", 0)
+                created_seq = raw_seq if type(raw_seq) is int and raw_seq > 0 else 0
                 out.append(
                     LoaderBackupRecord(
                         backup_id=backup_id,
@@ -900,13 +952,14 @@ def list_loader_backups(profile_dir: Path) -> list[LoaderBackupRecord]:
                         active_mods=tuple(str(m) for m in (raw.get("active_mods") or ()) if isinstance(m, str)),
                         stamps=stamps_clean,
                         vehicle_sidecar_count=int(raw.get("vehicle_sidecar_count", raw.get("vf_sidecar_count", 0))),
+                        created_seq=created_seq,
                     )
                 )
             except (OSError, json.JSONDecodeError, TypeError, ValueError):
                 continue
     except (OSError, RuntimeError):
         return []
-    out.sort(key=lambda r: (r.created_at, r.backup_id), reverse=True)
+    out.sort(key=_backup_sort_key, reverse=True)
     return out
 
 
@@ -1009,9 +1062,9 @@ def create_save_backup(
 
     is_pinned = pinned if pinned is not None else (kind in ("manual", "auto-vanilla-baseline", "modded-before-vanilla-swap"))
     manifest = _load_backup_manifest(profile_dir)
+    existing = list_loader_backups(profile_dir)
 
     if dedupe and kind not in ("manual", "modded-before-vanilla-swap") and not record_as_vanilla_baseline:
-        existing = list_loader_backups(profile_dir)
         if existing and existing[0].content_fingerprint == fingerprint and _matching_snapshot(existing[0], members):
             return existing[0]
 
@@ -1020,11 +1073,38 @@ def create_save_backup(
     now_utc = dt.datetime.now(dt.timezone.utc)
     stamp = now_utc.strftime("%Y%m%d-%H%M%S")
     reason_slug = _sanitize_reason_slug(reason)
-    backup_id = f"{stamp}-{reason_slug}"
-    suffix = 1
-    while (root / backup_id).exists():
+    base_id = f"{stamp}-{reason_slug}"
+
+    # Advance past the highest existing numeric suffix and manifest high-water mark so
+    # pruned lower suffixes are never reused in the same UTC second.
+    suffix_re = re.compile(rf"^{re.escape(base_id)}(?:-(\d+))?$", re.IGNORECASE)
+    max_suffix = 0
+    for entry in root.iterdir():
+        match = suffix_re.fullmatch(entry.name)
+        if match:
+            num = int(match.group(1)) if match.group(1) is not None else 1
+            if num > max_suffix:
+                max_suffix = num
+    recent_suffixes: dict[str, int] = {}
+    raw_suffixes = manifest.get("last_backup_suffixes")
+    if isinstance(raw_suffixes, dict):
+        for sk, sv in raw_suffixes.items():
+            if isinstance(sk, str) and type(sv) is int and sv > 0:
+                recent_suffixes[sk] = sv
+    prev_suffix = recent_suffixes.get(base_id, 0)
+    if prev_suffix > max_suffix:
+        max_suffix = prev_suffix
+
+    suffix = max_suffix + 1
+    backup_id = base_id if suffix == 1 else f"{base_id}-{suffix}"
+    while os.path.lexists(root / backup_id):
         suffix += 1
-        backup_id = f"{stamp}-{reason_slug}-{suffix}"
+        backup_id = f"{base_id}-{suffix}"
+
+    raw_next_seq = manifest.get("next_backup_seq")
+    next_from_manifest = raw_next_seq if type(raw_next_seq) is int and raw_next_seq > 0 else 1
+    max_existing_seq = max((rec.created_seq for rec in existing), default=0)
+    backup_seq = max(next_from_manifest, max_existing_seq + 1, len(existing) + 1)
 
     stage_dir = Path(tempfile.mkdtemp(prefix=f".{backup_id}.", suffix=".dt-tmp", dir=root))
     total_bytes = 0
@@ -1049,6 +1129,7 @@ def create_save_backup(
             "reason": reason,
             "kind": kind,
             "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "created_seq": backup_seq,
             "pinned": bool(is_pinned),
             "save_count": len(save_items),
             "player_file_count": len(player_items),
@@ -1072,15 +1153,19 @@ def create_save_backup(
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
 
+    manifest["next_backup_seq"] = backup_seq + 1
+    recent_suffixes[base_id] = max(suffix, recent_suffixes.get(base_id, 0))
+    if len(recent_suffixes) > _MAX_TRACKED_SUFFIX_BASES:
+        for old_key in sorted(recent_suffixes)[:-_MAX_TRACKED_SUFFIX_BASES]:
+            del recent_suffixes[old_key]
+    manifest["last_backup_suffixes"] = recent_suffixes
     if record_as_vanilla_baseline or (kind == "auto-vanilla-baseline" and not manifest.get("vanilla_baseline")):
         manifest["vanilla_baseline"] = {
             "backup_id": backup_id,
             "created_at": meta["created_at"],
             "stamps": stamps,
         }
-        _save_backup_manifest(profile_dir, manifest)
-    elif not _manifest_path(profile_dir).is_file():
-        _save_backup_manifest(profile_dir, manifest)
+    _save_backup_manifest(profile_dir, manifest)
 
     prune_auto_backups(profile_dir, keep=(*keep_during_prune, backup_id))
 
@@ -1099,6 +1184,7 @@ def create_save_backup(
         active_mods=tuple(meta["active_mods"]),
         stamps={k: tuple(v) for k, v in stamps.items()},
         vehicle_sidecar_count=len(sidecars),
+        created_seq=backup_seq,
     )
 
 

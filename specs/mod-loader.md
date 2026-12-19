@@ -210,6 +210,16 @@ releases.
   - Before deploying site/catalog-altering mods (`overlay` with `[[site_edit]]`/`sites/`, `official`, `community`, `proxy_version`, `proxy_winmm`, or `[chainload]`) and before `uninstall_from_steam()`, captures a content-deduplicated rolling automatic snapshot (`MAX_AUTO_BACKUPS = 12`; never prunes pinned `auto-vanilla-baseline`, `manual`, or `modded-before-vanilla-swap` snapshots).
   - Status, deduplication, and rotation use published backup directories.
     Interrupted staging directories stay on disk for manual inspection.
+  - Backups are ordered newest-first by parsed UTC `created_at` timestamp (handling
+    second-resolution and sub-second ISO-8601 UTC strings), then monotonic
+    `created_seq` (tracked in each snapshot's `meta.json` and persisted via
+    `next_backup_seq` in `manifest.json`), then a natural suffix-aware backup ID key
+    so legacy same-second snapshots without `created_seq` still order numerically
+    (`-14` ahead of `-9` and the unsuffixed first snapshot), with full `backup_id`
+    as a deterministic tie-breaker. Same-second suffix allocation advances past
+    both the highest existing matching directory suffix and the bounded
+    `last_backup_suffixes` high-water mark in `manifest.json`, so pruned lower
+    suffixes are never reused.
   - Apply and Uninstall bind cleanup to the profile recorded by the previous deployment. Reapply keeps player-modified and added map files in place while updating untouched package files. A failed preservation copy aborts removal and leaves the receipt available for retry.
   - Restore protects the chosen snapshot during creation and pruning of the pre-restore backup. It checks available file counts for the selected categories before copying into the live profile.
   - Before removing a managed custom map from `<profile>/sites/<map>/`,

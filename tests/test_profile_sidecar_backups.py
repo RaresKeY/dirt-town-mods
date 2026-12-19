@@ -1,5 +1,6 @@
 """Filesystem tests for account-local vehicle sidecar backups."""
 
+import datetime as dt
 import hashlib
 import json
 import os
@@ -322,3 +323,99 @@ class ProfileSidecarBackupTests(unittest.TestCase):
         self.assertEqual(sidecar.read_bytes(), b"after!")
         self.assertEqual(list((self.profile / saves.SAVE_BACKUP_DIR_NAME).iterdir()), [])
         self.assertEqual(saves.list_loader_backups(self.profile), [])
+
+    def test_frozen_second_rotation_and_dedupe_keep_newest_twelve(self) -> None:
+        frozen_now = dt.datetime(2026, 12, 19, 12, 0, 0, tzinfo=dt.timezone.utc)
+        stamp = frozen_now.strftime("%Y%m%d-%H%M%S")
+        sidecar = _write(self.profile, "dt_qh400_aabb1122.qhsave.bak", b"state-1")
+
+        class _FrozenDatetime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return frozen_now if tz is None else frozen_now.astimezone(tz)
+
+        with patch.object(saves.dt, "datetime", _FrozenDatetime):
+            created = []
+            for idx in range(1, 15):
+                sidecar.write_bytes(f"state-{idx}".encode("utf-8"))
+                rec = saves.create_save_backup(self.profile, reason="rolling", kind="auto-pre-uninstall")
+                self.assertIsNotNone(rec)
+                assert rec is not None
+                created.append(rec)
+
+            expected_ids = [f"{stamp}-rolling-{idx}" for idx in range(14, 2, -1)]
+            listed = saves.list_loader_backups(self.profile)
+            self.assertEqual([r.backup_id for r in listed], expected_ids)
+            self.assertEqual([r.created_seq for r in listed], list(range(14, 2, -1)))
+            self.assertEqual(listed[0].backup_id, f"{stamp}-rolling-14")
+            self.assertFalse((self.profile / saves.SAVE_BACKUP_DIR_NAME / f"{stamp}-rolling").exists())
+            self.assertFalse((self.profile / saves.SAVE_BACKUP_DIR_NAME / f"{stamp}-rolling-2").exists())
+
+            manifest = json.loads(
+                (self.profile / saves.SAVE_BACKUP_DIR_NAME / saves.BACKUP_MANIFEST_NAME).read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["next_backup_seq"], 15)
+
+            retry = saves.create_save_backup(self.profile, reason="rolling", kind="auto-pre-uninstall")
+            self.assertEqual(retry, listed[0])
+            self.assertEqual([r.backup_id for r in saves.list_loader_backups(self.profile)], expected_ids)
+
+    def test_legacy_same_second_backups_sort_by_natural_suffix_and_prune_oldest(self) -> None:
+        root = self.profile / saves.SAVE_BACKUP_DIR_NAME
+        stamp = "20261219-120000"
+        created_at = "2026-12-19T12:00:00Z"
+        for idx in range(1, 15):
+            backup_id = f"{stamp}-rolling" if idx == 1 else f"{stamp}-rolling-{idx}"
+            meta = {
+                "schema": saves.BACKUP_SCHEMA_VERSION,
+                "backup_id": backup_id,
+                "reason": "rolling",
+                "kind": "auto-pre-uninstall",
+                "created_at": created_at,
+                "pinned": False,
+            }
+            _write(root / backup_id, saves.BACKUP_META_NAME, json.dumps(meta).encode("utf-8"))
+
+        listed = saves.list_loader_backups(self.profile)
+        expected_all = [f"{stamp}-rolling-{idx}" for idx in range(14, 1, -1)] + [f"{stamp}-rolling"]
+        self.assertEqual([r.backup_id for r in listed], expected_all)
+        self.assertEqual(listed[0].backup_id, f"{stamp}-rolling-14")
+
+        removed = saves.prune_auto_backups(self.profile)
+        self.assertEqual(removed, [f"{stamp}-rolling", f"{stamp}-rolling-2"])
+        expected_kept = [f"{stamp}-rolling-{idx}" for idx in range(14, 2, -1)]
+        self.assertEqual([r.backup_id for r in saves.list_loader_backups(self.profile)], expected_kept)
+
+    def test_same_second_suffix_allocation_never_reuses_pruned_lower_suffix(self) -> None:
+        frozen_now = dt.datetime(2026, 12, 19, 12, 0, 0, tzinfo=dt.timezone.utc)
+        stamp = frozen_now.strftime("%Y%m%d-%H%M%S")
+        sidecar = _write(self.profile, "dt_qh400_aabb1122.qhsave.bak", b"state-1")
+
+        class _FrozenDatetime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return frozen_now if tz is None else frozen_now.astimezone(tz)
+
+        with patch.object(saves.dt, "datetime", _FrozenDatetime):
+            for idx in range(1, 15):
+                sidecar.write_bytes(f"state-{idx}".encode("utf-8"))
+                saves.create_save_backup(self.profile, reason="rolling", kind="auto-pre-uninstall")
+
+            self.assertFalse((self.profile / saves.SAVE_BACKUP_DIR_NAME / f"{stamp}-rolling").exists())
+            self.assertFalse((self.profile / saves.SAVE_BACKUP_DIR_NAME / f"{stamp}-rolling-2").exists())
+
+            sidecar.write_bytes(b"state-15")
+            fifteenth = saves.create_save_backup(self.profile, reason="rolling", kind="auto-pre-uninstall")
+            assert fifteenth is not None
+            self.assertEqual(fifteenth.backup_id, f"{stamp}-rolling-15")
+            self.assertEqual(fifteenth.created_seq, 15)
+
+            sidecar.write_bytes(b"state-16")
+            sixteenth = saves.create_save_backup(self.profile, reason="rolling", kind="auto-pre-uninstall")
+            assert sixteenth is not None
+            self.assertEqual(sixteenth.backup_id, f"{stamp}-rolling-16")
+            self.assertEqual(sixteenth.created_seq, 16)
+
+            listed = saves.list_loader_backups(self.profile)
+            self.assertEqual([r.backup_id for r in listed], [f"{stamp}-rolling-{idx}" for idx in range(16, 4, -1)])
+            self.assertEqual(saves.create_save_backup(self.profile, reason="rolling", kind="auto-pre-uninstall"), sixteenth)
