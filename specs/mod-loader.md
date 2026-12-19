@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.7.3`
+- **Version**: `0.7.4`
 - Staging 3 [27489676](../loader/stock-files-27489676.sha256) uses game commit `6b14b4017d86`. Full verification checks 139 files. The runtime and all native plugins have build-specific profiles and standard Win64 PE metadata.
 - Staging 3 [27427751](../loader/stock-files-27427751.sha256) uses game commit `a6b08be93651`. Full verification checks 139 files. The runtime and all 19 downloadable native plugins have build-specific profiles.
 - Staging 3 [27397682](../loader/stock-files-27397682.sha256) uses game commit `2d4db417ddf2`. Full verification checks 139 files. The runtime and all 17 bundled native plugins have build-specific profiles.

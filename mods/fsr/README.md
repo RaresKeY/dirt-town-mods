@@ -27,7 +27,7 @@ Works on AMD, Intel, and NVIDIA D3D12 GPUs without modifying `dirttown.exe` on d
 ## Requirements
 
 1. Stock **Dirt Town** on Public builds `27366926` or `27184849`, Staging builds `27489676`, `27427751`, `27397682`, `27314317`, `27290801` or `27267753`, or Legacy build `27140130`.
-2. **Dirt Town Native Mod Loader (`v0.7.3+` for the latest Public and Staging builds)** providing `version.dll`.
+2. **Dirt Town Native Mod Loader (`v0.7.4+` for the latest Public and Staging builds)** providing `version.dll`.
 3. User-supplied **`amd_fidelityfx_upscaler_dx12.dll`** downloaded locally by you from [AMD FidelityFX SDK 2.4.0 (Windows x64)](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/7539ae8b6568ad29ed78a753404351daf3b5cca7) (place inside `mods/fsr/` or next to `dirttown.exe`):
    - Expected SHA-256: `aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace`
    - Never bundled and never downloaded by this mod or the Mod Loader (100% offline verification).

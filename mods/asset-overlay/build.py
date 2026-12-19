@@ -30,7 +30,7 @@ def _pe_metadata_link_args(work_dir: Path, dll_name: str) -> list[str]:
     import re as _re
     import shutil as _shutil
     meta = _json.loads((MOD_DIR / "mod.json").read_text(encoding="utf-8")) if (MOD_DIR / "mod.json").is_file() else {}
-    ver = str(meta.get("version") or "0.7.3")
+    ver = str(meta.get("version") or "0.7.4")
     nums = [min(int(p, 10), 65535) for p in _re.findall(r"\d+", ver)[:4]]
     while len(nums) < 4:
         nums.append(0)
@@ -54,7 +54,7 @@ def _pe_metadata_link_args(work_dir: Path, dll_name: str) -> list[str]:
             f'      VALUE "InternalName", "{Path(dll_name).stem}\\0"\n'
             f'      VALUE "OriginalFilename", "{Path(dll_name).name}\\0"\n'
             f'      VALUE "ProductName", "Dirt Town Universal Mod Loader\\0"\n'
-            f'      VALUE "ProductVersion", "0.7.3.0\\0"\n'
+            f'      VALUE "ProductVersion", "0.7.4.0\\0"\n'
             f'    END\n  END\n  BLOCK "VarFileInfo"\n  BEGIN\n    VALUE "Translation", 0x0409, 1200\n  END\nEND\n',
             encoding="utf-8",
         )

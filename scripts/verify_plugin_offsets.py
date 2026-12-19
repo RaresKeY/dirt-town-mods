@@ -12,6 +12,7 @@ Usage:
   python3 scripts/verify_plugin_offsets.py --exe /path/to/dirttown.exe --build 27184849 --allow-partial-sha
   python3 scripts/verify_plugin_offsets.py --write-hook-catalog loader/native-hook-catalog.json
       --release-tag v0.6.8 --release-dist /path/to/dist --exe /path/to/dirttown.exe [--exe ...]
+      [--carry-forward-catalog /path/to/prior-native-hook-catalog.json]
 """
 
 from __future__ import annotations
@@ -2200,43 +2201,109 @@ def host_call_roles(build_id: str) -> dict[str, list]:
     return roles
 
 
+def _load_carry_forward_catalog(path: Path) -> dict[str, dict[str, object]]:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Expected a regular prior hook catalog: {path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema") != 1 or not isinstance(data.get("builds"), dict):
+        raise ValueError("Prior hook catalog must be a schema 1 object with a builds mapping")
+    builds = data["builds"]
+    for digest, entry in builds.items():
+        if not isinstance(digest, str) or not isinstance(entry, dict):
+            raise ValueError("Prior hook catalog contains a malformed build entry")
+        if digest not in SHA_TO_BUILD:
+            raise ValueError(f"Prior hook catalog contains an unknown build digest: {digest}")
+        if entry.get("build_id") != SHA_TO_BUILD[digest]:
+            raise ValueError(
+                f"Prior hook catalog build_id mismatch for {digest}: "
+                f"expected {SHA_TO_BUILD[digest]}, got {entry.get('build_id')!r}"
+            )
+    return builds
+
+
+def _collect_build_catalog_sites(
+    build_id: str,
+    dlls: dict[str, str],
+) -> tuple[dict[str, list], dict[str, list[list]]]:
+    ops, _, errors = collect_plugin_ops(build_id)
+    if errors:
+        raise ValueError(f"Native profile collection failed for {build_id}")
+    sites: dict[str, set[tuple[int, int, str, str | None]]] = {mod_id: set() for mod_id in dlls}
+    for op in (*ops, *host_hook_ops(build_id)):
+        if op.mod in HELD_RELEASE_MOD_IDS:
+            continue
+        if op.kind not in _NON_CODE_OP_KINDS:
+            sites[op.mod].add((op.rva, op.length, op.kind, _hook_signature(op)))
+    normalized_sites = {
+        mod_id: [list(item) for item in sorted(sites[mod_id], key=lambda item: (*item[:3], item[3] or ""))]
+        for mod_id in sorted(dlls)
+    }
+    return host_call_roles(build_id), normalized_sites
+
+
 def write_hook_catalog(output: Path, release_tag: str, release_dist: Path, executables: list[Path],
-                       expected_revision: str | None = None) -> None:
+                       expected_revision: str | None = None,
+                       carry_forward_catalog: Path | None = None) -> None:
     if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-rc\d+)?", release_tag):
         raise ValueError("Expected a Git release tag such as v0.6.8")
     if expected_revision is not None and not re.fullmatch(r"[0-9a-f]{7,40}", expected_revision):
         raise ValueError("Expected a hexadecimal source revision")
     revision = _verify_catalog_sources(release_tag, expected_revision)
+    if not executables:
+        raise ValueError("Expected at least one exact stock executable for verification")
     pinned: dict[str, Path] = {}
     for executable in executables:
         digest = _release_file_sha256(executable)
         if digest not in SHA_TO_BUILD or digest in pinned:
             raise ValueError("Expected one exact stock executable for each supported build")
         pinned[digest] = executable
-    if set(pinned) != set(SHA_TO_BUILD):
-        raise ValueError("Expected one exact stock executable for each supported build")
+    prior_builds: dict[str, dict[str, object]] | None = None
+    if carry_forward_catalog is None:
+        if set(pinned) != set(SHA_TO_BUILD):
+            raise ValueError("Expected one exact stock executable for each supported build")
+    else:
+        prior_builds = _load_carry_forward_catalog(carry_forward_catalog)
     dlls = _release_dlls(release_dist, release_tag, revision)
 
     builds = {}
+    verified_count = 0
+    carried_count = 0
     for digest, build_id in sorted(SHA_TO_BUILD.items()):
-        if verify_exe(pinned[digest], forced_build=build_id) != 0:
-            raise ValueError(f"Stock executable verification failed for {build_id}")
-        ops, _, errors = collect_plugin_ops(build_id)
-        if errors:
-            raise ValueError(f"Native profile collection failed for {build_id}")
-        sites: dict[str, set[tuple[int, int, str, str | None]]] = {mod_id: set() for mod_id in dlls}
-        for op in (*ops, *host_hook_ops(build_id)):
-            if op.mod in HELD_RELEASE_MOD_IDS:
-                continue
-            if op.kind not in _NON_CODE_OP_KINDS:
-                sites[op.mod].add((op.rva, op.length, op.kind, _hook_signature(op)))
+        if digest in pinned:
+            if verify_exe(pinned[digest], forced_build=build_id) != 0:
+                raise ValueError(f"Stock executable verification failed for {build_id}")
+            roles, normalized_sites = _collect_build_catalog_sites(build_id, dlls)
+            verified_count += 1
+        else:
+            assert prior_builds is not None
+            prior_entry = prior_builds.get(digest)
+            if prior_entry is None or prior_entry.get("build_id") != build_id:
+                raise ValueError(f"Missing prior catalog entry for build {build_id} ({digest})")
+            roles, normalized_sites = _collect_build_catalog_sites(build_id, dlls)
+            prior_roles = prior_entry.get("host_call_roles")
+            if (not isinstance(prior_roles, dict)
+                    or json.dumps(prior_roles, sort_keys=True) != json.dumps(roles, sort_keys=True)):
+                raise ValueError(f"Prior catalog host_call_roles mismatch for build {build_id}")
+            prior_mods = prior_entry.get("mods")
+            if not isinstance(prior_mods, dict) or set(prior_mods) != set(dlls):
+                raise ValueError(f"Prior catalog mod set mismatch for build {build_id}")
+            for mod_id in sorted(dlls):
+                prior_mod = prior_mods[mod_id]
+                if not isinstance(prior_mod, dict):
+                    raise ValueError(f"Prior catalog mod entry malformed for {mod_id} on build {build_id}")
+                prior_sites = prior_mod.get("sites")
+                if (not isinstance(prior_sites, list)
+                        or json.dumps(prior_sites, sort_keys=True)
+                        != json.dumps(normalized_sites[mod_id], sort_keys=True)):
+                    raise ValueError(f"Prior catalog sites mismatch for {mod_id} on build {build_id}")
+            carried_count += 1
         builds[digest] = {
             "build_id": build_id,
-            "host_call_roles": host_call_roles(build_id),
+            "host_call_roles": roles,
             "mods": {
                 mod_id: {
                     "dll_sha256": dll,
-                    "sites": sorted(sites[mod_id], key=lambda item: (*item[:3], item[3] or "")),
+                    "sites": normalized_sites[mod_id],
                 }
                 for mod_id, dll in sorted(dlls.items())
             },
@@ -2249,7 +2316,13 @@ def write_hook_catalog(output: Path, release_tag: str, release_dist: Path, execu
             json.dump(catalog, stream, indent=2)
             stream.write("\n")
         temporary.replace(output)
-    print(f"Wrote hook catalog for {release_tag} ({revision[:12]}), {len(builds)} builds and {len(dlls)} DLLs.")
+    if carry_forward_catalog is None:
+        print(f"Wrote hook catalog for {release_tag} ({revision[:12]}), {len(builds)} builds and {len(dlls)} DLLs.")
+    else:
+        print(
+            f"Wrote hook catalog for {release_tag} ({revision[:12]}), {len(builds)} builds "
+            f"({verified_count} freshly exe-verified, {carried_count} exact-site carried forward) and {len(dlls)} DLLs."
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2262,6 +2335,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release-tag", help="Local Git tag for the catalog's release")
     parser.add_argument("--release-dist", type=Path, help="Checksummed release ZIP directory")
     parser.add_argument("--source-revision", help="Optional expected revision of the local release tag")
+    parser.add_argument(
+        "--carry-forward-catalog",
+        type=Path,
+        help="Prior verified hook catalog for supported builds without a local --exe",
+    )
     args = parser.parse_args(argv)
 
     if args.write_hook_catalog is not None:
@@ -2269,12 +2347,20 @@ def main(argv: list[str] | None = None) -> int:
                 or args.release_dist is None or not args.exe):
             parser.error("Catalog generation needs --release-tag, --release-dist and one --exe per stock build")
         try:
-            write_hook_catalog(args.write_hook_catalog, args.release_tag, args.release_dist, args.exe, args.source_revision)
+            write_hook_catalog(
+                args.write_hook_catalog,
+                args.release_tag,
+                args.release_dist,
+                args.exe,
+                args.source_revision,
+                args.carry_forward_catalog,
+            )
         except (KeyError, OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
             print(f"[FAIL] Hook catalog: {error}", file=sys.stderr)
             return 1
         return 0
-    if args.release_tag or args.release_dist is not None or args.source_revision:
+    if (args.release_tag or args.release_dist is not None or args.source_revision
+            or args.carry_forward_catalog is not None):
         parser.error("Release arguments require --write-hook-catalog")
     if args.self_test:
         return run_self_test()

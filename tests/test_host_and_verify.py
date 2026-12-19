@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import json
 import os
+from contextlib import redirect_stdout
 from pathlib import Path
 import re
 import shutil
@@ -12,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "loader"))
@@ -437,6 +441,152 @@ class TestHostAndVerify(unittest.TestCase):
                 "ALL HOST CORE TESTS PASSED!",
             ):
                 self.assertIn(expected, proc.stdout)
+
+    def test_write_hook_catalog_carry_forward(self):
+        spec = importlib.util.spec_from_file_location(
+            "dt_verify_plugin_offsets_test", ROOT / "scripts/verify_plugin_offsets.py",
+        )
+        assert spec and spec.loader
+        vpo = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = vpo
+        try:
+            spec.loader.exec_module(vpo)
+        finally:
+            sys.modules.pop(spec.name, None)
+
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+        sha_to_build = {sha_a: "buildA", sha_b: "buildB"}
+        fresh_dlls = {"<host>": "1" * 64, "alpha": "2" * 64}
+        old_dlls = {"<host>": "8" * 64, "alpha": "9" * 64}
+
+        op_host_a = vpo.HookOp("<host>", "host.cpp", "hook_call", 0x100, 5, expected_target=0x200, detail="title_site")
+        op_alpha_a = vpo.HookOp("alpha", "a.cpp", "hook_call", 0x300, 5, expected_target=0x400, detail="->0x400")
+        op_host_b = vpo.HookOp("<host>", "host.cpp", "hook_call", 0x110, 5, expected_target=0x210, detail="title_site")
+        op_alpha_b = vpo.HookOp("alpha", "a.cpp", "hook_call", 0x310, 5, expected_target=0x410, detail="->0x410")
+
+        def fake_collect(build_id):
+            return ([op_alpha_a] if build_id == "buildA" else [op_alpha_b]), {}, []
+
+        def fake_host_hooks(build_id):
+            return [op_host_a] if build_id == "buildA" else [op_host_b]
+
+        def make_prior_catalog():
+            def entry(build_id, host_op, alpha_op):
+                return {
+                    "build_id": build_id,
+                    "host_call_roles": {host_op.detail: [host_op.rva, vpo._hook_signature(host_op)]},
+                    "mods": {
+                        "<host>": {
+                            "dll_sha256": old_dlls["<host>"],
+                            "sites": [[host_op.rva, host_op.length, host_op.kind, vpo._hook_signature(host_op)]],
+                        },
+                        "alpha": {
+                            "dll_sha256": old_dlls["alpha"],
+                            "sites": [[alpha_op.rva, alpha_op.length, alpha_op.kind, vpo._hook_signature(alpha_op)]],
+                        },
+                    },
+                }
+
+            return {
+                "schema": 1,
+                "release": "v0.7.3",
+                "builds": {
+                    sha_a: entry("buildA", op_host_a, op_alpha_a),
+                    sha_b: entry("buildB", op_host_b, op_alpha_b),
+                },
+            }
+
+        with tempfile.TemporaryDirectory(prefix="dt-carry-fwd-test-") as td:
+            root = Path(td)
+            exe_a = root / "dirttown_a.exe"
+            exe_a.write_bytes(b"exe-a")
+            dist = root / "dist"
+            dist.mkdir()
+            prior = root / "prior.json"
+            out = root / "out.json"
+
+            with (
+                mock.patch.object(vpo, "SHA_TO_BUILD", sha_to_build),
+                mock.patch.object(vpo, "HELD_RELEASE_MOD_IDS", frozenset()),
+                mock.patch.object(vpo, "_verify_catalog_sources", return_value="deadbeef1234"),
+                mock.patch.object(vpo, "_release_file_sha256", return_value=sha_a),
+                mock.patch.object(vpo, "_release_dlls", return_value=fresh_dlls),
+                mock.patch.object(vpo, "collect_plugin_ops", side_effect=fake_collect),
+                mock.patch.object(vpo, "host_hook_ops", side_effect=fake_host_hooks),
+                mock.patch.object(vpo, "verify_exe", return_value=0) as mock_verify,
+            ):
+                # Without --carry-forward-catalog, partial --exe list still fails closed.
+                with self.assertRaisesRegex(ValueError, "each supported build"):
+                    vpo.write_hook_catalog(out, "v0.7.4", dist, [exe_a])
+                mock_verify.assert_not_called()
+
+                # Valid carry-forward: accepts identical sites and writes fresh DLL hashes.
+                prior.write_text(json.dumps(make_prior_catalog()), encoding="utf-8")
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    vpo.write_hook_catalog(out, "v0.7.4", dist, [exe_a], carry_forward_catalog=prior)
+                mock_verify.assert_called_once_with(exe_a, forced_build="buildA")
+                self.assertIn("1 freshly exe-verified, 1 exact-site carried forward", buf.getvalue())
+                written = json.loads(out.read_text(encoding="utf-8"))
+                self.assertEqual(written["release"], "v0.7.4")
+                self.assertEqual(set(written["builds"]), {sha_a, sha_b})
+                self.assertEqual(written["builds"][sha_b]["mods"]["<host>"]["dll_sha256"], fresh_dlls["<host>"])
+                self.assertEqual(written["builds"][sha_b]["mods"]["alpha"]["dll_sha256"], fresh_dlls["alpha"])
+
+                # Reject changed RVA/site.
+                bad = make_prior_catalog()
+                bad["builds"][sha_b]["mods"]["alpha"]["sites"][0][0] += 4
+                prior.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "sites mismatch"):
+                    vpo.write_hook_catalog(out, "v0.7.4", dist, [exe_a], carry_forward_catalog=prior)
+
+                # Reject changed host_call_roles.
+                bad = make_prior_catalog()
+                bad["builds"][sha_b]["host_call_roles"]["title_site"][0] += 1
+                prior.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "host_call_roles mismatch"):
+                    vpo.write_hook_catalog(out, "v0.7.4", dist, [exe_a], carry_forward_catalog=prior)
+
+                # Reject missing mod.
+                bad = make_prior_catalog()
+                del bad["builds"][sha_b]["mods"]["alpha"]
+                prior.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "mod set mismatch"):
+                    vpo.write_hook_catalog(out, "v0.7.4", dist, [exe_a], carry_forward_catalog=prior)
+
+                # Reject extra mod.
+                bad = make_prior_catalog()
+                bad["builds"][sha_b]["mods"]["extra"] = {"dll_sha256": "0" * 64, "sites": []}
+                prior.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "mod set mismatch"):
+                    vpo.write_hook_catalog(out, "v0.7.4", dist, [exe_a], carry_forward_catalog=prior)
+
+                # Reject missing build.
+                bad = make_prior_catalog()
+                del bad["builds"][sha_b]
+                prior.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Missing prior catalog entry"):
+                    vpo.write_hook_catalog(out, "v0.7.4", dist, [exe_a], carry_forward_catalog=prior)
+
+                # Reject unknown build digest.
+                bad = make_prior_catalog()
+                bad["builds"]["f" * 64] = {"build_id": "unknown", "host_call_roles": {}, "mods": {}}
+                prior.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "unknown build digest"):
+                    vpo.write_hook_catalog(out, "v0.7.4", dist, [exe_a], carry_forward_catalog=prior)
+
+                # Reject mismatched build_id.
+                bad = make_prior_catalog()
+                bad["builds"][sha_b]["build_id"] = "buildWrong"
+                prior.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "build_id mismatch"):
+                    vpo.write_hook_catalog(out, "v0.7.4", dist, [exe_a], carry_forward_catalog=prior)
+
+            # CLI rejects --carry-forward-catalog without --write-hook-catalog.
+            with self.assertRaises(SystemExit) as exited:
+                vpo.main(["--carry-forward-catalog", str(prior)])
+            self.assertEqual(exited.exception.code, 2)
 
 
 if __name__ == "__main__":
