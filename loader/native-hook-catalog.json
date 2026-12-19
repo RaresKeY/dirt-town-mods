@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "release": "v0.7.3",
+  "release": "v0.7.4",
   "builds": {
     "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24": {
       "build_id": "27427751",
@@ -36,7 +36,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "1e605c49c84d7db939eca7f2dafe0714c17a7406e2e3a0da66fea1af2cc77b4c",
+          "dll_sha256": "df2c4b8e009d7f19ce0c2ca2eed59bc549f746d679b10f001255f492622f9974",
           "sites": [
             [
               9760125,
@@ -83,7 +83,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "98e87fc4dfe1320df7cc089f26309621fe9cb5fe5bd5861f70fb9c186fd6f98f",
+          "dll_sha256": "68c4c256ec3d76d707e820e11a3c657fea5c041aa8ba545bcd76cf19053e8e79",
           "sites": [
             [
               20930966,
@@ -124,11 +124,11 @@
           ]
         },
         "baja-buggy": {
-          "dll_sha256": "96c694fc5c64fba237f5c8b8ceae35e124c38db113d5051e66981de0e21b3ae5",
+          "dll_sha256": "eb8ee66a096736f95ae582a68d092198b4a7b3cf197e4f9766ffbf6e3d0202a3",
           "sites": []
         },
         "core-optimizations": {
-          "dll_sha256": "226f2f06dba75a97a84bbc6c1a6a7071345d0703458d27cd6e48fa8f2facb1b2",
+          "dll_sha256": "7a8edc6d4d6b0ad1e8aa96dcddec695c67a4e2feace7c987e9ef34f1f7fbc8c6",
           "sites": [
             [
               5103070,
@@ -379,7 +379,7 @@
           ]
         },
         "dlss": {
-          "dll_sha256": "1c8b6106381f31d4800153e65d40573f702e23da3007665f5e5cad4b3684e26d",
+          "dll_sha256": "ea6839cc6202edaf317aae913e9e6718b06e355a0e8a98cf3f93ccb1922c57d7",
           "sites": [
             [
               9706989,
@@ -654,7 +654,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "c17c3a0ffb35b8ace4fd906cab602d1bde115cb23d32b8d34e2a8479a6ae6e0f",
+          "dll_sha256": "8731e3abf1efd5c8263716eada7c0509a511fbe7bc8d36aed99d4c7899cde6e3",
           "sites": [
             [
               9976087,
@@ -772,7 +772,7 @@
           ]
         },
         "fsr": {
-          "dll_sha256": "647b69b4321d6aa66f7a8c5c76ac32177829c26a13a8fe14d7da8e02e3685e09",
+          "dll_sha256": "359b3d9c52df92ce6251866e5c7b81dd7494320378094537fca567119f24a4e2",
           "sites": [
             [
               9706989,
@@ -1160,7 +1160,7 @@
           ]
         },
         "ingame-control": {
-          "dll_sha256": "eeea8d095332537fda31162c2348c92bf055a12909be0088e26abd157bf5d99b",
+          "dll_sha256": "cabe633675512ba529cb2861f4a00eb4976b697ddac118d640d55c937eb0c777",
           "sites": [
             [
               9760125,
@@ -1290,7 +1290,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "176aaf8a556ff3466a1a2ce132e8b9064301248378e980b15953c315a335fece",
+          "dll_sha256": "68f27beb076fad9820c6b07fae8432172e55df1b8cb0f3566c011283c069c739",
           "sites": [
             [
               9303010,
@@ -1955,7 +1955,7 @@
           ]
         },
         "outlines": {
-          "dll_sha256": "4a21f9e185f504a5e3aaf84ba24a65edf5fd4d3bf9ade7c75c53f2a97a14978b",
+          "dll_sha256": "9fc64cb7dfe539e860f0152ffef47edf3df9a0b433667a21b55490f92081e763",
           "sites": [
             [
               13364994,
@@ -1984,7 +1984,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "23ce7ecae51039a495d77866033022836ca20d72fa9f8b0b2c4afe9e1a24cdd9",
+          "dll_sha256": "acd54ad3a1127b2ecfb7768244be504c1da363737bc4ce1500ae53d6519c1178",
           "sites": [
             [
               5103070,
@@ -2241,7 +2241,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "30169fad53576a31be83478cc77d256362e6bd6a07144561857be0652ba2dce3",
+          "dll_sha256": "a2819b4e1ba35b51602119837025dc8c1469b159e4bd4e826e60133639f60385",
           "sites": [
             [
               6070880,
@@ -2384,15 +2384,15 @@
           ]
         },
         "s70-skidsteer": {
-          "dll_sha256": "4378fd0c50ba89a0144058cfcc6a0bbcb269b828a154aae5e0187a9fb1d1394a",
+          "dll_sha256": "6d9ea334f84a3b1e463542af2a904e25ecef8310fc30b58a062d8b9d21da43c9",
           "sites": []
         },
         "tx240-trencher": {
-          "dll_sha256": "f1e27c708074cc8d8b4a55fcbca57213b9f2a1950903a8da778c307b3b181d2a",
+          "dll_sha256": "9b1fe1d1b14e498e0d97718cb62524dff59a9d7fef76503ba6475339f5ba91c4",
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "420872fb3afdab3f2b38d692c451f47ef84e1d36ad3189ee9ce347292bea90ae",
+          "dll_sha256": "0b86bc9d571ec331b425b3cb954785b085853a01d1256b09d5200bcb5fbc8cd9",
           "sites": [
             [
               5103070,
@@ -2709,7 +2709,7 @@
           ]
         },
         "vehicle-optimization": {
-          "dll_sha256": "7107312500703a6c2283a3aad0a0620047efa9f9a37e36d93d843eb2c5657c6e",
+          "dll_sha256": "7892fcc1b1d60814093592a0292b91281a48dcd368b6233b990f2d9577b5f8c3",
           "sites": [
             [
               9650794,
@@ -2994,7 +2994,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "1e605c49c84d7db939eca7f2dafe0714c17a7406e2e3a0da66fea1af2cc77b4c",
+          "dll_sha256": "df2c4b8e009d7f19ce0c2ca2eed59bc549f746d679b10f001255f492622f9974",
           "sites": [
             [
               7923954,
@@ -3041,7 +3041,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "98e87fc4dfe1320df7cc089f26309621fe9cb5fe5bd5861f70fb9c186fd6f98f",
+          "dll_sha256": "68c4c256ec3d76d707e820e11a3c657fea5c041aa8ba545bcd76cf19053e8e79",
           "sites": [
             [
               19715702,
@@ -3082,11 +3082,11 @@
           ]
         },
         "baja-buggy": {
-          "dll_sha256": "96c694fc5c64fba237f5c8b8ceae35e124c38db113d5051e66981de0e21b3ae5",
+          "dll_sha256": "eb8ee66a096736f95ae582a68d092198b4a7b3cf197e4f9766ffbf6e3d0202a3",
           "sites": []
         },
         "core-optimizations": {
-          "dll_sha256": "226f2f06dba75a97a84bbc6c1a6a7071345d0703458d27cd6e48fa8f2facb1b2",
+          "dll_sha256": "7a8edc6d4d6b0ad1e8aa96dcddec695c67a4e2feace7c987e9ef34f1f7fbc8c6",
           "sites": [
             [
               3393374,
@@ -3475,7 +3475,7 @@
           ]
         },
         "dlss": {
-          "dll_sha256": "1c8b6106381f31d4800153e65d40573f702e23da3007665f5e5cad4b3684e26d",
+          "dll_sha256": "ea6839cc6202edaf317aae913e9e6718b06e355a0e8a98cf3f93ccb1922c57d7",
           "sites": [
             [
               7745741,
@@ -3744,7 +3744,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "c17c3a0ffb35b8ace4fd906cab602d1bde115cb23d32b8d34e2a8479a6ae6e0f",
+          "dll_sha256": "8731e3abf1efd5c8263716eada7c0509a511fbe7bc8d36aed99d4c7899cde6e3",
           "sites": [
             [
               7962340,
@@ -3862,7 +3862,7 @@
           ]
         },
         "fsr": {
-          "dll_sha256": "647b69b4321d6aa66f7a8c5c76ac32177829c26a13a8fe14d7da8e02e3685e09",
+          "dll_sha256": "359b3d9c52df92ce6251866e5c7b81dd7494320378094537fca567119f24a4e2",
           "sites": [
             [
               7745741,
@@ -4244,7 +4244,7 @@
           ]
         },
         "ingame-control": {
-          "dll_sha256": "eeea8d095332537fda31162c2348c92bf055a12909be0088e26abd157bf5d99b",
+          "dll_sha256": "cabe633675512ba529cb2861f4a00eb4976b697ddac118d640d55c937eb0c777",
           "sites": [
             [
               7923954,
@@ -4374,7 +4374,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "176aaf8a556ff3466a1a2ce132e8b9064301248378e980b15953c315a335fece",
+          "dll_sha256": "68f27beb076fad9820c6b07fae8432172e55df1b8cb0f3566c011283c069c739",
           "sites": [
             [
               7380071,
@@ -4919,7 +4919,7 @@
           ]
         },
         "outlines": {
-          "dll_sha256": "4a21f9e185f504a5e3aaf84ba24a65edf5fd4d3bf9ade7c75c53f2a97a14978b",
+          "dll_sha256": "9fc64cb7dfe539e860f0152ffef47edf3df9a0b433667a21b55490f92081e763",
           "sites": [
             [
               12369174,
@@ -4948,7 +4948,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "23ce7ecae51039a495d77866033022836ca20d72fa9f8b0b2c4afe9e1a24cdd9",
+          "dll_sha256": "acd54ad3a1127b2ecfb7768244be504c1da363737bc4ce1500ae53d6519c1178",
           "sites": [
             [
               3393374,
@@ -5205,7 +5205,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "30169fad53576a31be83478cc77d256362e6bd6a07144561857be0652ba2dce3",
+          "dll_sha256": "a2819b4e1ba35b51602119837025dc8c1469b159e4bd4e826e60133639f60385",
           "sites": [
             [
               4406960,
@@ -5354,15 +5354,15 @@
           ]
         },
         "s70-skidsteer": {
-          "dll_sha256": "4378fd0c50ba89a0144058cfcc6a0bbcb269b828a154aae5e0187a9fb1d1394a",
+          "dll_sha256": "6d9ea334f84a3b1e463542af2a904e25ecef8310fc30b58a062d8b9d21da43c9",
           "sites": []
         },
         "tx240-trencher": {
-          "dll_sha256": "f1e27c708074cc8d8b4a55fcbca57213b9f2a1950903a8da778c307b3b181d2a",
+          "dll_sha256": "9b1fe1d1b14e498e0d97718cb62524dff59a9d7fef76503ba6475339f5ba91c4",
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "420872fb3afdab3f2b38d692c451f47ef84e1d36ad3189ee9ce347292bea90ae",
+          "dll_sha256": "0b86bc9d571ec331b425b3cb954785b085853a01d1256b09d5200bcb5fbc8cd9",
           "sites": [
             [
               3393374,
@@ -5685,7 +5685,7 @@
           ]
         },
         "vehicle-optimization": {
-          "dll_sha256": "7107312500703a6c2283a3aad0a0620047efa9f9a37e36d93d843eb2c5657c6e",
+          "dll_sha256": "7892fcc1b1d60814093592a0292b91281a48dcd368b6233b990f2d9577b5f8c3",
           "sites": [
             [
               7687082,
@@ -5970,7 +5970,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "1e605c49c84d7db939eca7f2dafe0714c17a7406e2e3a0da66fea1af2cc77b4c",
+          "dll_sha256": "df2c4b8e009d7f19ce0c2ca2eed59bc549f746d679b10f001255f492622f9974",
           "sites": [
             [
               8952553,
@@ -6017,7 +6017,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "98e87fc4dfe1320df7cc089f26309621fe9cb5fe5bd5861f70fb9c186fd6f98f",
+          "dll_sha256": "68c4c256ec3d76d707e820e11a3c657fea5c041aa8ba545bcd76cf19053e8e79",
           "sites": [
             [
               19652246,
@@ -6058,11 +6058,11 @@
           ]
         },
         "baja-buggy": {
-          "dll_sha256": "96c694fc5c64fba237f5c8b8ceae35e124c38db113d5051e66981de0e21b3ae5",
+          "dll_sha256": "eb8ee66a096736f95ae582a68d092198b4a7b3cf197e4f9766ffbf6e3d0202a3",
           "sites": []
         },
         "core-optimizations": {
-          "dll_sha256": "226f2f06dba75a97a84bbc6c1a6a7071345d0703458d27cd6e48fa8f2facb1b2",
+          "dll_sha256": "7a8edc6d4d6b0ad1e8aa96dcddec695c67a4e2feace7c987e9ef34f1f7fbc8c6",
           "sites": [
             [
               4530814,
@@ -6313,7 +6313,7 @@
           ]
         },
         "dlss": {
-          "dll_sha256": "1c8b6106381f31d4800153e65d40573f702e23da3007665f5e5cad4b3684e26d",
+          "dll_sha256": "ea6839cc6202edaf317aae913e9e6718b06e355a0e8a98cf3f93ccb1922c57d7",
           "sites": [
             [
               8902701,
@@ -6570,7 +6570,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "c17c3a0ffb35b8ace4fd906cab602d1bde115cb23d32b8d34e2a8479a6ae6e0f",
+          "dll_sha256": "8731e3abf1efd5c8263716eada7c0509a511fbe7bc8d36aed99d4c7899cde6e3",
           "sites": [
             [
               9053736,
@@ -6688,7 +6688,7 @@
           ]
         },
         "fsr": {
-          "dll_sha256": "647b69b4321d6aa66f7a8c5c76ac32177829c26a13a8fe14d7da8e02e3685e09",
+          "dll_sha256": "359b3d9c52df92ce6251866e5c7b81dd7494320378094537fca567119f24a4e2",
           "sites": [
             [
               8902701,
@@ -7058,7 +7058,7 @@
           ]
         },
         "ingame-control": {
-          "dll_sha256": "eeea8d095332537fda31162c2348c92bf055a12909be0088e26abd157bf5d99b",
+          "dll_sha256": "cabe633675512ba529cb2861f4a00eb4976b697ddac118d640d55c937eb0c777",
           "sites": [
             [
               8952553,
@@ -7188,7 +7188,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "176aaf8a556ff3466a1a2ce132e8b9064301248378e980b15953c315a335fece",
+          "dll_sha256": "68f27beb076fad9820c6b07fae8432172e55df1b8cb0f3566c011283c069c739",
           "sites": [
             [
               8526103,
@@ -7829,7 +7829,7 @@
           ]
         },
         "outlines": {
-          "dll_sha256": "4a21f9e185f504a5e3aaf84ba24a65edf5fd4d3bf9ade7c75c53f2a97a14978b",
+          "dll_sha256": "9fc64cb7dfe539e860f0152ffef47edf3df9a0b433667a21b55490f92081e763",
           "sites": [
             [
               12400578,
@@ -7858,7 +7858,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "23ce7ecae51039a495d77866033022836ca20d72fa9f8b0b2c4afe9e1a24cdd9",
+          "dll_sha256": "acd54ad3a1127b2ecfb7768244be504c1da363737bc4ce1500ae53d6519c1178",
           "sites": [
             [
               4530814,
@@ -8115,7 +8115,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "30169fad53576a31be83478cc77d256362e6bd6a07144561857be0652ba2dce3",
+          "dll_sha256": "a2819b4e1ba35b51602119837025dc8c1469b159e4bd4e826e60133639f60385",
           "sites": [
             [
               5427040,
@@ -8258,15 +8258,15 @@
           ]
         },
         "s70-skidsteer": {
-          "dll_sha256": "4378fd0c50ba89a0144058cfcc6a0bbcb269b828a154aae5e0187a9fb1d1394a",
+          "dll_sha256": "6d9ea334f84a3b1e463542af2a904e25ecef8310fc30b58a062d8b9d21da43c9",
           "sites": []
         },
         "tx240-trencher": {
-          "dll_sha256": "f1e27c708074cc8d8b4a55fcbca57213b9f2a1950903a8da778c307b3b181d2a",
+          "dll_sha256": "9b1fe1d1b14e498e0d97718cb62524dff59a9d7fef76503ba6475339f5ba91c4",
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "420872fb3afdab3f2b38d692c451f47ef84e1d36ad3189ee9ce347292bea90ae",
+          "dll_sha256": "0b86bc9d571ec331b425b3cb954785b085853a01d1256b09d5200bcb5fbc8cd9",
           "sites": [
             [
               4530814,
@@ -8583,7 +8583,7 @@
           ]
         },
         "vehicle-optimization": {
-          "dll_sha256": "7107312500703a6c2283a3aad0a0620047efa9f9a37e36d93d843eb2c5657c6e",
+          "dll_sha256": "7892fcc1b1d60814093592a0292b91281a48dcd368b6233b990f2d9577b5f8c3",
           "sites": [
             [
               8846890,
@@ -8868,7 +8868,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "1e605c49c84d7db939eca7f2dafe0714c17a7406e2e3a0da66fea1af2cc77b4c",
+          "dll_sha256": "df2c4b8e009d7f19ce0c2ca2eed59bc549f746d679b10f001255f492622f9974",
           "sites": [
             [
               8123922,
@@ -8915,7 +8915,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "98e87fc4dfe1320df7cc089f26309621fe9cb5fe5bd5861f70fb9c186fd6f98f",
+          "dll_sha256": "68c4c256ec3d76d707e820e11a3c657fea5c041aa8ba545bcd76cf19053e8e79",
           "sites": [
             [
               20186006,
@@ -8956,11 +8956,11 @@
           ]
         },
         "baja-buggy": {
-          "dll_sha256": "96c694fc5c64fba237f5c8b8ceae35e124c38db113d5051e66981de0e21b3ae5",
+          "dll_sha256": "eb8ee66a096736f95ae582a68d092198b4a7b3cf197e4f9766ffbf6e3d0202a3",
           "sites": []
         },
         "core-optimizations": {
-          "dll_sha256": "226f2f06dba75a97a84bbc6c1a6a7071345d0703458d27cd6e48fa8f2facb1b2",
+          "dll_sha256": "7a8edc6d4d6b0ad1e8aa96dcddec695c67a4e2feace7c987e9ef34f1f7fbc8c6",
           "sites": [
             [
               3514590,
@@ -9349,7 +9349,7 @@
           ]
         },
         "dlss": {
-          "dll_sha256": "1c8b6106381f31d4800153e65d40573f702e23da3007665f5e5cad4b3684e26d",
+          "dll_sha256": "ea6839cc6202edaf317aae913e9e6718b06e355a0e8a98cf3f93ccb1922c57d7",
           "sites": [
             [
               7946733,
@@ -9624,7 +9624,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "c17c3a0ffb35b8ace4fd906cab602d1bde115cb23d32b8d34e2a8479a6ae6e0f",
+          "dll_sha256": "8731e3abf1efd5c8263716eada7c0509a511fbe7bc8d36aed99d4c7899cde6e3",
           "sites": [
             [
               8164150,
@@ -9742,7 +9742,7 @@
           ]
         },
         "fsr": {
-          "dll_sha256": "647b69b4321d6aa66f7a8c5c76ac32177829c26a13a8fe14d7da8e02e3685e09",
+          "dll_sha256": "359b3d9c52df92ce6251866e5c7b81dd7494320378094537fca567119f24a4e2",
           "sites": [
             [
               7946733,
@@ -10130,7 +10130,7 @@
           ]
         },
         "ingame-control": {
-          "dll_sha256": "eeea8d095332537fda31162c2348c92bf055a12909be0088e26abd157bf5d99b",
+          "dll_sha256": "cabe633675512ba529cb2861f4a00eb4976b697ddac118d640d55c937eb0c777",
           "sites": [
             [
               8123922,
@@ -10260,7 +10260,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "176aaf8a556ff3466a1a2ce132e8b9064301248378e980b15953c315a335fece",
+          "dll_sha256": "68f27beb076fad9820c6b07fae8432172e55df1b8cb0f3566c011283c069c739",
           "sites": [
             [
               7579671,
@@ -10835,7 +10835,7 @@
           ]
         },
         "outlines": {
-          "dll_sha256": "4a21f9e185f504a5e3aaf84ba24a65edf5fd4d3bf9ade7c75c53f2a97a14978b",
+          "dll_sha256": "9fc64cb7dfe539e860f0152ffef47edf3df9a0b433667a21b55490f92081e763",
           "sites": [
             [
               12654082,
@@ -10864,7 +10864,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "23ce7ecae51039a495d77866033022836ca20d72fa9f8b0b2c4afe9e1a24cdd9",
+          "dll_sha256": "acd54ad3a1127b2ecfb7768244be504c1da363737bc4ce1500ae53d6519c1178",
           "sites": [
             [
               3514590,
@@ -11127,7 +11127,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "30169fad53576a31be83478cc77d256362e6bd6a07144561857be0652ba2dce3",
+          "dll_sha256": "a2819b4e1ba35b51602119837025dc8c1469b159e4bd4e826e60133639f60385",
           "sites": [
             [
               4547440,
@@ -11276,15 +11276,15 @@
           ]
         },
         "s70-skidsteer": {
-          "dll_sha256": "4378fd0c50ba89a0144058cfcc6a0bbcb269b828a154aae5e0187a9fb1d1394a",
+          "dll_sha256": "6d9ea334f84a3b1e463542af2a904e25ecef8310fc30b58a062d8b9d21da43c9",
           "sites": []
         },
         "tx240-trencher": {
-          "dll_sha256": "f1e27c708074cc8d8b4a55fcbca57213b9f2a1950903a8da778c307b3b181d2a",
+          "dll_sha256": "9b1fe1d1b14e498e0d97718cb62524dff59a9d7fef76503ba6475339f5ba91c4",
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "420872fb3afdab3f2b38d692c451f47ef84e1d36ad3189ee9ce347292bea90ae",
+          "dll_sha256": "0b86bc9d571ec331b425b3cb954785b085853a01d1256b09d5200bcb5fbc8cd9",
           "sites": [
             [
               3514590,
@@ -11613,7 +11613,7 @@
           ]
         },
         "vehicle-optimization": {
-          "dll_sha256": "7107312500703a6c2283a3aad0a0620047efa9f9a37e36d93d843eb2c5657c6e",
+          "dll_sha256": "7892fcc1b1d60814093592a0292b91281a48dcd368b6233b990f2d9577b5f8c3",
           "sites": [
             [
               7890538,
@@ -11898,7 +11898,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "1e605c49c84d7db939eca7f2dafe0714c17a7406e2e3a0da66fea1af2cc77b4c",
+          "dll_sha256": "df2c4b8e009d7f19ce0c2ca2eed59bc549f746d679b10f001255f492622f9974",
           "sites": [
             [
               9050345,
@@ -11945,7 +11945,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "98e87fc4dfe1320df7cc089f26309621fe9cb5fe5bd5861f70fb9c186fd6f98f",
+          "dll_sha256": "68c4c256ec3d76d707e820e11a3c657fea5c041aa8ba545bcd76cf19053e8e79",
           "sites": [
             [
               19711894,
@@ -11986,11 +11986,11 @@
           ]
         },
         "baja-buggy": {
-          "dll_sha256": "96c694fc5c64fba237f5c8b8ceae35e124c38db113d5051e66981de0e21b3ae5",
+          "dll_sha256": "eb8ee66a096736f95ae582a68d092198b4a7b3cf197e4f9766ffbf6e3d0202a3",
           "sites": []
         },
         "core-optimizations": {
-          "dll_sha256": "226f2f06dba75a97a84bbc6c1a6a7071345d0703458d27cd6e48fa8f2facb1b2",
+          "dll_sha256": "7a8edc6d4d6b0ad1e8aa96dcddec695c67a4e2feace7c987e9ef34f1f7fbc8c6",
           "sites": [
             [
               4590974,
@@ -12241,7 +12241,7 @@
           ]
         },
         "dlss": {
-          "dll_sha256": "1c8b6106381f31d4800153e65d40573f702e23da3007665f5e5cad4b3684e26d",
+          "dll_sha256": "ea6839cc6202edaf317aae913e9e6718b06e355a0e8a98cf3f93ccb1922c57d7",
           "sites": [
             [
               9000493,
@@ -12498,7 +12498,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "c17c3a0ffb35b8ace4fd906cab602d1bde115cb23d32b8d34e2a8479a6ae6e0f",
+          "dll_sha256": "8731e3abf1efd5c8263716eada7c0509a511fbe7bc8d36aed99d4c7899cde6e3",
           "sites": [
             [
               9151528,
@@ -12616,7 +12616,7 @@
           ]
         },
         "fsr": {
-          "dll_sha256": "647b69b4321d6aa66f7a8c5c76ac32177829c26a13a8fe14d7da8e02e3685e09",
+          "dll_sha256": "359b3d9c52df92ce6251866e5c7b81dd7494320378094537fca567119f24a4e2",
           "sites": [
             [
               9000493,
@@ -12986,7 +12986,7 @@
           ]
         },
         "ingame-control": {
-          "dll_sha256": "eeea8d095332537fda31162c2348c92bf055a12909be0088e26abd157bf5d99b",
+          "dll_sha256": "cabe633675512ba529cb2861f4a00eb4976b697ddac118d640d55c937eb0c777",
           "sites": [
             [
               9050345,
@@ -13116,7 +13116,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "176aaf8a556ff3466a1a2ce132e8b9064301248378e980b15953c315a335fece",
+          "dll_sha256": "68f27beb076fad9820c6b07fae8432172e55df1b8cb0f3566c011283c069c739",
           "sites": [
             [
               8620631,
@@ -13757,7 +13757,7 @@
           ]
         },
         "outlines": {
-          "dll_sha256": "4a21f9e185f504a5e3aaf84ba24a65edf5fd4d3bf9ade7c75c53f2a97a14978b",
+          "dll_sha256": "9fc64cb7dfe539e860f0152ffef47edf3df9a0b433667a21b55490f92081e763",
           "sites": [
             [
               12498434,
@@ -13786,7 +13786,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "23ce7ecae51039a495d77866033022836ca20d72fa9f8b0b2c4afe9e1a24cdd9",
+          "dll_sha256": "acd54ad3a1127b2ecfb7768244be504c1da363737bc4ce1500ae53d6519c1178",
           "sites": [
             [
               4590974,
@@ -14043,7 +14043,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "30169fad53576a31be83478cc77d256362e6bd6a07144561857be0652ba2dce3",
+          "dll_sha256": "a2819b4e1ba35b51602119837025dc8c1469b159e4bd4e826e60133639f60385",
           "sites": [
             [
               5534176,
@@ -14186,15 +14186,15 @@
           ]
         },
         "s70-skidsteer": {
-          "dll_sha256": "4378fd0c50ba89a0144058cfcc6a0bbcb269b828a154aae5e0187a9fb1d1394a",
+          "dll_sha256": "6d9ea334f84a3b1e463542af2a904e25ecef8310fc30b58a062d8b9d21da43c9",
           "sites": []
         },
         "tx240-trencher": {
-          "dll_sha256": "f1e27c708074cc8d8b4a55fcbca57213b9f2a1950903a8da778c307b3b181d2a",
+          "dll_sha256": "9b1fe1d1b14e498e0d97718cb62524dff59a9d7fef76503ba6475339f5ba91c4",
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "420872fb3afdab3f2b38d692c451f47ef84e1d36ad3189ee9ce347292bea90ae",
+          "dll_sha256": "0b86bc9d571ec331b425b3cb954785b085853a01d1256b09d5200bcb5fbc8cd9",
           "sites": [
             [
               4590974,
@@ -14511,7 +14511,7 @@
           ]
         },
         "vehicle-optimization": {
-          "dll_sha256": "7107312500703a6c2283a3aad0a0620047efa9f9a37e36d93d843eb2c5657c6e",
+          "dll_sha256": "7892fcc1b1d60814093592a0292b91281a48dcd368b6233b990f2d9577b5f8c3",
           "sites": [
             [
               8944682,
@@ -14796,7 +14796,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "1e605c49c84d7db939eca7f2dafe0714c17a7406e2e3a0da66fea1af2cc77b4c",
+          "dll_sha256": "df2c4b8e009d7f19ce0c2ca2eed59bc549f746d679b10f001255f492622f9974",
           "sites": [
             [
               9804669,
@@ -14843,7 +14843,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "98e87fc4dfe1320df7cc089f26309621fe9cb5fe5bd5861f70fb9c186fd6f98f",
+          "dll_sha256": "68c4c256ec3d76d707e820e11a3c657fea5c041aa8ba545bcd76cf19053e8e79",
           "sites": [
             [
               21020118,
@@ -14884,11 +14884,11 @@
           ]
         },
         "baja-buggy": {
-          "dll_sha256": "96c694fc5c64fba237f5c8b8ceae35e124c38db113d5051e66981de0e21b3ae5",
+          "dll_sha256": "eb8ee66a096736f95ae582a68d092198b4a7b3cf197e4f9766ffbf6e3d0202a3",
           "sites": []
         },
         "core-optimizations": {
-          "dll_sha256": "226f2f06dba75a97a84bbc6c1a6a7071345d0703458d27cd6e48fa8f2facb1b2",
+          "dll_sha256": "7a8edc6d4d6b0ad1e8aa96dcddec695c67a4e2feace7c987e9ef34f1f7fbc8c6",
           "sites": [
             [
               5145054,
@@ -15139,7 +15139,7 @@
           ]
         },
         "dlss": {
-          "dll_sha256": "1c8b6106381f31d4800153e65d40573f702e23da3007665f5e5cad4b3684e26d",
+          "dll_sha256": "ea6839cc6202edaf317aae913e9e6718b06e355a0e8a98cf3f93ccb1922c57d7",
           "sites": [
             [
               9748445,
@@ -15414,7 +15414,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "c17c3a0ffb35b8ace4fd906cab602d1bde115cb23d32b8d34e2a8479a6ae6e0f",
+          "dll_sha256": "8731e3abf1efd5c8263716eada7c0509a511fbe7bc8d36aed99d4c7899cde6e3",
           "sites": [
             [
               10018935,
@@ -15532,7 +15532,7 @@
           ]
         },
         "fsr": {
-          "dll_sha256": "647b69b4321d6aa66f7a8c5c76ac32177829c26a13a8fe14d7da8e02e3685e09",
+          "dll_sha256": "359b3d9c52df92ce6251866e5c7b81dd7494320378094537fca567119f24a4e2",
           "sites": [
             [
               9748445,
@@ -15920,7 +15920,7 @@
           ]
         },
         "ingame-control": {
-          "dll_sha256": "eeea8d095332537fda31162c2348c92bf055a12909be0088e26abd157bf5d99b",
+          "dll_sha256": "cabe633675512ba529cb2861f4a00eb4976b697ddac118d640d55c937eb0c777",
           "sites": [
             [
               9804669,
@@ -16050,7 +16050,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "176aaf8a556ff3466a1a2ce132e8b9064301248378e980b15953c315a335fece",
+          "dll_sha256": "68f27beb076fad9820c6b07fae8432172e55df1b8cb0f3566c011283c069c739",
           "sites": [
             [
               9344354,
@@ -16715,7 +16715,7 @@
           ]
         },
         "outlines": {
-          "dll_sha256": "4a21f9e185f504a5e3aaf84ba24a65edf5fd4d3bf9ade7c75c53f2a97a14978b",
+          "dll_sha256": "9fc64cb7dfe539e860f0152ffef47edf3df9a0b433667a21b55490f92081e763",
           "sites": [
             [
               13407682,
@@ -16744,7 +16744,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "23ce7ecae51039a495d77866033022836ca20d72fa9f8b0b2c4afe9e1a24cdd9",
+          "dll_sha256": "acd54ad3a1127b2ecfb7768244be504c1da363737bc4ce1500ae53d6519c1178",
           "sites": [
             [
               5145054,
@@ -17001,7 +17001,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "30169fad53576a31be83478cc77d256362e6bd6a07144561857be0652ba2dce3",
+          "dll_sha256": "a2819b4e1ba35b51602119837025dc8c1469b159e4bd4e826e60133639f60385",
           "sites": [
             [
               6112480,
@@ -17144,15 +17144,15 @@
           ]
         },
         "s70-skidsteer": {
-          "dll_sha256": "4378fd0c50ba89a0144058cfcc6a0bbcb269b828a154aae5e0187a9fb1d1394a",
+          "dll_sha256": "6d9ea334f84a3b1e463542af2a904e25ecef8310fc30b58a062d8b9d21da43c9",
           "sites": []
         },
         "tx240-trencher": {
-          "dll_sha256": "f1e27c708074cc8d8b4a55fcbca57213b9f2a1950903a8da778c307b3b181d2a",
+          "dll_sha256": "9b1fe1d1b14e498e0d97718cb62524dff59a9d7fef76503ba6475339f5ba91c4",
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "420872fb3afdab3f2b38d692c451f47ef84e1d36ad3189ee9ce347292bea90ae",
+          "dll_sha256": "0b86bc9d571ec331b425b3cb954785b085853a01d1256b09d5200bcb5fbc8cd9",
           "sites": [
             [
               5145054,
@@ -17469,7 +17469,7 @@
           ]
         },
         "vehicle-optimization": {
-          "dll_sha256": "7107312500703a6c2283a3aad0a0620047efa9f9a37e36d93d843eb2c5657c6e",
+          "dll_sha256": "7892fcc1b1d60814093592a0292b91281a48dcd368b6233b990f2d9577b5f8c3",
           "sites": [
             [
               9692138,
@@ -17754,7 +17754,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "1e605c49c84d7db939eca7f2dafe0714c17a7406e2e3a0da66fea1af2cc77b4c",
+          "dll_sha256": "df2c4b8e009d7f19ce0c2ca2eed59bc549f746d679b10f001255f492622f9974",
           "sites": [
             [
               8718761,
@@ -17801,7 +17801,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "98e87fc4dfe1320df7cc089f26309621fe9cb5fe5bd5861f70fb9c186fd6f98f",
+          "dll_sha256": "68c4c256ec3d76d707e820e11a3c657fea5c041aa8ba545bcd76cf19053e8e79",
           "sites": [
             [
               19392982,
@@ -17842,11 +17842,11 @@
           ]
         },
         "baja-buggy": {
-          "dll_sha256": "96c694fc5c64fba237f5c8b8ceae35e124c38db113d5051e66981de0e21b3ae5",
+          "dll_sha256": "eb8ee66a096736f95ae582a68d092198b4a7b3cf197e4f9766ffbf6e3d0202a3",
           "sites": []
         },
         "core-optimizations": {
-          "dll_sha256": "226f2f06dba75a97a84bbc6c1a6a7071345d0703458d27cd6e48fa8f2facb1b2",
+          "dll_sha256": "7a8edc6d4d6b0ad1e8aa96dcddec695c67a4e2feace7c987e9ef34f1f7fbc8c6",
           "sites": [
             [
               4304766,
@@ -18097,7 +18097,7 @@
           ]
         },
         "dlss": {
-          "dll_sha256": "1c8b6106381f31d4800153e65d40573f702e23da3007665f5e5cad4b3684e26d",
+          "dll_sha256": "ea6839cc6202edaf317aae913e9e6718b06e355a0e8a98cf3f93ccb1922c57d7",
           "sites": [
             [
               8668973,
@@ -18354,7 +18354,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "c17c3a0ffb35b8ace4fd906cab602d1bde115cb23d32b8d34e2a8479a6ae6e0f",
+          "dll_sha256": "8731e3abf1efd5c8263716eada7c0509a511fbe7bc8d36aed99d4c7899cde6e3",
           "sites": [
             [
               8820342,
@@ -18472,7 +18472,7 @@
           ]
         },
         "fsr": {
-          "dll_sha256": "647b69b4321d6aa66f7a8c5c76ac32177829c26a13a8fe14d7da8e02e3685e09",
+          "dll_sha256": "359b3d9c52df92ce6251866e5c7b81dd7494320378094537fca567119f24a4e2",
           "sites": [
             [
               8668973,
@@ -18842,7 +18842,7 @@
           ]
         },
         "ingame-control": {
-          "dll_sha256": "eeea8d095332537fda31162c2348c92bf055a12909be0088e26abd157bf5d99b",
+          "dll_sha256": "cabe633675512ba529cb2861f4a00eb4976b697ddac118d640d55c937eb0c777",
           "sites": [
             [
               8718761,
@@ -18972,7 +18972,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "176aaf8a556ff3466a1a2ce132e8b9064301248378e980b15953c315a335fece",
+          "dll_sha256": "68f27beb076fad9820c6b07fae8432172e55df1b8cb0f3566c011283c069c739",
           "sites": [
             [
               8293207,
@@ -19619,7 +19619,7 @@
           ]
         },
         "outlines": {
-          "dll_sha256": "4a21f9e185f504a5e3aaf84ba24a65edf5fd4d3bf9ade7c75c53f2a97a14978b",
+          "dll_sha256": "9fc64cb7dfe539e860f0152ffef47edf3df9a0b433667a21b55490f92081e763",
           "sites": [
             [
               12163138,
@@ -19648,7 +19648,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "23ce7ecae51039a495d77866033022836ca20d72fa9f8b0b2c4afe9e1a24cdd9",
+          "dll_sha256": "acd54ad3a1127b2ecfb7768244be504c1da363737bc4ce1500ae53d6519c1178",
           "sites": [
             [
               4304766,
@@ -19905,7 +19905,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "30169fad53576a31be83478cc77d256362e6bd6a07144561857be0652ba2dce3",
+          "dll_sha256": "a2819b4e1ba35b51602119837025dc8c1469b159e4bd4e826e60133639f60385",
           "sites": [
             [
               5196192,
@@ -20048,15 +20048,15 @@
           ]
         },
         "s70-skidsteer": {
-          "dll_sha256": "4378fd0c50ba89a0144058cfcc6a0bbcb269b828a154aae5e0187a9fb1d1394a",
+          "dll_sha256": "6d9ea334f84a3b1e463542af2a904e25ecef8310fc30b58a062d8b9d21da43c9",
           "sites": []
         },
         "tx240-trencher": {
-          "dll_sha256": "f1e27c708074cc8d8b4a55fcbca57213b9f2a1950903a8da778c307b3b181d2a",
+          "dll_sha256": "9b1fe1d1b14e498e0d97718cb62524dff59a9d7fef76503ba6475339f5ba91c4",
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "420872fb3afdab3f2b38d692c451f47ef84e1d36ad3189ee9ce347292bea90ae",
+          "dll_sha256": "0b86bc9d571ec331b425b3cb954785b085853a01d1256b09d5200bcb5fbc8cd9",
           "sites": [
             [
               4304766,
@@ -20373,7 +20373,7 @@
           ]
         },
         "vehicle-optimization": {
-          "dll_sha256": "7107312500703a6c2283a3aad0a0620047efa9f9a37e36d93d843eb2c5657c6e",
+          "dll_sha256": "7892fcc1b1d60814093592a0292b91281a48dcd368b6233b990f2d9577b5f8c3",
           "sites": [
             [
               8613162,
@@ -20658,7 +20658,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "1e605c49c84d7db939eca7f2dafe0714c17a7406e2e3a0da66fea1af2cc77b4c",
+          "dll_sha256": "df2c4b8e009d7f19ce0c2ca2eed59bc549f746d679b10f001255f492622f9974",
           "sites": [
             [
               9378013,
@@ -20705,7 +20705,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "98e87fc4dfe1320df7cc089f26309621fe9cb5fe5bd5861f70fb9c186fd6f98f",
+          "dll_sha256": "68c4c256ec3d76d707e820e11a3c657fea5c041aa8ba545bcd76cf19053e8e79",
           "sites": [
             [
               20135766,
@@ -20746,11 +20746,11 @@
           ]
         },
         "baja-buggy": {
-          "dll_sha256": "96c694fc5c64fba237f5c8b8ceae35e124c38db113d5051e66981de0e21b3ae5",
+          "dll_sha256": "eb8ee66a096736f95ae582a68d092198b4a7b3cf197e4f9766ffbf6e3d0202a3",
           "sites": []
         },
         "core-optimizations": {
-          "dll_sha256": "226f2f06dba75a97a84bbc6c1a6a7071345d0703458d27cd6e48fa8f2facb1b2",
+          "dll_sha256": "7a8edc6d4d6b0ad1e8aa96dcddec695c67a4e2feace7c987e9ef34f1f7fbc8c6",
           "sites": [
             [
               4823022,
@@ -21001,7 +21001,7 @@
           ]
         },
         "dlss": {
-          "dll_sha256": "1c8b6106381f31d4800153e65d40573f702e23da3007665f5e5cad4b3684e26d",
+          "dll_sha256": "ea6839cc6202edaf317aae913e9e6718b06e355a0e8a98cf3f93ccb1922c57d7",
           "sites": [
             [
               9327085,
@@ -21270,7 +21270,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "c17c3a0ffb35b8ace4fd906cab602d1bde115cb23d32b8d34e2a8479a6ae6e0f",
+          "dll_sha256": "8731e3abf1efd5c8263716eada7c0509a511fbe7bc8d36aed99d4c7899cde6e3",
           "sites": [
             [
               9509720,
@@ -21388,7 +21388,7 @@
           ]
         },
         "fsr": {
-          "dll_sha256": "647b69b4321d6aa66f7a8c5c76ac32177829c26a13a8fe14d7da8e02e3685e09",
+          "dll_sha256": "359b3d9c52df92ce6251866e5c7b81dd7494320378094537fca567119f24a4e2",
           "sites": [
             [
               9327085,
@@ -21770,7 +21770,7 @@
           ]
         },
         "ingame-control": {
-          "dll_sha256": "eeea8d095332537fda31162c2348c92bf055a12909be0088e26abd157bf5d99b",
+          "dll_sha256": "cabe633675512ba529cb2861f4a00eb4976b697ddac118d640d55c937eb0c777",
           "sites": [
             [
               9378013,
@@ -21900,7 +21900,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "176aaf8a556ff3466a1a2ce132e8b9064301248378e980b15953c315a335fece",
+          "dll_sha256": "68f27beb076fad9820c6b07fae8432172e55df1b8cb0f3566c011283c069c739",
           "sites": [
             [
               8939954,
@@ -22541,7 +22541,7 @@
           ]
         },
         "outlines": {
-          "dll_sha256": "4a21f9e185f504a5e3aaf84ba24a65edf5fd4d3bf9ade7c75c53f2a97a14978b",
+          "dll_sha256": "9fc64cb7dfe539e860f0152ffef47edf3df9a0b433667a21b55490f92081e763",
           "sites": [
             [
               12874050,
@@ -22570,7 +22570,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "23ce7ecae51039a495d77866033022836ca20d72fa9f8b0b2c4afe9e1a24cdd9",
+          "dll_sha256": "acd54ad3a1127b2ecfb7768244be504c1da363737bc4ce1500ae53d6519c1178",
           "sites": [
             [
               4823022,
@@ -22827,7 +22827,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "30169fad53576a31be83478cc77d256362e6bd6a07144561857be0652ba2dce3",
+          "dll_sha256": "a2819b4e1ba35b51602119837025dc8c1469b159e4bd4e826e60133639f60385",
           "sites": [
             [
               5776288,
@@ -22970,15 +22970,15 @@
           ]
         },
         "s70-skidsteer": {
-          "dll_sha256": "4378fd0c50ba89a0144058cfcc6a0bbcb269b828a154aae5e0187a9fb1d1394a",
+          "dll_sha256": "6d9ea334f84a3b1e463542af2a904e25ecef8310fc30b58a062d8b9d21da43c9",
           "sites": []
         },
         "tx240-trencher": {
-          "dll_sha256": "f1e27c708074cc8d8b4a55fcbca57213b9f2a1950903a8da778c307b3b181d2a",
+          "dll_sha256": "9b1fe1d1b14e498e0d97718cb62524dff59a9d7fef76503ba6475339f5ba91c4",
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "420872fb3afdab3f2b38d692c451f47ef84e1d36ad3189ee9ce347292bea90ae",
+          "dll_sha256": "0b86bc9d571ec331b425b3cb954785b085853a01d1256b09d5200bcb5fbc8cd9",
           "sites": [
             [
               4823022,
@@ -23295,7 +23295,7 @@
           ]
         },
         "vehicle-optimization": {
-          "dll_sha256": "7107312500703a6c2283a3aad0a0620047efa9f9a37e36d93d843eb2c5657c6e",
+          "dll_sha256": "7892fcc1b1d60814093592a0292b91281a48dcd368b6233b990f2d9577b5f8c3",
           "sites": [
             [
               9271274,
@@ -23580,7 +23580,7 @@
       },
       "mods": {
         "<host>": {
-          "dll_sha256": "1e605c49c84d7db939eca7f2dafe0714c17a7406e2e3a0da66fea1af2cc77b4c",
+          "dll_sha256": "df2c4b8e009d7f19ce0c2ca2eed59bc549f746d679b10f001255f492622f9974",
           "sites": [
             [
               9703837,
@@ -23627,7 +23627,7 @@
           ]
         },
         "asset-overlay": {
-          "dll_sha256": "98e87fc4dfe1320df7cc089f26309621fe9cb5fe5bd5861f70fb9c186fd6f98f",
+          "dll_sha256": "68c4c256ec3d76d707e820e11a3c657fea5c041aa8ba545bcd76cf19053e8e79",
           "sites": [
             [
               20793494,
@@ -23668,11 +23668,11 @@
           ]
         },
         "baja-buggy": {
-          "dll_sha256": "96c694fc5c64fba237f5c8b8ceae35e124c38db113d5051e66981de0e21b3ae5",
+          "dll_sha256": "eb8ee66a096736f95ae582a68d092198b4a7b3cf197e4f9766ffbf6e3d0202a3",
           "sites": []
         },
         "core-optimizations": {
-          "dll_sha256": "226f2f06dba75a97a84bbc6c1a6a7071345d0703458d27cd6e48fa8f2facb1b2",
+          "dll_sha256": "7a8edc6d4d6b0ad1e8aa96dcddec695c67a4e2feace7c987e9ef34f1f7fbc8c6",
           "sites": [
             [
               5051486,
@@ -23923,7 +23923,7 @@
           ]
         },
         "dlss": {
-          "dll_sha256": "1c8b6106381f31d4800153e65d40573f702e23da3007665f5e5cad4b3684e26d",
+          "dll_sha256": "ea6839cc6202edaf317aae913e9e6718b06e355a0e8a98cf3f93ccb1922c57d7",
           "sites": [
             [
               9651629,
@@ -24198,7 +24198,7 @@
           ]
         },
         "engine-sounds": {
-          "dll_sha256": "c17c3a0ffb35b8ace4fd906cab602d1bde115cb23d32b8d34e2a8479a6ae6e0f",
+          "dll_sha256": "8731e3abf1efd5c8263716eada7c0509a511fbe7bc8d36aed99d4c7899cde6e3",
           "sites": [
             [
               9917591,
@@ -24316,7 +24316,7 @@
           ]
         },
         "fsr": {
-          "dll_sha256": "647b69b4321d6aa66f7a8c5c76ac32177829c26a13a8fe14d7da8e02e3685e09",
+          "dll_sha256": "359b3d9c52df92ce6251866e5c7b81dd7494320378094537fca567119f24a4e2",
           "sites": [
             [
               9651629,
@@ -24704,7 +24704,7 @@
           ]
         },
         "ingame-control": {
-          "dll_sha256": "eeea8d095332537fda31162c2348c92bf055a12909be0088e26abd157bf5d99b",
+          "dll_sha256": "cabe633675512ba529cb2861f4a00eb4976b697ddac118d640d55c937eb0c777",
           "sites": [
             [
               9703837,
@@ -24834,7 +24834,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "176aaf8a556ff3466a1a2ce132e8b9064301248378e980b15953c315a335fece",
+          "dll_sha256": "68f27beb076fad9820c6b07fae8432172e55df1b8cb0f3566c011283c069c739",
           "sites": [
             [
               9247650,
@@ -25499,7 +25499,7 @@
           ]
         },
         "outlines": {
-          "dll_sha256": "4a21f9e185f504a5e3aaf84ba24a65edf5fd4d3bf9ade7c75c53f2a97a14978b",
+          "dll_sha256": "9fc64cb7dfe539e860f0152ffef47edf3df9a0b433667a21b55490f92081e763",
           "sites": [
             [
               13301186,
@@ -25528,7 +25528,7 @@
           ]
         },
         "qh400-helicopter": {
-          "dll_sha256": "23ce7ecae51039a495d77866033022836ca20d72fa9f8b0b2c4afe9e1a24cdd9",
+          "dll_sha256": "acd54ad3a1127b2ecfb7768244be504c1da363737bc4ce1500ae53d6519c1178",
           "sites": [
             [
               5051486,
@@ -25785,7 +25785,7 @@
           ]
         },
         "ridge10-glider": {
-          "dll_sha256": "30169fad53576a31be83478cc77d256362e6bd6a07144561857be0652ba2dce3",
+          "dll_sha256": "a2819b4e1ba35b51602119837025dc8c1469b159e4bd4e826e60133639f60385",
           "sites": [
             [
               6017440,
@@ -25928,15 +25928,15 @@
           ]
         },
         "s70-skidsteer": {
-          "dll_sha256": "4378fd0c50ba89a0144058cfcc6a0bbcb269b828a154aae5e0187a9fb1d1394a",
+          "dll_sha256": "6d9ea334f84a3b1e463542af2a904e25ecef8310fc30b58a062d8b9d21da43c9",
           "sites": []
         },
         "tx240-trencher": {
-          "dll_sha256": "f1e27c708074cc8d8b4a55fcbca57213b9f2a1950903a8da778c307b3b181d2a",
+          "dll_sha256": "9b1fe1d1b14e498e0d97718cb62524dff59a9d7fef76503ba6475339f5ba91c4",
           "sites": []
         },
         "vehicle-framework": {
-          "dll_sha256": "420872fb3afdab3f2b38d692c451f47ef84e1d36ad3189ee9ce347292bea90ae",
+          "dll_sha256": "0b86bc9d571ec331b425b3cb954785b085853a01d1256b09d5200bcb5fbc8cd9",
           "sites": [
             [
               5051486,
@@ -26253,7 +26253,7 @@
           ]
         },
         "vehicle-optimization": {
-          "dll_sha256": "7107312500703a6c2283a3aad0a0620047efa9f9a37e36d93d843eb2c5657c6e",
+          "dll_sha256": "7892fcc1b1d60814093592a0292b91281a48dcd368b6233b990f2d9577b5f8c3",
           "sites": [
             [
               9595434,
