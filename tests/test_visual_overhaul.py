@@ -91,7 +91,7 @@ class TestVisualOverhaul(unittest.TestCase):
         self.assertEqual(vo_meta["schema"], 2)
         self.assertEqual(vo_meta["id"], "visual-overhaul")
         self.assertEqual(vo_meta["name"], "Dirt Town Visual Overhaul")
-        self.assertEqual(vo_meta["version"], "1.0.4")
+        self.assertEqual(vo_meta["version"], "1.0.5")
         self.assertEqual(vo_meta["plugin"]["dll"], "visual_overhaul.dll")
         self.assertEqual(vo_meta["plugin"]["abi_version"], 1)
         self.assertEqual(vo_meta["plugin"]["priority"], 38)
