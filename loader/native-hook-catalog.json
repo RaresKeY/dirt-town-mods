@@ -17841,22 +17841,6 @@
             ]
           ]
         },
-        "baja-buggy": {
-          "dll_sha256": "a56cea30922776f1e2da8848110ebfc7eb894c8307271983360ad8d97d6f8d8a",
-          "sites": []
-        },
-        "core-optimizations": {
-          "dll_sha256": "456d2d9ae72a05248cc0e99eb41af692f20a33e6ed80dfc42e940e3dca3669f4",
-          "sites": []
-        },
-        "dlss": {
-          "dll_sha256": "036d7eedc68e42769106badbfc59ffc5384a632fe33db1ea402b37c2ff9bf56b",
-          "sites": []
-        },
-        "engine-sounds": {
-          "dll_sha256": "87be580f2f1b41c72aba3620188c333f8ad5a115cbafd3872bfa53e6cd9a6bc6",
-          "sites": []
-        },
         "flowing-water": {
           "dll_sha256": "b66fb959e5baf3efdff4bdb679c90f860e5da4378a4569dcd85a7c1303fd2cc7",
           "sites": [
@@ -17915,10 +17899,6 @@
               "dbde6d4a078557c4497b22c50d5653eada8465374f5ca557f11a4d4438ead2a8"
             ]
           ]
-        },
-        "fsr": {
-          "dll_sha256": "4c4a0c8920adbaf8450877d7ee284ccae92d3827d85790bb1c4f5fdf2563faeb",
-          "sites": []
         },
         "heavy-shaders": {
           "dll_sha256": "ef4ea49ae179546934026c1bc27c0644b5cc57d33bdbd98db0841fb236a3c984",
@@ -18163,10 +18143,6 @@
             ]
           ]
         },
-        "multiplayer-optimizations": {
-          "dll_sha256": "ad87044055a7e4f1e77ef3f852112083e386f1f0cf8ad51a4cd7553764398bf8",
-          "sites": []
-        },
         "outlines": {
           "dll_sha256": "fb6c6d3fdfc3adf4bcfd437a91cdc82f882000c6ae109cd3030557aa15ca7931",
           "sites": [
@@ -18195,30 +18171,6 @@
               "a282b8056241b1a37a50309a375b10086870996be321df135fac3c34c1fb9819"
             ]
           ]
-        },
-        "qh400-helicopter": {
-          "dll_sha256": "17bd168232694a2e93b151434d3dfb12ffb80d70984ded61ad53ad08c110df12",
-          "sites": []
-        },
-        "ridge10-glider": {
-          "dll_sha256": "32251057a3849902ebc42a2637d4bb53ebbf224b81321b431aa8b3a7fdd81bcf",
-          "sites": []
-        },
-        "s70-skidsteer": {
-          "dll_sha256": "e6dfcd1c5799a705e4c885fb223a4ced0e4f7ce7b29fc8c4965955ef073df7e8",
-          "sites": []
-        },
-        "tx240-trencher": {
-          "dll_sha256": "58073321fc9e3679d06ece740d84f08dc8d05cec0138485f519a177c500cddde",
-          "sites": []
-        },
-        "vehicle-framework": {
-          "dll_sha256": "ab8cca644f51ca95086298e99eed260ebc05f881c62bbaebfa0947472ad59917",
-          "sites": []
-        },
-        "vehicle-optimization": {
-          "dll_sha256": "a65e730b9d128b515224053b5c0670e93b0aee5d5ac8aac4efe10d890cf56b2f",
-          "sites": []
         },
         "visual-overhaul": {
           "dll_sha256": "93189829646c9aaf9bba71acedb110c72f1b1336229fd872d04741da4874fe7f",

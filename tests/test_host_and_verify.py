@@ -248,6 +248,13 @@ class TestHostAndVerify(unittest.TestCase):
                 os.environ.pop("SOURCE_DATE_EPOCH", None)
             else:
                 os.environ["SOURCE_DATE_EPOCH"] = old_env
+        self.assertEqual(pe_meta.parse_version_tuple("0.7.5-rc1"), (0, 7, 5, 0))
+        self.assertEqual(pe_meta.parse_version_tuple("0.7.5"), (0, 7, 5, 0))
+        self.assertLessEqual(
+            pe_meta.parse_version_tuple("0.7.5-rc1"),
+            pe_meta.parse_version_tuple("0.7.5"),
+        )
+        self.assertEqual(pe_meta.parse_version_tuple("0.7.5.1"), (0, 7, 5, 1))
         if shutil.which("llvm-rc"):
             with tempfile.TemporaryDirectory(prefix="dt-pe-meta-") as td:
                 args = pe_meta.pe_link_args_for_mod(ROOT / "mods/outlines", Path(td))
@@ -600,6 +607,86 @@ class TestHostAndVerify(unittest.TestCase):
             with self.assertRaises(SystemExit) as exited:
                 vpo.main(["--carry-forward-catalog", str(prior)])
             self.assertEqual(exited.exception.code, 2)
+
+    def test_partial_build_catalog_omits_unported_mods_and_reports_unverified(self):
+        import native_hooks
+        from tests.test_loader import make_synthetic_plugin_zip, make_synthetic_win64_dll
+
+        spec = importlib.util.spec_from_file_location(
+            "dt_verify_plugin_offsets_partial_test", ROOT / "scripts/verify_plugin_offsets.py",
+        )
+        assert spec and spec.loader
+        vpo = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = vpo
+        try:
+            spec.loader.exec_module(vpo)
+        finally:
+            sys.modules.pop(spec.name, None)
+
+        with tempfile.TemporaryDirectory(prefix="dt-partial-catalog-") as td:
+            root = Path(td)
+            game = root / "game"
+            kit = root / "kit"
+            data = root / "data"
+            loader_dir = root / "loader"
+            dist = root / "dist"
+            for d in (game, kit / "runtime", data, loader_dir, dist):
+                d.mkdir(parents=True)
+
+            exe = game / "dirttown.exe"
+            exe.write_bytes(b"partial-build-exe")
+            exe_sha = core.sha256_file(exe)
+            host_dll = kit / "runtime/version.dll"
+            host_dll.write_bytes(make_synthetic_win64_dll(core.OWN_HOST_SIGNATURE))
+            host_sha = core.sha256_file(host_dll)
+
+            ported_zip = root / "alpha.zip"
+            make_synthetic_plugin_zip(ported_zip, "alpha", "Alpha", "alpha.dll", exe_sha)
+            ported_pkg = core.import_mod_zip(ported_zip, data)
+            unported_zip = root / "beta.zip"
+            make_synthetic_plugin_zip(unported_zip, "beta", "Beta", "beta.dll", exe_sha)
+            unported_pkg = core.import_mod_zip(unported_zip, data)
+
+            fresh_dlls = {
+                "<host>": host_sha,
+                "alpha": core.sha256_file(ported_pkg.plugin_dll),
+                "beta": core.sha256_file(unported_pkg.plugin_dll),
+            }
+            op_host = vpo.HookOp("<host>", "host.cpp", "hook_call", 0x100, 5, expected_target=0x200, detail="title_site")
+            op_alpha = vpo.HookOp("alpha", "a.cpp", "hook_call", 0x300, 5, expected_target=0x400, detail="->0x400")
+            catalog_path = loader_dir / native_hooks.CATALOG_FILENAME
+
+            with (
+                mock.patch.object(vpo, "SHA_TO_BUILD", {exe_sha: "27999999"}),
+                mock.patch.object(vpo, "PARTIAL_PROFILES", {"27999999": frozenset({"alpha"})}),
+                mock.patch.object(vpo, "HELD_RELEASE_MOD_IDS", frozenset()),
+                mock.patch.object(vpo, "_verify_catalog_sources", return_value="deadbeef1234"),
+                mock.patch.object(vpo, "_release_file_sha256", return_value=exe_sha),
+                mock.patch.object(vpo, "_release_dlls", return_value=fresh_dlls),
+                mock.patch.object(vpo, "collect_plugin_ops", return_value=([op_alpha], {}, [])),
+                mock.patch.object(vpo, "host_hook_ops", return_value=[op_host]),
+                mock.patch.object(vpo, "verify_exe", return_value=0),
+            ):
+                vpo.write_hook_catalog(catalog_path, "v0.7.5-rc1", dist, [exe])
+
+            written = json.loads(catalog_path.read_text(encoding="utf-8"))
+            build_mods = written["builds"][exe_sha]["mods"]
+            self.assertEqual(set(build_mods), {"<host>", "alpha"})
+            self.assertNotIn("beta", build_mods)
+
+            report = native_hooks.inspect_native_hooks(game, [ported_pkg, unported_pkg], kit, loader_dir)
+            cov = {item.mod_id: item for item in report.coverage}
+            self.assertEqual(cov["<host>"].status, "audited")
+            self.assertEqual(cov["alpha"].status, "audited")
+            self.assertEqual(cov["alpha"].sites, 1)
+            self.assertEqual(cov["beta"].status, "unverified")
+            self.assertIn("No matching entry", cov["beta"].detail)
+
+            # Confirm shipped catalog omits unported plugins on partial build 27535554.
+            shipped = json.loads((ROOT / "loader" / native_hooks.CATALOG_FILENAME).read_text(encoding="utf-8"))
+            entry_27535554 = shipped["builds"][verify.STOCK_EXE_27535554_SHA256]
+            expected_partial = {"<host>", *(set(vpo.PARTIAL_PROFILES.get("27535554", vpo.AUDITED_MODS)) - vpo.HELD_RELEASE_MOD_IDS)}
+            self.assertEqual(set(entry_27535554["mods"]), expected_partial)
 
 
 if __name__ == "__main__":

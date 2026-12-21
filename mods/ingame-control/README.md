@@ -18,7 +18,7 @@
 
 ## Legacy Compatibility (Older Runtime Hosts)
 
-The standalone plugin (`ingame_control.dll`) works with Dirt Town Native Mod Loader runtime hosts that provide the ABI v1 mod-choice functions. It supports Staging builds `27535554`, `27489676`, `27427751`, `27397682`, `27314317`, `27290801`, and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`. On hosts with a built-in **MODS** menu, the standalone plugin is active when `mods_menu = false`.
+The standalone plugin (`ingame_control.dll`) works with Dirt Town Native Mod Loader runtime hosts that provide the ABI v1 mod-choice functions. It supports Public and Staging 3 build `27535554`, Staging builds `27489676`, `27427751`, `27397682`, `27314317`, `27290801`, and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`. On hosts with a built-in **MODS** menu, the standalone plugin is active when `mods_menu = false`.
 
 ### Legacy Features
 

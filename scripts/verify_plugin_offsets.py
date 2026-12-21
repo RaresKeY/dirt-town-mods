@@ -2267,6 +2267,13 @@ def _load_carry_forward_catalog(path: Path) -> dict[str, dict[str, object]]:
     return builds
 
 
+def _catalog_build_dlls(build_id: str, dlls: dict[str, str]) -> dict[str, str]:
+    if build_id not in PARTIAL_PROFILES:
+        return dict(sorted(dlls.items()))
+    allowed = {"<host>", *(set(PARTIAL_PROFILES[build_id]) - HELD_RELEASE_MOD_IDS)}
+    return {mod_id: digest for mod_id, digest in sorted(dlls.items()) if mod_id in allowed}
+
+
 def _collect_build_catalog_sites(
     build_id: str,
     dlls: dict[str, str],
@@ -2274,7 +2281,8 @@ def _collect_build_catalog_sites(
     ops, _, errors = collect_plugin_ops(build_id)
     if errors:
         raise ValueError(f"Native profile collection failed for {build_id}")
-    sites: dict[str, set[tuple[int, int, str, str | None]]] = {mod_id: set() for mod_id in dlls}
+    build_dlls = _catalog_build_dlls(build_id, dlls)
+    sites: dict[str, set[tuple[int, int, str, str | None]]] = {mod_id: set() for mod_id in build_dlls}
     for op in (*ops, *host_hook_ops(build_id)):
         if op.mod in HELD_RELEASE_MOD_IDS:
             continue
@@ -2282,7 +2290,7 @@ def _collect_build_catalog_sites(
             sites[op.mod].add((op.rva, op.length, op.kind, _hook_signature(op)))
     normalized_sites = {
         mod_id: [list(item) for item in sorted(sites[mod_id], key=lambda item: (*item[:3], item[3] or ""))]
-        for mod_id in sorted(dlls)
+        for mod_id in sorted(build_dlls)
     }
     return host_call_roles(build_id), normalized_sites
 
@@ -2315,25 +2323,26 @@ def write_hook_catalog(output: Path, release_tag: str, release_dist: Path, execu
     verified_count = 0
     carried_count = 0
     for digest, build_id in sorted(SHA_TO_BUILD.items()):
+        build_dlls = _catalog_build_dlls(build_id, dlls)
         if digest in pinned:
             if verify_exe(pinned[digest], forced_build=build_id) != 0:
                 raise ValueError(f"Stock executable verification failed for {build_id}")
-            roles, normalized_sites = _collect_build_catalog_sites(build_id, dlls)
+            roles, normalized_sites = _collect_build_catalog_sites(build_id, build_dlls)
             verified_count += 1
         else:
             assert prior_builds is not None
             prior_entry = prior_builds.get(digest)
             if prior_entry is None or prior_entry.get("build_id") != build_id:
                 raise ValueError(f"Missing prior catalog entry for build {build_id} ({digest})")
-            roles, normalized_sites = _collect_build_catalog_sites(build_id, dlls)
+            roles, normalized_sites = _collect_build_catalog_sites(build_id, build_dlls)
             prior_roles = prior_entry.get("host_call_roles")
             if (not isinstance(prior_roles, dict)
                     or json.dumps(prior_roles, sort_keys=True) != json.dumps(roles, sort_keys=True)):
                 raise ValueError(f"Prior catalog host_call_roles mismatch for build {build_id}")
             prior_mods = prior_entry.get("mods")
-            if not isinstance(prior_mods, dict) or set(prior_mods) != set(dlls):
+            if not isinstance(prior_mods, dict) or set(prior_mods) != set(build_dlls):
                 raise ValueError(f"Prior catalog mod set mismatch for build {build_id}")
-            for mod_id in sorted(dlls):
+            for mod_id in sorted(build_dlls):
                 prior_mod = prior_mods[mod_id]
                 if not isinstance(prior_mod, dict):
                     raise ValueError(f"Prior catalog mod entry malformed for {mod_id} on build {build_id}")
@@ -2351,7 +2360,7 @@ def write_hook_catalog(output: Path, release_tag: str, release_dist: Path, execu
                     "dll_sha256": dll,
                     "sites": normalized_sites[mod_id],
                 }
-                for mod_id, dll in sorted(dlls.items())
+                for mod_id, dll in sorted(build_dlls.items())
             },
         }
 

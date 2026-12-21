@@ -36,8 +36,9 @@ def resolve_pe_timestamp(default: int = DEFAULT_RELEASE_TIMESTAMP) -> int:
 
 
 def parse_version_tuple(version: str) -> tuple[int, int, int, int]:
-    """Parse a semantic version string into a 4-part uint16 Windows version tuple."""
-    nums = [min(int(part, 10), 65535) for part in re.findall(r"\d+", version or "")[:4]]
+    """Parse the pre-hyphen numeric core into a 4-part uint16 Windows version tuple."""
+    core = (version or "").split("-", 1)[0]
+    nums = [min(int(part, 10), 65535) for part in re.findall(r"\d+", core)[:4]]
     while len(nums) < 4:
         nums.append(0)
     return (nums[0], nums[1], nums[2], nums[3])
