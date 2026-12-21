@@ -1,5 +1,7 @@
 # Dirt Town Mods — Specs Index
 
+Public and Staging 3 [27535554](../loader/stock-files-27535554.sha256) share game commit `8bc760ee0dcf` and 139 stock files. The verified native profiles cover Asset Overlay, Flowing Water, Outlines, Visual Overhaul, standalone Materials and Heavy Shaders, and the legacy In-Game Control menu. Other plugins retain their earlier build restrictions.
+
 Committed project specifications for `dirt-town-mods` targeting **Dirt Town** Steam App `5275590`. Staging 3 `27489676`, `27427751` and `27397682` and Public `27366926` support all 17 bundled plugins and the two standalone graphics alternatives. Resolution Picker remains excluded from distribution. Earlier supported builds include Staging `27314317`, `27290801` and `27267753`, Public `27184849`, and Legacy `27140130`.
 
 | Spec | Owning Sources | Read When |

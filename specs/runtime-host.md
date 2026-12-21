@@ -2,10 +2,12 @@
 
 ## Status & Scope
 
-- **Version**: `0.7.4`
+- **Version**: `0.7.5-rc1`
+- Public and Staging 3 [27535554](../loader/stock-files-27535554.sha256) share game commit `8bc760ee0dcf` and 139 stock files. The verified native profiles cover Asset Overlay, Flowing Water, Outlines, Visual Overhaul, standalone Materials and Heavy Shaders, and the legacy In-Game Control menu. Other plugins retain their earlier build restrictions.
 - Staging 3 [27489676](../loader/stock-files-27489676.sha256) uses game commit `6b14b4017d86`. Full verification checks 139 files. The runtime and all 20 native plugin builders have build-specific profiles and standard Win64 PE metadata.
 - Staging 3 [27427751](../loader/stock-files-27427751.sha256) uses game commit `a6b08be93651`. Full verification checks 139 files. The runtime and all 19 downloadable native plugins (17 bundled + 2 standalone graphics alternatives) have build-specific profiles.
 - Staging 3 [27397682](../loader/stock-files-27397682.sha256) uses game commit `2d4db417ddf2`. Full verification checks 139 files. The runtime and all 17 bundled native plugins have build-specific profiles.
+- On 27535554 the graphics hook checks RBX and reads the row height through the pointer at caller stack offset `0x188`.
 - Builds 27489676, 27427751, 27397682, and 27366926 pass the Graphics settings pointer in RBX at the tail call. The runtime validates the register before installing a graphics row.
 - Public [27366926](../loader/stock-files-27366926.sha256) uses game commit `25c710534b58`. The loader verifies 139 stock files. The runtime and all 17 bundled native plugins have build-specific profiles. (`DT_HOST_API_VERSION = 1`)
 - **Owning sources**: [sdk/dt_mod_api.h](../sdk/dt_mod_api.h), [host/host_core.h](../host/host_core.h), [host/host_mods_menu.h](../host/host_mods_menu.h), [host/host.cpp](../host/host.cpp), [host/version_proxy.S](../host/version_proxy.S), [host/sha256.h](../host/sha256.h), [host/version.def](../host/version.def), [host/kernel32.def](../host/kernel32.def), [host/build.py](../host/build.py), [host/tests/test_host_core.cpp](../host/tests/test_host_core.cpp).

@@ -257,6 +257,19 @@ class TestHostAndVerify(unittest.TestCase):
                 self.assertFalse(any("cetcompat" in a.lower() for a in args))
                 self.assertTrue(Path(args[-1]).is_file())
 
+    def test_staging3_27535554_manifest_registered(self):
+        self.assertEqual(verify.PUBLIC_BUILD_27535554, "27535554")
+        self.assertEqual(
+            verify.KNOWN_STOCK_BUILDS[verify.STOCK_EXE_27535554_SHA256],
+            ("27535554", "stock-files-27535554.sha256"),
+        )
+        self.assertEqual(verify.format_build_label("27535554"), "Public / Staging3 27535554")
+        manifest = core.load_stock_manifest(ROOT / "loader", "stock-files-27535554.sha256")
+        self.assertEqual(len(manifest), 139)
+        self.assertEqual(manifest["dirttown.exe"], verify.STOCK_EXE_27535554_SHA256)
+        self.assertIn(verify.STOCK_EXE_27535554_SHA256, core._EXPANDED_AVATAR_EXES)
+        self.assertEqual(core._GAME_COMMITS.get(verify.STOCK_EXE_27535554_SHA256), "8bc760ee0dcf")
+
     def test_staging3_27489676_manifest_registered(self):
         self.assertEqual(verify.STAGING_BUILD_27489676, "27489676")
         self.assertEqual(

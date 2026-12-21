@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from release_policy import HELD_RELEASE_MOD_IDS
 
 BUILD_SHAS: dict[str, str] = {
+    "27535554": "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c",
     "27489676": "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970",
     "27427751": "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24",
     "27397682": "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef",
@@ -49,7 +50,20 @@ BUILD_SHAS: dict[str, str] = {
 }
 SHA_TO_BUILD: dict[str, str] = {v: k for k, v in BUILD_SHAS.items()}
 
-WORKSHOP_BUILDS = frozenset({"27489676", "27427751", "27397682", "27366926"})
+# Only these plugins have native profiles on the first 27535554 release.
+PARTIAL_PROFILES = {
+    "27535554": frozenset({
+        "asset-overlay", "flowing-water", "materials", "heavy-shaders",
+        "visual-overhaul", "outlines", "ingame-control",
+    }),
+}
+
+
+def audited_mods(build_id: str) -> tuple[str, ...]:
+    return tuple(mod for mod in AUDITED_MODS if mod in PARTIAL_PROFILES.get(build_id, AUDITED_MODS))
+
+
+WORKSHOP_BUILDS = frozenset({"27535554", "27489676", "27427751", "27397682", "27366926"})
 SLOT_PATCH_BUILDS = {
     "patch_staging_slot_bytes": frozenset({"27314317", "27290801", "27267753"}),
     "patch_v02_slot_bytes": WORKSHOP_BUILDS,
@@ -74,6 +88,7 @@ VOLUME_SLIDERS = {
     "27140130": 0x1266D60,
 }
 POST_CHAIN_STARTS = {
+    "27535554": 0xCA4230,
     "27489676": 0xCC9530,
     "27427751": 0xCBEE70,
     "27397682": 0xCAF530,
@@ -157,6 +172,7 @@ HOST_MAX_POST_INIT = 256
 HOST_MAX_TX_WRITES_PER_PLUGIN = 256
 
 HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
+    "27535554": (0x13391A7, 0x137C210),
     "27489676": (0x1398007, 0x13DCA50),
     "27427751": (0x13823C7, 0x13C6E10),
     "27397682": (0x1368947, 0x13A5810),
@@ -169,6 +185,14 @@ HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
 }
 
 HOST_MOD_SETTINGS_HOOKS: dict[str, tuple[tuple[str, int, int], ...]] = {
+    "27535554": (
+        ("render_site_0", 0x945B9E, 0x187C9B0),
+        ("render_site_1", 0x9750D6, 0x187C9B0),
+        ("render_site_2", 0x9DCDA1, 0x187C9B0),
+        ("render_site_3", 0x9F4100, 0x187C9B0),
+        ("title_site", 0x12E78E6, 0x18493C0),
+        ("pause_end_card_site", 0x12B5A91, 0x1379A20),
+    ),
     "27489676": (
         ("render_site_0", 0x959B7D, 0x18DC830),
         ("render_site_1", 0x98F226, 0x18DC830),
@@ -486,7 +510,7 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
     all_profiles: dict[str, dict[str, object]] = {}
     parse_errors: list[str] = []
 
-    for mod in AUDITED_MODS:
+    for mod in audited_mods(build_id):
         mod_scalars: dict[str, int] = {}
         for hp in sorted((ROOT / "mods" / mod / "src").glob("*.h")):
             clean = _strip_comments(hp.read_text(encoding="utf-8", errors="ignore"))
@@ -893,13 +917,6 @@ def verify_disassembly_struct_contracts(
     errors: list[str] = []
     passed: list[str] = []
 
-    cpu = profiles[f"kCpuSim{build_id}"]
-    terr = profiles[f"kMpTerrain{build_id}"]
-    cap = profiles[f"kMpCap{build_id}"]
-    ghost = profiles[f"kMpGhost{build_id}"]
-    chain = profiles[f"kMpChainNet{build_id}"]
-    gpu = profiles[f"kGrainGpu{build_id}"]
-
     def expect_dis(label: str, rva: int, length: int, checks: list[tuple[str, str]]) -> None:
         text = dis(rva, length)
         missing = [desc for desc, pat in checks if not re.search(pat, text, re.I)]
@@ -907,6 +924,76 @@ def verify_disassembly_struct_contracts(
             errors.append(f"DISASM CONTRACT FAIL {label} @ 0x{rva:X}: missing {missing}")
         else:
             passed.append(label)
+
+    # 11b. Outlines Renderer offsets (is_mirror_pass, lit_tex, nd_tex, outlined_tex, point_sampler)
+    out_prof = profiles.get(f"outlines:kBuild{build_id}")
+    if out_prof:
+        om = int(out_prof["off_is_mirror_pass"])  # type: ignore[arg-type]
+        ol = int(out_prof["off_lit_tex"])  # type: ignore[arg-type]
+        ond = int(out_prof["off_nd_tex"])  # type: ignore[arg-type]
+        oo = int(out_prof["off_outlined_tex"])  # type: ignore[arg-type]
+        op = int(out_prof["off_point_sampler"])  # type: ignore[arg-type]
+        expect_dis(
+            f"runFullscreenPass is_mirror_pass=+0x{om:X} render_w/h=+0x140/+0x144",
+            int(out_prof["outline_call_target"]),  # type: ignore[arg-type]
+            0x260,
+            [
+                ("render_w +0x140", r"0x140\("),
+                ("render_h +0x144", r"0x144\("),
+                (f"is_mirror_pass +0x{om:x}", rf"0x{om:x}\("),
+            ],
+        )
+        post_chain_start = POST_CHAIN_STARTS[build_id]
+        expect_dis(
+            f"PostChain lit=+0x{ol:X} nd=+0x{ond:X} outlined=+0x{oo:X} pt_smp=+0x{op:X}",
+            post_chain_start,
+            0xB0,
+            [
+                (f"lit_tex +0x{ol:x}", rf"0x{ol:x}\("),
+                (f"nd_tex +0x{ond:x}", rf"0x{ond:x}\("),
+                (f"outlined_tex +0x{oo:x}", rf"0x{oo:x}\("),
+                (f"point_sampler +0x{op:x}", rf"0x{op:x}\("),
+            ],
+        )
+
+    renderer_checks = {
+        "27535554": (0xCB4860, 0xCB46FA, 0xC9BDDD),
+        "27489676": (0xCDE5C6, 0xCDE451, 0xCC0B9D),
+        "27427751": (0xCD3EF9, 0xCD3D9B, 0xCB64DD),
+        "27397682": (0xCC45B9, 0xCC445B, 0xCA6B9D),
+        "27366926": (0xC5C261, 0xC5C0FA, 0xC3E71D),
+        "27314317": (0xC00721, 0xC005BA, 0xBE2BDD),
+    }
+    if build_id in renderer_checks:
+        grass, terrain, clod_distance = renderer_checks[build_id]
+        for mod in ("materials", "heavy-shaders", "visual-overhaul"):
+            profile = profiles[f"{mod}:kBuild{build_id}"]
+            delta = int(profile["renderer_look_delta"])  # type: ignore[arg-type]
+            clods = int(profile["off_renderer_clods_reach"])  # type: ignore[arg-type]
+            expect_dis(
+                f"{mod} grass near and radius", grass, 0x24,
+                [(name, rf"0x{base + delta:x}\(") for name, base in
+                 (("quality", 0x870), ("near", 0x598), ("radius", 0x5B8))],
+            )
+            expect_dis(f"{mod} terrain LOD", terrain, 0x34,
+                       [("LOD scale", rf"0x{0x780 + delta:x}\(")])
+            expect_dis(f"{mod} clod distance", clod_distance, 0x50,
+                       [("clods", rf"0x{clods:x}\(")])
+
+    if build_id == "27535554":
+        expect_dis("Graphics settings and row height pointer", 0x13391A4, 0x46, [
+            ("settings register", r"movl\s+%eax,\s*0x2c\(%rbx\)"),
+            ("height pointer", r"movq\s+0x188\(%rsp\),\s*%rax"),
+            ("height load", r"vinsertps\s+\$0x10,\s*\(%rax\)"),
+        ])
+        return errors, [f"Verified {len(passed)} disassembly struct contracts"]
+
+    cpu = profiles[f"kCpuSim{build_id}"]
+    terr = profiles[f"kMpTerrain{build_id}"]
+    cap = profiles[f"kMpCap{build_id}"]
+    ghost = profiles[f"kMpGhost{build_id}"]
+    chain = profiles[f"kMpChainNet{build_id}"]
+    gpu = profiles[f"kGrainGpu{build_id}"]
 
     # 1. Ground::terrain_revision offset inside Ground::flushBlock (caught 0x928 -> 0x940 drift!)
     rev_off = int(cpu["off_ground_terrain_revision"])  # type: ignore[arg-type]
@@ -1054,37 +1141,6 @@ def verify_disassembly_struct_contracts(
                     ("write volume vmovss", rf"vmovss\s+%xmm\d+,\s*0x{vol_off:x}\("),
                 ],
             )
-
-    # 11b. Outlines Renderer offsets (is_mirror_pass, lit_tex, nd_tex, outlined_tex, point_sampler)
-    out_prof = profiles.get(f"outlines:kBuild{build_id}")
-    if out_prof:
-        om = int(out_prof["off_is_mirror_pass"])  # type: ignore[arg-type]
-        ol = int(out_prof["off_lit_tex"])  # type: ignore[arg-type]
-        ond = int(out_prof["off_nd_tex"])  # type: ignore[arg-type]
-        oo = int(out_prof["off_outlined_tex"])  # type: ignore[arg-type]
-        op = int(out_prof["off_point_sampler"])  # type: ignore[arg-type]
-        expect_dis(
-            f"runFullscreenPass is_mirror_pass=+0x{om:X} render_w/h=+0x140/+0x144",
-            int(out_prof["outline_call_target"]),  # type: ignore[arg-type]
-            0x260,
-            [
-                ("render_w +0x140", r"0x140\("),
-                ("render_h +0x144", r"0x144\("),
-                (f"is_mirror_pass +0x{om:x}", rf"0x{om:x}\("),
-            ],
-        )
-        post_chain_start = POST_CHAIN_STARTS[build_id]
-        expect_dis(
-            f"PostChain lit=+0x{ol:X} nd=+0x{ond:X} outlined=+0x{oo:X} pt_smp=+0x{op:X}",
-            post_chain_start,
-            0xB0,
-            [
-                (f"lit_tex +0x{ol:x}", rf"0x{ol:x}\("),
-                (f"nd_tex +0x{ond:x}", rf"0x{ond:x}\("),
-                (f"outlined_tex +0x{oo:x}", rf"0x{oo:x}\("),
-                (f"point_sampler +0x{op:x}", rf"0x{op:x}\("),
-            ],
-        )
 
     # 12..19. Vehicle Framework & Engine Sounds binary struct, .refptr indirection, & return-ABI contracts
     vf_prof = profiles.get(f"vehicle-framework:kBuild{build_id}")
@@ -1260,29 +1316,6 @@ def verify_disassembly_struct_contracts(
                 ("DrawRec::type +0x6c", r"0x6c\("),
             ],
         )
-
-    renderer_checks = {
-        "27489676": (0xCDE5C6, 0xCDE451, 0xCC0B9D),
-        "27427751": (0xCD3EF9, 0xCD3D9B, 0xCB64DD),
-        "27397682": (0xCC45B9, 0xCC445B, 0xCA6B9D),
-        "27366926": (0xC5C261, 0xC5C0FA, 0xC3E71D),
-        "27314317": (0xC00721, 0xC005BA, 0xBE2BDD),
-    }
-    if build_id in renderer_checks:
-        grass, terrain, clod_distance = renderer_checks[build_id]
-        for mod in ("materials", "heavy-shaders", "visual-overhaul"):
-            profile = profiles[f"{mod}:kBuild{build_id}"]
-            delta = int(profile["renderer_look_delta"])  # type: ignore[arg-type]
-            clods = int(profile["off_renderer_clods_reach"])  # type: ignore[arg-type]
-            expect_dis(
-                f"{mod} grass near and radius", grass, 0x24,
-                [(name, rf"0x{base + delta:x}\(") for name, base in
-                 (("quality", 0x870), ("near", 0x598), ("radius", 0x5B8))],
-            )
-            expect_dis(f"{mod} terrain LOD", terrain, 0x34,
-                       [("LOD scale", rf"0x{0x780 + delta:x}\(")])
-            expect_dis(f"{mod} clod distance", clod_distance, 0x50,
-                       [("clods", rf"0x{clods:x}\(")])
 
     # 21. Rideable mods stock World::step fixed-tick & live engine render_interp_alpha contracts
     r10_prof = profiles.get(f"ridge10-glider:kBuild{build_id}")
@@ -1883,13 +1916,13 @@ def verify_exe(exe_path: Path, forced_build: str | None = None, allow_partial_sh
     errors.extend(dis_errs)
 
     print(
-        f"  mods={len(AUDITED_MODS)} ops={len(ops)} | {' '.join(stack_summaries)} | {'; '.join(dis_notes)}"
+        f"  mods={len(audited_mods(build_id))} ops={len(ops)} | {' '.join(stack_summaries)} | {'; '.join(dis_notes)}"
     )
     if errors:
         for e in errors:
             print(f"  [ERR] {e}")
         return 1
-    print(f"  [PASS] Build {build_id}: verified plugins={len(AUDITED_MODS)} — 0 byte/target/thunk mismatches, 0 illegal overlaps, 0 applicable contract failures.")
+    print(f"  [PASS] Build {build_id}: verified plugins={len(audited_mods(build_id))} — 0 byte/target/thunk mismatches, 0 illegal overlaps, 0 applicable contract failures.")
     return 0
 
 
@@ -1903,8 +1936,9 @@ def run_self_test() -> int:
             s_errs, _ = check_stack_overlaps_and_budget(ops, sname, smods, build_id=build_id)
             errs.extend(s_errs)
         errs.extend(check_other_plugin_collisions(ops))
-        if len(ops) < 200:
-            errs.append(f"Expected >= 200 ops across all {len(AUDITED_MODS)} plugins for build {build_id}, got {len(ops)}")
+        minimum = 70 if build_id == "27535554" else 200
+        if len(ops) < minimum:
+            errs.append(f"Expected >= {minimum} ops across all {len(audited_mods(build_id))} plugins for build {build_id}, got {len(ops)}")
         expected_profiles = {
             f"kOverlay{build_id}",
             f"kGrainGpu{build_id}",
@@ -1929,6 +1963,18 @@ def run_self_test() -> int:
             f"vehicle-optimization:kBuild{build_id}",
             f"ridge10-glider:kBuild{build_id}",
         }
+        if build_id in PARTIAL_PROFILES:
+            enabled = PARTIAL_PROFILES[build_id]
+            expected_profiles = {
+                f"kOverlay{build_id}" if mod == "asset-overlay" else f"{mod}:kBuild{build_id}"
+                for mod in enabled
+            }
+            if {op.mod for op in ops} != enabled:
+                errs.append(f"Unexpected plugin coverage for {build_id}")
+            for mod in AUDITED_MODS:
+                meta = json.loads((ROOT / "mods" / mod / "mod.json").read_text(encoding="utf-8"))
+                if (build_id in meta["supported_steam_builds"]) != (mod in enabled):
+                    errs.append(f"Manifest and audited support disagree for {mod} on {build_id}")
         missing = sorted(expected_profiles - set(profiles.keys()))
         if missing:
             errs.append(f"Missing profiles for {build_id}: {missing}")
@@ -2013,7 +2059,7 @@ def run_self_test() -> int:
                 print(f"  {e}")
             rc = 1
         else:
-            print(f"[PASS] self-test build {build_id}: {len(ops)} ops across {len(AUDITED_MODS)} plugins parsed, 0 illegal overlaps.")
+            print(f"[PASS] self-test build {build_id}: {len(ops)} ops across {len(audited_mods(build_id))} plugins parsed, 0 illegal overlaps.")
     return rc
 
 

@@ -17,9 +17,9 @@ import subprocess
 
 DEFAULT_COMPANY_NAME = "Small Loop Works"
 DEFAULT_PRODUCT_NAME = "Dirt Town Universal Mod Loader"
-DEFAULT_PRODUCT_VERSION = "0.7.4"
-# Pinned deterministic release epoch for v0.7.4 (2026-12-19T12:00:00Z).
-DEFAULT_RELEASE_TIMESTAMP = 1797681600
+DEFAULT_PRODUCT_VERSION = "0.7.5-rc1"
+# Pinned deterministic release epoch for v0.7.5-rc1 (2026-12-21T08:00:00Z).
+DEFAULT_RELEASE_TIMESTAMP = 1797840000
 
 
 def resolve_pe_timestamp(default: int = DEFAULT_RELEASE_TIMESTAMP) -> int:

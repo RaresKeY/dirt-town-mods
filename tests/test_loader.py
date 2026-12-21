@@ -685,6 +685,8 @@ class TestLoader(unittest.TestCase):
 
     def test_workshop_stock_manifests(self):
         for build, branch, exe, pack in (
+            ("27535554", "public", core.STOCK_EXE_27535554_SHA256,
+             "3827dc4bd9906fdae0b8ac4317e82b9d4ef337016a0ad54e84db0d22aead9cb4"),
             ("27489676", "staging3", core.STOCK_EXE_27489676_SHA256,
              "63175137156f9b8da5f981251d6ab10bf6a5104baec3d94c67a52550e20d2704"),
             ("27427751", "staging3", core.STOCK_EXE_27427751_SHA256,
@@ -708,8 +710,14 @@ class TestLoader(unittest.TestCase):
             with self.subTest(mod=manifest["id"]):
                 builds = manifest["supported_steam_builds"]
                 hashes = manifest["supported_exe_sha256"]
-                self.assertEqual(len(builds), len(expected))
-                self.assertEqual(dict(zip(builds, hashes, strict=True)), expected)
+                supported = expected.copy()
+                if manifest["id"] not in {
+                    "asset-overlay", "flowing-water", "materials", "heavy-shaders",
+                    "visual-overhaul", "outlines", "ingame-control",
+                }:
+                    del supported["27535554"]
+                self.assertEqual(len(builds), len(supported))
+                self.assertEqual(dict(zip(builds, hashes, strict=True)), supported)
 
     def test_multi_build_and_allow_unknown_build_support(self):
         exe_new = b"SYNTH_NEW_BUILD_EXE_" + bytes(range(64))

@@ -1,7 +1,7 @@
 /* Dirt Town Visual Overhaul — Unified Runtime Plugin (visual_overhaul.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 38).
- * Supports Steam App 5275590 Builds 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Multi-lane shader composer routing shaders/ (Heavy PBR + GeoVert8), shaders_clean/
@@ -119,6 +119,7 @@ using namespace dt_vo;
 #endif
 
 constexpr char kTag[] = "visual-overhaul";
+constexpr char kBuild27535554Sha[] = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
@@ -457,6 +458,18 @@ struct VisualBuildTable {
     uint32_t ui_selectable;
     uint32_t ui_default_focus;
     uint32_t renderer_look_delta;
+};
+
+constexpr VisualBuildTable kBuild27535554 = {
+    0xC7BBE0u, 0xD9FE0, 0x234FA0u, 0x68u,
+    0xB83820u, 0x28u, 0x93Cu,
+    0xCAAA89u, 0xCAAAB6u, 0x13C76A0u,
+    0x13C92F7u, 0x13C942Du, 0x13C89A0u,
+    0xCBAA98u, 0xCA4230u,
+    {0x945B9Eu, 0x9750D6u, 0x9DCDA1u, 0x9F4100u}, 0x187C9B0u,
+    0x13BE2D0u, 0x1849490u, 0x18494B0u, 0x1849FF0u, 0x133C440u,
+    0x1849730u, 0x18DB020u, 0x18DB680u, 0x18EA510u, 0x184A960u,
+    0x8u,
 };
 
 constexpr VisualBuildTable kBuild27489676 = {
@@ -4222,7 +4235,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const VisualBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27535554Sha)) {
+        tbl = &kBuild27535554;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
         tbl = &kBuild27489676;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
         tbl = &kBuild27427751;

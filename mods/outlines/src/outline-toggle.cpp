@@ -223,6 +223,7 @@ using DestroyDeviceFn = void (WIN_ABI *)(void* device);
 
 constexpr char kTag[] = "outlines";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
+constexpr char kBuild27535554Sha[] = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
@@ -272,6 +273,16 @@ constexpr OutlineBuildTable kBuild27366926 = {
     0x134F5A0u, 0x134F6B0u,
     0x615E0, 0x144E80u,
     0xB78u, 0xB88u, 0xB98u, 0xBA0u, 0xBA8u, 0xBE8u,
+};
+
+constexpr OutlineBuildTable kBuild27535554 = {
+    0x7FF580u, 0x13BE2D0u, 0x1849490u, 0x18494B0u, 0x1849FF0u, 0x133C440u,
+    0x1849730u, 0x18DB020u, 0x18DB680u, 0x18EA510u, 0x184A960u,
+    0x1D1B258u, 0x1D1C3F8u, 0x1D1B5D0u, 0x1D1BF60u,
+    0xCA42C2u, 0xCA43F6u, 0xCA4E28u, 0xCA3F60u,
+    0x13CC220u, 0x13CC330u,
+    0xD9FE0, 0x234FA0u,
+    0xB80u, 0xB90u, 0xBA0u, 0xBA8u, 0xBB0u, 0xBF0u,
 };
 
 constexpr OutlineBuildTable kBuild27489676 = {
@@ -1023,7 +1034,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
     const OutlineBuildTable* tbl = nullptr;
     const bool has_sha = api->exe_sha256 && *api->exe_sha256;
-    if (has_sha && str_eq(api->exe_sha256, kBuild27489676Sha)) {
+    if (has_sha && str_eq(api->exe_sha256, kBuild27535554Sha)) {
+        tbl = &kBuild27535554;
+    } else if (has_sha && str_eq(api->exe_sha256, kBuild27489676Sha)) {
         tbl = &kBuild27489676;
     } else if (has_sha && str_eq(api->exe_sha256, kBuild27427751Sha)) {
         tbl = &kBuild27427751;
@@ -1044,7 +1057,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping");
+        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
