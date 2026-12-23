@@ -13,6 +13,7 @@
 
 extern "C" {
 void* dt_ptr_dt_gen2_stock_aligned_delete = nullptr;
+uint8_t dt_gen2_vec_size_abi = 0u;
 
 static size_t g_alloc_count = 0;
 static size_t g_free_count = 0;
@@ -576,6 +577,69 @@ void test_gen2_node_contact_sort() {
     }
 }
 
+void test_gen2_vec_size_abi() {
+    // Build 27601761 stores RawVec<T> as {data, size, cap} where size/cap are element counts.
+    struct ScopedAbi {
+        uint8_t prev;
+        explicit ScopedAbi(uint8_t v) : prev(dt_gen2_vec_size_abi) { dt_gen2_vec_size_abi = v; }
+        ~ScopedAbi() { dt_gen2_vec_size_abi = prev; }
+    } scoped(1u);
+
+    constexpr size_t n = 4u;
+    std::vector<Mat4d> diag(n), upper(n - 1u);
+    std::vector<Vec4d> rhs(n);
+    for (size_t i = 0; i < n; ++i) {
+        std::memset(&diag[i], 0, sizeof(Mat4d));
+        diag[i].m[0] = 5.0; diag[i].m[5] = 6.0; diag[i].m[10] = 7.0; diag[i].m[15] = -2.0;
+        rhs[i] = {{1.0 + static_cast<double>(i), -0.5, 2.0, -3.0}};
+    }
+    for (size_t i = 0; i + 1u < n; ++i) {
+        std::memset(&upper[i], 0, sizeof(Mat4d));
+        upper[i].m[0] = -0.25; upper[i].m[5] = -0.25; upper[i].m[10] = -0.25;
+    }
+
+    auto as_size_vec = [](auto& v) {
+        using T = typename std::remove_reference_t<decltype(v)>::value_type;
+        RawVec<T> rv{};
+        rv.begin = v.data();
+        rv.end = reinterpret_cast<T*>(static_cast<uintptr_t>(v.size()));
+        rv.cap = reinterpret_cast<T*>(static_cast<uintptr_t>(v.capacity()));
+        return rv;
+    };
+
+    RawVec<Mat4d> rv_d = as_size_vec(diag);
+    RawVec<Mat4d> rv_u = as_size_vec(upper);
+    RawVec<Vec4d> rv_r = as_size_vec(rhs);
+    RawVec<Mat4d> inv{}, mult{};
+    RawVec<Vec4d> x{}, y{};
+    assert(dt_gen2_block4_factor(&rv_d, &rv_u, &inv, &mult) == 1u);
+    assert(reinterpret_cast<uintptr_t>(inv.end) == n && reinterpret_cast<uintptr_t>(inv.cap) >= n);
+    assert(reinterpret_cast<uintptr_t>(mult.end) == n && reinterpret_cast<uintptr_t>(mult.cap) >= n);
+    dt_gen2_block4_solve(&inv, &mult, &rv_u, &rv_r, &x, &y);
+    assert(reinterpret_cast<uintptr_t>(x.end) == n && reinterpret_cast<uintptr_t>(x.cap) >= n);
+    assert(reinterpret_cast<uintptr_t>(y.end) == n && reinterpret_cast<uintptr_t>(y.cap) >= n);
+    assert(residual_inf(diag, upper, rhs, x.begin) < 1.0e-12);
+
+    // Free allocations made through dt_chain_alloc cleanly under ASan.
+    dt_chain_free(inv.begin, 0);
+    dt_chain_free(mult.begin, 0);
+    dt_chain_free(x.begin, 0);
+    dt_chain_free(y.begin, 0);
+
+    // Verify sort continues to take (begin, end) pointers when dt_gen2_vec_size_abi == 1.
+    std::vector<Gen2NodeContactRaw> arr(5u);
+    const double gaps[5] = {2.0, -1.0, 0.5, -1.0, 0.0};
+    for (size_t i = 0; i < arr.size(); ++i) {
+        std::memset(&arr[i], 0, sizeof(Gen2NodeContactRaw));
+        arr[i].node_idx = static_cast<int32_t>(i);
+        arr[i].gap = gaps[i];
+    }
+    dt_gen2_sort_node_contacts(arr.data(), arr.data() + arr.size());
+    assert(arr[0].gap == -1.0 && arr[0].node_idx == 1);
+    assert(arr[1].gap == -1.0 && arr[1].node_idx == 3);
+    assert(arr[2].gap == 0.0 && arr[3].gap == 0.5 && arr[4].gap == 2.0);
+}
+
 }  // namespace
 
 int main() {
@@ -583,6 +647,7 @@ int main() {
     test_indefinite_mixed_kkt_and_slack_edges();
     test_singular_near_singular_and_empty_edge_cases();
     test_gen2_node_contact_sort();
+    test_gen2_vec_size_abi();
     std::printf("ALL tow_optimization Gen-2 ASan+UBSan differential tests PASSED.\n");
     return 0;
 }

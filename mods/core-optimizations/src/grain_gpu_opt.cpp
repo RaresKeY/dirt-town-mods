@@ -69,6 +69,25 @@ constexpr GrainGpuProfile kGrainGpu27267753 = {
     },
 };
 
+constexpr GrainGpuProfile kGrainGpu27601761 = {
+    0x114496Du, 0x13668E0u, 0x1144853u, 0xC79880u,
+    0x13592E0u, 0x13593F0u, 0x151CA70u,
+    0x136A18Bu, 0xC7BDD4u, 0x1354210u,
+    0x21CD060u, 0x21CAFC0u, 0x21CAFC1u, 0x21CAFC2u, 0x21CAFC4u,
+    0x21CAFD8u, 0x21CAFE0u, 0x21CB000u, 0x21CD010u, 0x21CD030u, 0x21CD078u,
+    0xEAD876u, 0xBFCD1Eu, 0x1365D20u,
+    0x13674BBu, 0x13635D0u, 0x1C73E10u, 0x1C73DB0u,
+    0xC7AF77u, 0xC7B038u,
+    {0x48u, 0x83u, 0xECu, 0x38u, 0x48u, 0x83u, 0x3Du, 0x74u, 0x3Du, 0xE7u, 0x00u, 0x00u},
+    {
+        0x49u, 0x8Bu, 0xAFu, 0xD8u, 0x07u, 0x00u, 0x00u,
+        0x49u, 0x8Bu, 0xB7u, 0xD8u, 0x04u, 0x00u, 0x00u,
+        0x4Du, 0x8Bu, 0x9Fu, 0x08u, 0x05u, 0x00u, 0x00u,
+        0x4Du, 0x8Bu, 0xAFu, 0x38u, 0x05u, 0x00u, 0x00u,
+        0x4Du, 0x8Du, 0x04u, 0x16u,
+    },
+};
+
 constexpr GrainGpuProfile kGrainGpu27489676 = {
     0x1223BAEu, 0x1436570u, 0x12231CDu, 0xD0A230u,
     0x1427420u, 0x1427530u, 0x15EF570u,
@@ -417,36 +436,40 @@ void run_grain_wait_readback_with_shrink(void* gs, GrainWaitReadbackFn orig) {
 
     GrainTailShrinkView view{};
     view.free_stack = free_begin;
-    view.free_len = (free_begin && free_end >= free_begin)
-        ? static_cast<size_t>(free_end - free_begin)
-        : 0u;
+    view.free_len = g_core_ctx.vec_size_abi
+        ? static_cast<size_t>(reinterpret_cast<uintptr_t>(free_end))
+        : ((free_begin && free_end >= free_begin) ? static_cast<size_t>(free_end - free_begin) : 0u);
     view.hwm = *reinterpret_cast<const uint32_t*>(base + kGsHighWaterMark);
     view.mirror_enabled = (*reinterpret_cast<const uint8_t*>(base + kGsMirrorEnabled) != 0u);
     view.bytes_dl = *reinterpret_cast<const uint32_t*>(base + kGsBytesDl);
     view.cpu_grains = cpu_begin;
-    view.cpu_grains_count = (cpu_begin && cpu_end >= cpu_begin)
-        ? static_cast<size_t>(cpu_end - cpu_begin) / kGrainRecordStride
-        : 0u;
+    view.cpu_grains_count = g_core_ctx.vec_size_abi
+        ? static_cast<size_t>(reinterpret_cast<uintptr_t>(cpu_end))
+        : ((cpu_begin && cpu_end >= cpu_begin) ? static_cast<size_t>(cpu_end - cpu_begin) / kGrainRecordStride : 0u);
     view.pending_removals = rem_begin;
-    view.pending_removal_count = (rem_begin && rem_end >= rem_begin)
-        ? static_cast<size_t>(rem_end - rem_begin)
-        : 0u;
-    view.pending_bonded_empty = (bonded_begin == bonded_end);
+    view.pending_removal_count = g_core_ctx.vec_size_abi
+        ? static_cast<size_t>(reinterpret_cast<uintptr_t>(rem_end))
+        : ((rem_begin && rem_end >= rem_begin) ? static_cast<size_t>(rem_end - rem_begin) : 0u);
+    view.pending_bonded_empty = g_core_ctx.vec_size_abi ? (bonded_end == 0u) : (bonded_begin == bonded_end);
     view.bond_map = bond_begin;
-    view.bond_map_len = (bond_begin && bond_end >= bond_begin)
-        ? static_cast<size_t>(bond_end - bond_begin)
-        : 0u;
+    view.bond_map_len = g_core_ctx.vec_size_abi
+        ? static_cast<size_t>(reinterpret_cast<uintptr_t>(bond_end))
+        : ((bond_begin && bond_end >= bond_begin) ? static_cast<size_t>(bond_end - bond_begin) : 0u);
     view.member_map = member_begin;
-    view.member_map_len = (member_begin && member_end >= member_begin)
-        ? static_cast<size_t>(member_end - member_begin)
-        : 0u;
+    view.member_map_len = g_core_ctx.vec_size_abi
+        ? static_cast<size_t>(reinterpret_cast<uintptr_t>(member_end))
+        : ((member_begin && member_end >= member_begin) ? static_cast<size_t>(member_end - member_begin) : 0u);
 
     const GrainTailShrinkResult res = grain_maintain_and_tail_shrink(view);
     if (res.new_hwm < res.old_hwm) {
         *reinterpret_cast<uint32_t*>(base + kGsHighWaterMark) = res.new_hwm;
         if (cpu_begin && view.cpu_grains_count > res.new_hwm) {
-            *reinterpret_cast<uint8_t**>(base + kGsCpuGrainsEnd) =
-                cpu_begin + static_cast<size_t>(res.new_hwm) * kGrainRecordStride;
+            if (g_core_ctx.vec_size_abi) {
+                *reinterpret_cast<size_t*>(base + kGsCpuGrainsEnd) = static_cast<size_t>(res.new_hwm);
+            } else {
+                *reinterpret_cast<uint8_t**>(base + kGsCpuGrainsEnd) =
+                    cpu_begin + static_cast<size_t>(res.new_hwm) * kGrainRecordStride;
+            }
         }
     }
 }
@@ -463,7 +486,26 @@ void DT_WIN_ABI hook_grain_wait_readback_b(void* gs) {
 // 3. Scratch-Pooled Grain Hull-Plane Deduplication Hook
 // ============================================================================
 
-bool reserve_vector_discard(StdVecRaw& vec, size_t min_bytes) {
+bool reserve_vector_discard(StdVecRaw& vec, size_t min_bytes, size_t elem_size) {
+    if (g_core_ctx.vec_size_abi) {
+        const size_t min_elems = (min_bytes + elem_size - 1u) / elem_size;
+        const size_t cur_cap_elems = static_cast<size_t>(reinterpret_cast<uintptr_t>(vec.cap));
+        if (cur_cap_elems >= min_elems) {
+            vec.end = nullptr;
+            return true;
+        }
+        const size_t alloc_bytes = min_elems * elem_size;
+        auto* const fresh = static_cast<uint8_t*>(g_game_new(alloc_bytes));
+        if (!fresh)
+            return false;
+        uint8_t* const old_begin = vec.begin;
+        vec.begin = fresh;
+        vec.end = nullptr;
+        vec.cap = reinterpret_cast<uint8_t*>(min_elems);
+        if (old_begin)
+            g_game_delete_sized(old_begin, cur_cap_elems * elem_size);
+        return true;
+    }
     const size_t cur_cap = (vec.begin && vec.cap >= vec.begin)
         ? static_cast<size_t>(vec.cap - vec.begin)
         : 0u;
@@ -490,20 +532,23 @@ void DT_WIN_ABI hook_grain_hull_dedup(void* gs, int32_t base_plane_offset) {
 
     const auto* const hulls_begin = *reinterpret_cast<const uint8_t* const*>(base + kGsHullsBegin);
     const auto* const hulls_end = *reinterpret_cast<const uint8_t* const*>(base + kGsHullsEnd);
-    const size_t hull_bytes = (hulls_begin && hulls_end >= hulls_begin)
-        ? static_cast<size_t>(hulls_end - hulls_begin)
-        : 0u;
-    const size_t hull_count = hull_bytes / kGrainHullStride;
+    const size_t hull_count = g_core_ctx.vec_size_abi
+        ? static_cast<size_t>(reinterpret_cast<uintptr_t>(hulls_end))
+        : ((hulls_begin && hulls_end >= hulls_begin)
+            ? static_cast<size_t>(hulls_end - hulls_begin) / kGrainHullStride
+            : 0u);
 
     const auto* const meshes_begin = *reinterpret_cast<const uint8_t* const*>(base + kGsHullMeshesBegin);
     const auto* const meshes_end = *reinterpret_cast<const uint8_t* const*>(base + kGsHullMeshesEnd);
-    const size_t mesh_count = (meshes_begin && meshes_end >= meshes_begin)
-        ? (static_cast<size_t>(meshes_end - meshes_begin) >> 4u)
-        : 0u;
+    const size_t mesh_count = g_core_ctx.vec_size_abi
+        ? static_cast<size_t>(reinterpret_cast<uintptr_t>(meshes_end))
+        : ((meshes_begin && meshes_end >= meshes_begin)
+            ? (static_cast<size_t>(meshes_end - meshes_begin) >> 4u)
+            : 0u);
 
     // Pre-reserve plane table to its 4096-plane ceiling once so neither path ever
     // performs intermediate growth reallocations.
-    if (!reserve_vector_discard(planes_vec, kHullPlanesPreReserveBytes)) {
+    if (!reserve_vector_discard(planes_vec, kHullPlanesPreReserveBytes, kHullPlaneBytes)) {
         g_orig_grain_hull_dedup(gs, base_plane_offset);
         return;
     }
@@ -517,13 +562,15 @@ void DT_WIN_ABI hook_grain_hull_dedup(void* gs, int32_t base_plane_offset) {
     if (hull_count > 0u) {
         const size_t reserve_count =
             (hull_count > kHullRefsMinReserveCount) ? hull_count : kHullRefsMinReserveCount;
-        if (!reserve_vector_discard(refs_vec, reserve_count * sizeof(HullPlaneSpan))) {
+        if (!reserve_vector_discard(refs_vec, reserve_count * sizeof(HullPlaneSpan), sizeof(HullPlaneSpan))) {
             g_orig_grain_hull_dedup(gs, base_plane_offset);
             return;
         }
-        refs_vec.end = refs_vec.begin + ref_bytes;
+        refs_vec.end = g_core_ctx.vec_size_abi
+            ? reinterpret_cast<uint8_t*>(hull_count)
+            : (refs_vec.begin + ref_bytes);
     } else {
-        refs_vec.end = refs_vec.begin;
+        refs_vec.end = g_core_ctx.vec_size_abi ? nullptr : refs_vec.begin;
         return;
     }
 
@@ -541,6 +588,10 @@ void DT_WIN_ABI hook_grain_hull_dedup(void* gs, int32_t base_plane_offset) {
                 *reinterpret_cast<const StdVecRaw* const*>(meshes_begin + mesh_idx * 16u);
             if (!pv)
                 return {nullptr, nullptr};
+            if (g_core_ctx.vec_size_abi) {
+                const size_t count = static_cast<size_t>(reinterpret_cast<uintptr_t>(pv->end));
+                return {pv->begin, pv->begin + count * kHullPlaneBytes};
+            }
             return {pv->begin, pv->end};
         }
     );
@@ -551,7 +602,9 @@ void DT_WIN_ABI hook_grain_hull_dedup(void* gs, int32_t base_plane_offset) {
         return;
     }
 
-    planes_vec.end = planes_vec.begin + res.plane_count * kHullPlaneBytes;
+    planes_vec.end = g_core_ctx.vec_size_abi
+        ? reinterpret_cast<uint8_t*>(res.plane_count)
+        : (planes_vec.begin + res.plane_count * kHullPlaneBytes);
 }
 
 } // namespace
@@ -613,6 +666,7 @@ uint32_t init_grain_gpu_opt(const DtHostApi* api, const CpuFeatures& cpu) {
         return DT_MOD_ERR_INVALID_ARG;
 
     switch (g_core_ctx.build) {
+        case GameBuild::Build27601761: g_gpu_prof = &kGrainGpu27601761; break;
         case GameBuild::Build27489676: g_gpu_prof = &kGrainGpu27489676; break;
         case GameBuild::Build27427751: g_gpu_prof = &kGrainGpu27427751; break;
         case GameBuild::Build27397682: g_gpu_prof = &kGrainGpu27397682; break;

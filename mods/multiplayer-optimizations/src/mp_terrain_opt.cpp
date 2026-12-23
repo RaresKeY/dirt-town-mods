@@ -71,6 +71,48 @@ __attribute__((naked)) void dt_terrain_diff_backpressure_asm() {
         : "memory"
     );
 }
+
+// Build 27601761 variant: inflight bytes in %rsi, Peer* iterator at 0x88(%rsp), budget slot at 0x20(%rsp).
+__attribute__((naked)) void dt_terrain_diff_backpressure_27601761_asm() {
+    __asm__ __volatile__(
+        "movq 0x88(%%rsp), %%rcx\n\t"
+        "movq (%%rcx), %%rcx\n\t"
+        "movl 0xa8(%%rcx), %%edx\n\t"
+        // Hard limits: inflight >= 256 KiB (0x40000) or lag_ms >= 500 -> skip peer.
+        "cmpq $0x40000, %%rsi\n\t"
+        "jae 9f\n\t"
+        "cmpl $500, %%edx\n\t"
+        "jge 9f\n\t"
+        // Queue-pressure budget in bytes: <64 KiB -> 32 KiB, <192 KiB -> 12 KiB, else 4 KiB.
+        "movl $0x8000, %%ecx\n\t"
+        "cmpq $0x10000, %%rsi\n\t"
+        "jb 1f\n\t"
+        "movl $0x3000, %%ecx\n\t"
+        "cmpq $0x30000, %%rsi\n\t"
+        "jb 1f\n\t"
+        "movl $0x1000, %%ecx\n\t"
+        "1:\n\t"
+        // Lag budget in bytes (signed lag_ms): <150 ms -> 32 KiB, <300 ms -> 16 KiB, else 4 KiB.
+        "movl $0x8000, %%eax\n\t"
+        "cmpl $150, %%edx\n\t"
+        "jl 2f\n\t"
+        "movl $0x4000, %%eax\n\t"
+        "cmpl $300, %%edx\n\t"
+        "jl 2f\n\t"
+        "movl $0x1000, %%eax\n\t"
+        "2:\n\t"
+        // budget = min(q_budget, l_budget); write to per-peer budget slot [rsp + 0x20].
+        "cmpq %%rax, %%rcx\n\t"
+        "cmovaq %%rax, %%rcx\n\t"
+        "movq %%rcx, 0x20(%%rsp)\n\t"
+        "jmp *dt_terrain_diff_proceed_addr(%%rip)\n\t"
+        "9:\n\t"
+        "jmp *dt_terrain_diff_skip_addr(%%rip)\n\t"
+        :
+        :
+        : "memory"
+    );
+}
 } // extern "C"
 
 namespace dt_mp_opt {
@@ -125,6 +167,23 @@ struct MpTerrainProfile {
     size_t off_pkt0c_floats;
     size_t off_pkt0c_subvecs;
     size_t off_pkt0c_trailing;
+};
+
+constexpr MpTerrainProfile kMpTerrain27601761 = {
+    0x1C73E10u, 0x1C73D90u,
+    0x1893B50u, 0x18993A0u, 0x1899BE0u, 0x1893F40u, 0x18941E0u,
+    0x889640u, 0x8949D0u,
+    0x1BD1BC0u, 0x1BD17A0u, 0u,
+    0xBA40F2u, 0xBAB635u, 0u,
+    0x8B714Du,
+    0x8C9590u, 0xBB25D6u, 0xBCD444u, 0xBEE179u,
+    0x8BB980u, 0xBAD468u, 0x8BBDBAu, 0xBE0ED8u,
+    0x8B7420u, 0xBADFC6u, 0x8B75DAu,
+    0xBB16FEu, 0xBB1797u, 0xBB1AB7u, 0xBB1ADBu,
+    0xBAF9B0u, 0xBB0185u, 0xBB026Cu,
+    0xBAC507u, 0xBAC5E5u,
+    0xEBA8u, 0xEBACu,
+    17u, 0x18u, 0x30u, 0x48u, 0x60u,
 };
 
 constexpr MpTerrainProfile kMpTerrain27267753 = {
@@ -463,15 +522,34 @@ inline void fast_zero_bytes(uint8_t* dst, size_t n) {
     }
 }
 
+inline size_t t_vec_u8_len(const StdVecU8* v) {
+    if (!v || !v->begin)
+        return 0u;
+    if (g_mp_ctx.vec_size_abi)
+        return reinterpret_cast<size_t>(v->end);
+    return (v->end >= v->begin) ? static_cast<size_t>(v->end - v->begin) : 0u;
+}
+
+inline size_t t_vec_u8_cap(const StdVecU8* v) {
+    if (!v || !v->begin)
+        return 0u;
+    if (g_mp_ctx.vec_size_abi)
+        return reinterpret_cast<size_t>(v->cap);
+    return (v->cap >= v->begin) ? static_cast<size_t>(v->cap - v->begin) : 0u;
+}
+
+inline void t_vec_u8_set_len(StdVecU8* v, size_t len) {
+    if (g_mp_ctx.vec_size_abi)
+        v->end = reinterpret_cast<uint8_t*>(len);
+    else
+        v->end = v->begin + len;
+}
+
 inline bool ensure_vec_capacity(StdVecU8* vec, size_t min_cap) {
     if (!vec || !g_game_new)
         return false;
-    const size_t cur_len = (vec->begin && vec->end >= vec->begin)
-        ? static_cast<size_t>(vec->end - vec->begin)
-        : 0u;
-    const size_t cur_cap = (vec->begin && vec->cap >= vec->begin)
-        ? static_cast<size_t>(vec->cap - vec->begin)
-        : 0u;
+    const size_t cur_len = t_vec_u8_len(vec);
+    const size_t cur_cap = t_vec_u8_cap(vec);
     if (cur_cap >= min_cap)
         return true;
 
@@ -486,8 +564,13 @@ inline bool ensure_vec_capacity(StdVecU8* vec, size_t min_cap) {
     if (vec->begin != nullptr && g_game_delete)
         g_game_delete(vec->begin);
     vec->begin = mem;
-    vec->end = mem + cur_len;
-    vec->cap = mem + new_cap;
+    if (g_mp_ctx.vec_size_abi) {
+        vec->end = reinterpret_cast<uint8_t*>(cur_len);
+        vec->cap = reinterpret_cast<uint8_t*>(new_cap);
+    } else {
+        vec->end = mem + cur_len;
+        vec->cap = mem + new_cap;
+    }
     return true;
 }
 
@@ -567,9 +650,7 @@ inline bool append_deflated_payload_fast(StdVecU8* out, const uint8_t* raw, size
         return false;
     const uint32_t raw_u32 = static_cast<uint32_t>(raw_len);
     uint32_t comp_len = g_mz_compress_bound(raw_u32);
-    const size_t base_off = (out->begin && out->end >= out->begin)
-        ? static_cast<size_t>(out->end - out->begin)
-        : 0u;
+    const size_t base_off = t_vec_u8_len(out);
     if (!ensure_vec_capacity(out, base_off + kPkt07DeflateHeaderBytes + static_cast<size_t>(comp_len)))
         return false;
 
@@ -586,7 +667,7 @@ inline bool append_deflated_payload_fast(StdVecU8* out, const uint8_t* raw, size
 
     write_le32(hdr, comp_len);
     write_le32(hdr + 4u, raw_u32);
-    out->end = hdr + kPkt07DeflateHeaderBytes + static_cast<size_t>(comp_len);
+    t_vec_u8_set_len(out, base_off + kPkt07DeflateHeaderBytes + static_cast<size_t>(comp_len));
     return true;
 }
 
@@ -601,23 +682,18 @@ void DT_WIN_ABI hook_serialize_pkt07(const TerrainDiffMsg* msg, StdVecU8* out) {
         return;
     }
 
-    const uintptr_t beg_addr = reinterpret_cast<uintptr_t>(msg->beg);
-    const uintptr_t end_addr = reinterpret_cast<uintptr_t>(msg->end);
-    const size_t cell_count = (end_addr >= beg_addr)
-        ? (static_cast<size_t>(end_addr - beg_addr) / kPkt07CellStride)
-        : 0u;
+    const bool size_abi = g_mp_ctx.vec_size_abi;
+    const size_t cell_count = vec_elem_count(&msg->beg, kPkt07CellStride, size_abi);
 
     const size_t raw_size = (cell_count != 0u)
-        ? compute_pkt07_raw_size(msg->beg, cell_count)
+        ? compute_pkt07_raw_size(msg->beg, cell_count, size_abi)
         : 0u;
 
     const bool fits_scratch = (cell_count <= kPkt07ScratchMaxCells) && (raw_size <= kPkt07ScratchRawBytes);
     if (!fits_scratch || __atomic_exchange_n(&g_pkt07_scratch_in_use, 1u, __ATOMIC_ACQUIRE) != 0u) {
         // Pre-reserve out buffer and delegate oversized or reentrant calls to stock serializer.
         if (g_mz_compress_bound && raw_size <= 0x7FFFFFFFu) {
-            const size_t cur_len = (out->begin && out->end >= out->begin)
-                ? static_cast<size_t>(out->end - out->begin)
-                : 0u;
+            const size_t cur_len = t_vec_u8_len(out);
             const size_t bound = static_cast<size_t>(g_mz_compress_bound(static_cast<uint32_t>(raw_size)));
             ensure_vec_capacity(out, cur_len + kPkt07HeaderBytes + kPkt07DeflateHeaderBytes + bound);
         }
@@ -634,7 +710,8 @@ void DT_WIN_ABI hook_serialize_pkt07(const TerrainDiffMsg* msg, StdVecU8* out) {
         g_pkt07_sort_tmp,
         g_pkt07_raw_buf,
         kPkt07ScratchRawBytes,
-        encoded_raw_len
+        encoded_raw_len,
+        size_abi
     );
     if (!encoded_ok) {
         __atomic_store_n(&g_pkt07_scratch_in_use, 0u, __ATOMIC_RELEASE);
@@ -661,14 +738,12 @@ void DT_WIN_ABI hook_serialize_pkt07(const TerrainDiffMsg* msg, StdVecU8* out) {
         hash_b
     );
 
-    const size_t base_off = (out->begin && out->end >= out->begin)
-        ? static_cast<size_t>(out->end - out->begin)
-        : 0u;
+    const size_t base_off = t_vec_u8_len(out);
 
     if (cached_wire != nullptr && cached_wire_len != 0u) {
         if (ensure_vec_capacity(out, base_off + cached_wire_len)) {
             fast_copy_bytes(out->begin + base_off, cached_wire, cached_wire_len);
-            out->end = out->begin + base_off + cached_wire_len;
+            t_vec_u8_set_len(out, base_off + cached_wire_len);
             __atomic_store_n(&g_pkt07_scratch_in_use, 0u, __ATOMIC_RELEASE);
             return;
         }
@@ -691,18 +766,18 @@ void DT_WIN_ABI hook_serialize_pkt07(const TerrainDiffMsg* msg, StdVecU8* out) {
     write_le32(pkt_start + 1u, hdr0);
     write_le32(pkt_start + 5u, hdr1);
     write_le32(pkt_start + 9u, count_u32);
-    out->end = pkt_start + kPkt07HeaderBytes;
+    t_vec_u8_set_len(out, base_off + kPkt07HeaderBytes);
 
     if (!append_deflated_payload_fast(out, g_pkt07_raw_buf, encoded_raw_len)) {
-        // Restore out->end and fall back to stock serializer on unexpected compression failure.
-        out->end = out->begin + base_off;
+        // Restore out length and fall back to stock serializer on unexpected compression failure.
+        t_vec_u8_set_len(out, base_off);
         __atomic_store_n(&g_pkt07_scratch_in_use, 0u, __ATOMIC_RELEASE);
         if (g_stock_serialize_pkt07)
             g_stock_serialize_pkt07(msg, out);
         return;
     }
 
-    const size_t wire_len = static_cast<size_t>((out->end - out->begin) - base_off);
+    const size_t wire_len = t_vec_u8_len(out) - base_off;
     g_pkt07_cohort_cache.store(
         hdr0,
         hdr1,
@@ -730,9 +805,7 @@ void DT_WIN_ABI hook_serialize_pkt0c(const uint8_t* msg, StdVecU8* out) {
     }
 
     const uint8_t flags = msg[0x04u];
-    const size_t cur_out_len = (out->begin && out->end >= out->begin)
-        ? static_cast<size_t>(out->end - out->begin)
-        : 0u;
+    const size_t cur_out_len = t_vec_u8_len(out);
 
     if ((flags & 1u) == 0u) {
         // Fast path when terrain block payload bit is clear.
@@ -751,36 +824,30 @@ void DT_WIN_ABI hook_serialize_pkt0c(const uint8_t* msg, StdVecU8* out) {
     }
 
     const MpTerrainProfile& tp = *g_terrain_prof;
+    const bool size_abi = g_mp_ctx.vec_size_abi;
     const auto* cells_beg = *reinterpret_cast<const uint8_t* const*>(msg + tp.off_pkt0c_cells);
-    const auto* cells_end = *reinterpret_cast<const uint8_t* const*>(msg + tp.off_pkt0c_cells + 8u);
-    const size_t cells_bytes = (cells_beg && cells_end >= cells_beg)
-        ? static_cast<size_t>(cells_end - cells_beg)
-        : 0u;
+    const size_t cells_bytes = size_abi
+        ? (vec_elem_count(msg + tp.off_pkt0c_cells, 32u, true) << 5u)
+        : vec_byte_len(msg + tp.off_pkt0c_cells, false);
 
     const auto* floats_beg = *reinterpret_cast<const uint32_t* const*>(msg + tp.off_pkt0c_floats);
-    const auto* floats_end = *reinterpret_cast<const uint32_t* const*>(msg + tp.off_pkt0c_floats + 8u);
-    const size_t floats_avail = (floats_beg && floats_end >= floats_beg)
-        ? static_cast<size_t>(floats_end - floats_beg)
-        : 0u;
+    const size_t floats_avail = vec_elem_count(msg + tp.off_pkt0c_floats, sizeof(uint32_t), size_abi);
 
     const auto* subvecs_beg = *reinterpret_cast<const StdVecU8* const*>(msg + tp.off_pkt0c_subvecs);
-    const auto* subvecs_end = *reinterpret_cast<const StdVecU8* const*>(msg + tp.off_pkt0c_subvecs + 8u);
-    const size_t subvec_count = (subvecs_beg && subvecs_end >= subvecs_beg)
-        ? static_cast<size_t>(subvecs_end - subvecs_beg)
-        : 0u;
+    const size_t subvec_count = vec_elem_count(msg + tp.off_pkt0c_subvecs, sizeof(StdVecU8), size_abi);
 
     // Worst-case uncompressed raw size: cells + 4096 B floats + u16 count + sum(5 + subvec_bytes).
     size_t worst_raw = cells_bytes + kPkt14RawPayloadBytes + 2u;
     for (size_t i = 0u; i < subvec_count; ++i) {
         const StdVecU8& sv = subvecs_beg[i];
-        const size_t sv_bytes = (sv.begin && sv.end >= sv.begin)
-            ? static_cast<size_t>(sv.end - sv.begin)
-            : 0u;
+        const size_t sv_bytes = size_abi
+            ? (sv.begin ? (reinterpret_cast<size_t>(sv.end) << 5u) : 0u)
+            : t_vec_u8_len(&sv);
         worst_raw += 5u + sv_bytes;
     }
 
     // Reset persistent game-allocator scratch vector and ensure exact worst-case capacity upfront.
-    g_pkt0c_raw_scratch.end = g_pkt0c_raw_scratch.begin;
+    t_vec_u8_set_len(&g_pkt0c_raw_scratch, 0u);
     if (!ensure_vec_capacity(&g_pkt0c_raw_scratch, (worst_raw < 40960u) ? 40960u : worst_raw)) {
         __atomic_store_n(&g_pkt0c_scratch_in_use, 0u, __ATOMIC_RELEASE);
         ensure_vec_capacity(out, cur_out_len + kPkt0CReserveMinBytes);
@@ -811,17 +878,17 @@ void DT_WIN_ABI hook_serialize_pkt0c(const uint8_t* msg, StdVecU8* out) {
     raw_dst[0] = static_cast<uint8_t>(sub_count_u16 & 0xFFu);
     raw_dst[1] = static_cast<uint8_t>((sub_count_u16 >> 8) & 0xFFu);
     raw_dst += 2u;
-    g_pkt0c_raw_scratch.end = raw_dst;
+    t_vec_u8_set_len(&g_pkt0c_raw_scratch, static_cast<size_t>(raw_dst - g_pkt0c_raw_scratch.begin));
 
     for (size_t i = 0u; i < subvec_count; ++i) {
         const StdVecU8& sv = subvecs_beg[i];
-        const size_t sv_count = (sv.begin && sv.end >= sv.begin)
-            ? (static_cast<size_t>(sv.end - sv.begin) >> 5u)
-            : 0u;
+        const size_t sv_count = size_abi
+            ? (sv.begin ? reinterpret_cast<size_t>(sv.end) : 0u)
+            : (t_vec_u8_len(&sv) >> 5u);
         g_append_sublayer_rle(&g_pkt0c_raw_scratch, sv.begin, sv_count);
     }
 
-    const size_t raw_len = static_cast<size_t>(g_pkt0c_raw_scratch.end - g_pkt0c_raw_scratch.begin);
+    const size_t raw_len = t_vec_u8_len(&g_pkt0c_raw_scratch);
     const uint32_t block_id = *reinterpret_cast<const uint32_t*>(msg);
 
     size_t cached_deflated_len = 0u;
@@ -860,18 +927,19 @@ void DT_WIN_ABI hook_serialize_pkt0c(const uint8_t* msg, StdVecU8* out) {
     write_le32(hdr + 9u, *reinterpret_cast<const uint32_t*>(msg + 0x0Cu));
     if (tp.pkt0c_hdr_bytes == 17u)
         write_le32(hdr + 13u, *reinterpret_cast<const uint32_t*>(msg + 0x10u));
-    out->end = hdr + tp.pkt0c_hdr_bytes;
+    t_vec_u8_set_len(out, cur_out_len + tp.pkt0c_hdr_bytes);
 
     bool ok = false;
     if (cached_deflated != nullptr && cached_deflated_len != 0u) {
-        fast_copy_bytes(out->end, cached_deflated, cached_deflated_len);
-        out->end += cached_deflated_len;
+        const size_t dst_off = t_vec_u8_len(out);
+        fast_copy_bytes(out->begin + dst_off, cached_deflated, cached_deflated_len);
+        t_vec_u8_set_len(out, dst_off + cached_deflated_len);
         ok = true;
     } else {
-        const size_t deflate_off = static_cast<size_t>(out->end - out->begin);
+        const size_t deflate_off = t_vec_u8_len(out);
         ok = append_deflated_payload_fast(out, g_pkt0c_raw_scratch.begin, raw_len);
         if (ok) {
-            const size_t deflated_len = static_cast<size_t>((out->end - out->begin) - deflate_off);
+            const size_t deflated_len = t_vec_u8_len(out) - deflate_off;
             g_pkt0c_cohort_cache.store(
                 block_id,
                 hash_a,
@@ -886,7 +954,7 @@ void DT_WIN_ABI hook_serialize_pkt0c(const uint8_t* msg, StdVecU8* out) {
     __atomic_store_n(&g_pkt0c_scratch_in_use, 0u, __ATOMIC_RELEASE);
 
     if (!ok) {
-        out->end = out->begin + cur_out_len;
+        t_vec_u8_set_len(out, cur_out_len);
         if (g_stock_serialize_pkt0c)
             g_stock_serialize_pkt0c(msg, out);
         return;
@@ -905,9 +973,7 @@ void DT_WIN_ABI hook_serialize_pkt14(const uint8_t* msg, StdVecU8* out) {
     if (!msg || !out || !g_mz_compress_bound ||
         __atomic_exchange_n(&g_pkt14_scratch_in_use, 1u, __ATOMIC_ACQUIRE) != 0u) {
         if (out) {
-            const size_t cur_len = (out->begin && out->end >= out->begin)
-                ? static_cast<size_t>(out->end - out->begin)
-                : 0u;
+            const size_t cur_len = t_vec_u8_len(out);
             ensure_vec_capacity(out, cur_len + kPkt14ReserveMinBytes);
         }
         if (g_stock_serialize_pkt14)
@@ -917,10 +983,7 @@ void DT_WIN_ABI hook_serialize_pkt14(const uint8_t* msg, StdVecU8* out) {
 
     const uint32_t block_id = *reinterpret_cast<const uint32_t*>(msg);
     const auto* water_beg = *reinterpret_cast<const uint32_t* const*>(msg + 0x08u);
-    const auto* water_end = *reinterpret_cast<const uint32_t* const*>(msg + 0x10u);
-    const size_t avail = (water_beg && water_end >= water_beg)
-        ? static_cast<size_t>(water_end - water_beg)
-        : 0u;
+    const size_t avail = vec_elem_count(msg + 0x08u, sizeof(uint32_t), g_mp_ctx.vec_size_abi);
     const size_t copy_n = (avail < kPkt14WaterCells) ? avail : kPkt14WaterCells;
 
     if (copy_n != 0u) {
@@ -950,9 +1013,7 @@ void DT_WIN_ABI hook_serialize_pkt14(const uint8_t* msg, StdVecU8* out) {
         hash_b
     );
 
-    const size_t cur_len = (out->begin && out->end >= out->begin)
-        ? static_cast<size_t>(out->end - out->begin)
-        : 0u;
+    const size_t cur_len = t_vec_u8_len(out);
     size_t reserve_total = cur_len + 4u;
     if (cached_deflated != nullptr && cached_deflated_len != 0u) {
         reserve_total += cached_deflated_len;
@@ -971,18 +1032,19 @@ void DT_WIN_ABI hook_serialize_pkt14(const uint8_t* msg, StdVecU8* out) {
     }
 
     write_le32(out->begin + cur_len, block_id);
-    out->end = out->begin + cur_len + 4u;
+    t_vec_u8_set_len(out, cur_len + 4u);
 
     bool ok = false;
     if (cached_deflated != nullptr && cached_deflated_len != 0u) {
-        fast_copy_bytes(out->end, cached_deflated, cached_deflated_len);
-        out->end += cached_deflated_len;
+        const size_t dst_off = t_vec_u8_len(out);
+        fast_copy_bytes(out->begin + dst_off, cached_deflated, cached_deflated_len);
+        t_vec_u8_set_len(out, dst_off + cached_deflated_len);
         ok = true;
     } else {
-        const size_t deflate_off = static_cast<size_t>(out->end - out->begin);
+        const size_t deflate_off = t_vec_u8_len(out);
         ok = append_deflated_payload_fast(out, raw_bytes, kPkt14RawPayloadBytes);
         if (ok) {
-            const size_t deflated_len = static_cast<size_t>((out->end - out->begin) - deflate_off);
+            const size_t deflated_len = t_vec_u8_len(out) - deflate_off;
             g_pkt14_cohort_cache.store(
                 block_id,
                 hash_a,
@@ -997,7 +1059,7 @@ void DT_WIN_ABI hook_serialize_pkt14(const uint8_t* msg, StdVecU8* out) {
     __atomic_store_n(&g_pkt14_scratch_in_use, 0u, __ATOMIC_RELEASE);
 
     if (!ok) {
-        out->end = out->begin + cur_len;
+        t_vec_u8_set_len(out, cur_len);
         if (g_stock_serialize_pkt14)
             g_stock_serialize_pkt14(msg, out);
     }
@@ -1039,7 +1101,8 @@ uint8_t DT_WIN_ABI hook_enqueue_whole_block_dedup(
     uint32_t block_id,
     uint8_t is_water_only
 ) {
-    if (!net || !world || !peer || !g_uset_erase_u32 || !g_uset_insert_u32 || !g_vec_u32_realloc_append) {
+    if (!net || !world || !peer || !g_uset_erase_u32 || !g_uset_insert_u32 ||
+        (!g_vec_u32_realloc_append && !g_mp_ctx.vec_size_abi)) {
         return g_stock_enqueue_whole_block
             ? g_stock_enqueue_whole_block(net, world, peer, block_id, is_water_only)
             : 0u;
@@ -1071,12 +1134,17 @@ uint8_t DT_WIN_ABI hook_enqueue_whole_block_dedup(
 
     // 3. O(1) lazy-resynced bitset membership test over active whole-block queue [head..end).
     auto* queue_vec = reinterpret_cast<StdVecU32*>(peer + offsets.peer_queue);
+    const bool size_abi = g_mp_ctx.vec_size_abi;
     const size_t head = *reinterpret_cast<const size_t*>(peer + offsets.peer_queue + 0x18u);
+    uint32_t* q_beg = queue_vec->begin;
+    uint32_t* q_end = size_abi
+        ? (q_beg ? q_beg + reinterpret_cast<size_t>(queue_vec->end) : nullptr)
+        : queue_vec->end;
     PeerWholeBlockBitset* slot = nullptr;
     if (g_whole_block_dedup.queue_contains(
             reinterpret_cast<uintptr_t>(peer),
-            queue_vec->begin,
-            queue_vec->end,
+            q_beg,
+            q_end,
             head,
             block_id,
             &slot)) {
@@ -1088,17 +1156,45 @@ uint8_t DT_WIN_ABI hook_enqueue_whole_block_dedup(
     UsetInsertPair inserted{};
     g_uset_insert_u32(&inserted, target_set, &key_local);
 
-    if (queue_vec->end != queue_vec->cap) {
-        *queue_vec->end = block_id;
-        queue_vec->end += 1;
+    if (size_abi) {
+        const size_t cur_sz = q_beg ? reinterpret_cast<size_t>(queue_vec->end) : 0u;
+        const size_t cur_cap = q_beg ? reinterpret_cast<size_t>(queue_vec->cap) : 0u;
+        if (cur_sz < cur_cap && q_beg) {
+            q_beg[cur_sz] = block_id;
+            queue_vec->end = reinterpret_cast<uint32_t*>(cur_sz + 1u);
+        } else {
+            size_t new_cap = cur_cap ? (cur_cap * 2u) : 1u;
+            if (new_cap < cur_sz + 1u)
+                new_cap = cur_sz + 1u;
+            auto* mem = static_cast<uint32_t*>(g_game_new(new_cap * sizeof(uint32_t)));
+            if (mem) {
+                if (q_beg && cur_sz != 0u)
+                    fast_copy_bytes(reinterpret_cast<uint8_t*>(mem), reinterpret_cast<const uint8_t*>(q_beg), cur_sz * sizeof(uint32_t));
+                if (q_beg && g_game_delete)
+                    g_game_delete(q_beg);
+                mem[cur_sz] = block_id;
+                queue_vec->begin = mem;
+                queue_vec->end = reinterpret_cast<uint32_t*>(cur_sz + 1u);
+                queue_vec->cap = reinterpret_cast<uint32_t*>(new_cap);
+            }
+        }
+        q_beg = queue_vec->begin;
+        q_end = q_beg ? q_beg + reinterpret_cast<size_t>(queue_vec->end) : nullptr;
     } else {
-        g_vec_u32_realloc_append(queue_vec, &key_local);
+        if (queue_vec->end != queue_vec->cap) {
+            *queue_vec->end = block_id;
+            queue_vec->end += 1;
+        } else {
+            g_vec_u32_realloc_append(queue_vec, &key_local);
+        }
+        q_beg = queue_vec->begin;
+        q_end = queue_vec->end;
     }
 
     g_whole_block_dedup.record_push(
         slot,
-        queue_vec->begin,
-        queue_vec->end,
+        q_beg,
+        q_end,
         *reinterpret_cast<const size_t*>(peer + offsets.peer_queue + 0x18u),
         block_id
     );
@@ -1135,7 +1231,8 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
     if (!api || !api->patch_bytes || !api->hook_call || !api->hook_jump)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const MpTerrainProfile& p = (g_mp_ctx.build == MpGameBuild::Build27489676) ? kMpTerrain27489676
+    const MpTerrainProfile& p = (g_mp_ctx.build == MpGameBuild::Build27601761) ? kMpTerrain27601761
+                              : (g_mp_ctx.build == MpGameBuild::Build27489676) ? kMpTerrain27489676
                               : (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpTerrain27427751
                               : (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpTerrain27397682
                               : (g_mp_ctx.build == MpGameBuild::Build27366926) ? kMpTerrain27366926
@@ -1159,7 +1256,9 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
     g_serialize_pkt0c_trailing = reinterpret_cast<SerializePkt0CTrailingFn>(game_va(p.serialize_pkt0c_trailing));
     g_uset_erase_u32 = reinterpret_cast<UsetEraseU32Fn>(game_va(p.uset_erase_u32));
     g_uset_insert_u32 = reinterpret_cast<UsetInsertU32Fn>(game_va(p.uset_insert_u32));
-    g_vec_u32_realloc_append = reinterpret_cast<VecU32ReallocAppendFn>(game_va(p.vec_u32_realloc_append));
+    g_vec_u32_realloc_append = p.vec_u32_realloc_append
+        ? reinterpret_cast<VecU32ReallocAppendFn>(game_va(p.vec_u32_realloc_append))
+        : nullptr;
 
     // Initialize persistent zero-alloc pools & caches.
     if (!g_terrain_heap) {
@@ -1182,6 +1281,8 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
         p.dirty_cap_steam_dial,
     };
     for (uint32_t rva : kDirtyCapSites) {
+        if (rva == 0u)
+            continue;
         const uint32_t rc = api->patch_bytes(rva, kCap32, kCap256, sizeof(kCap32));
         if (rc != DT_MOD_OK) {
             mp_warn("mp_terrain_opt: failed to patch peer dirty-block cap.");
@@ -1291,12 +1392,18 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
         static constexpr uint8_t kExpectedStallGate[8] = {
             0x48u, 0x3Du, 0xFFu, 0xFFu, 0x00u, 0x00u, 0x77u, 0x1Bu
         };
+        static constexpr uint8_t kExpectedStallGate27601761[9] = {
+            0x48u, 0x81u, 0xFEu, 0xFFu, 0xFFu, 0x00u, 0x00u, 0x77u, 0x1Bu
+        };
+        const bool is_27601761 = (g_mp_ctx.build == MpGameBuild::Build27601761);
         void* cont_unused = nullptr;
         const uint32_t rc_gate = api->hook_jump(
             p.terrain_diff_stall_gate,
-            kExpectedStallGate,
-            sizeof(kExpectedStallGate),
-            reinterpret_cast<void*>(&dt_terrain_diff_backpressure_asm),
+            is_27601761 ? kExpectedStallGate27601761 : kExpectedStallGate,
+            is_27601761 ? sizeof(kExpectedStallGate27601761) : sizeof(kExpectedStallGate),
+            reinterpret_cast<void*>(is_27601761
+                ? &dt_terrain_diff_backpressure_27601761_asm
+                : &dt_terrain_diff_backpressure_asm),
             &cont_unused
         );
         if (rc_gate != DT_MOD_OK) {

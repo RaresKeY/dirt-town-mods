@@ -27,6 +27,7 @@ void* dt_ptr_dt_stock_solve_velocity_constraint = nullptr;
 void* dt_ptr_dt_stock_collide_shape_vs_hf = nullptr;
 void* dt_ptr_stock_node_sort_continue = nullptr;
 void* dt_ptr_dt_gen2_stock_aligned_delete = nullptr;
+uint8_t dt_gen2_vec_size_abi = 0u;
 
 /* Hook targets exported by structured_solver.cpp, wrap_solver.cpp, contact_and_pipeline.cpp,
  * heightfield_narrowphase.cpp, gen2_solver.cpp, and chain_hooks.S. */
@@ -127,6 +128,33 @@ constexpr TowBuildTable kBuild27267753 = {
     0x12DB0F5u, 0x1ACB320u,
     0x12DE2D2u, 0x12B5270u,
     0x12DB183u, 0x1B55130u,
+};
+
+constexpr TowBuildTable kBuild27601761 = {
+    27601761u, 1u,
+    0x1C73E10u, 0x1C73DB0u,
+    // Gen-1 unused on Staging 27601761
+    0u, 0u, 0u,
+    {}, {}, {},
+    {0u}, {0u},
+    0u, 0u,
+    {},
+    0u, 0u,
+    {0u, 0u, 0u},
+    {0u, 0u, 0u},
+    {0u, 0u, 0u, 0u},
+    0u, 0u, 0u,
+    {0u, 0u},
+    0u, 0u,
+    {0u, 0u},
+    {0u, 0u},
+    0u,
+    // Gen-2 verified Staging 27601761 call sites (block4 factor is inlined in step)
+    0u, 0u,
+    {0x1374FE3u, 0x13768D0u}, 0x136C9D0u,
+    0x138F62Au, 0x1C13430u,
+    0x1392428u, 0x1370630u,
+    0x138F672u, 0x1C73DC0u,
 };
 
 constexpr TowBuildTable kBuild27489676 = {
@@ -462,11 +490,14 @@ uint32_t configure_tow_hooks(const DtHostApi* api, const TowBuildTable* tbl, Tow
         if (pass == TowPass::Apply) {
             dt_ptr_dt_chain_alloc = api->resolve_rva(tbl->chain_alloc);
             dt_ptr_dt_chain_free = api->resolve_rva(tbl->chain_free);
+            dt_gen2_vec_size_abi = (tbl->build_id == 27601761u) ? 1u : 0u;
         }
 
-        CHECK_OK(tow.hook_call(tbl->gen2_factor_site, tbl->gen2_factor_target,
-                                reinterpret_cast<void*>(&dt_gen2_block4_factor), nullptr),
-                 "gen2_block4_factor");
+        if (tbl->gen2_factor_site != 0u) {
+            CHECK_OK(tow.hook_call(tbl->gen2_factor_site, tbl->gen2_factor_target,
+                                    reinterpret_cast<void*>(&dt_gen2_block4_factor), nullptr),
+                     "gen2_block4_factor");
+        }
         for (uint32_t site : tbl->gen2_solve_sites) {
             CHECK_OK(tow.hook_call(site, tbl->gen2_solve_target,
                                     reinterpret_cast<void*>(&dt_gen2_block4_solve), nullptr),
@@ -601,6 +632,7 @@ uint32_t init_tow_chain_opt(
         case GameBuild::Build27267753: tbl = &kBuild27267753; break;
         case GameBuild::Build27314317: tbl = &kBuild27314317; break;
         case GameBuild::Build27366926: tbl = &kBuild27366926; break;
+        case GameBuild::Build27601761: tbl = &kBuild27601761; break;
         case GameBuild::Build27489676: tbl = &kBuild27489676; break;
         case GameBuild::Build27427751: tbl = &kBuild27427751; break;
         case GameBuild::Build27397682: tbl = &kBuild27397682; break;

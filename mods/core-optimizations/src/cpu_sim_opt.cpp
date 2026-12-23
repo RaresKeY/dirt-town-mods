@@ -50,6 +50,7 @@ struct CpuSimProfile {
     size_t off_world_floor_heights;
     size_t off_ground_terrain_revision;
     uint8_t exp_ground_read_cell[10];
+    uint8_t exp_ground_clip_sheet[7];
 };
 
 constexpr CpuSimProfile kCpuSim27267753 = {
@@ -61,6 +62,20 @@ constexpr CpuSimProfile kCpuSim27267753 = {
     0x00E126D0u, 0x01007010u, 0x010070D0u, 0x01007510u,
     0x3970u, 0x263E8u, 0x940u,
     {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x18u, 0x08u, 0x00u, 0x00u},
+    {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC9u},
+};
+
+constexpr CpuSimProfile kCpuSim27601761 = {
+    0x01CA3000u, 0x001DEEC0u,
+    0x01C73E10u, 0x0051ADC0u, 0x0051E2AEu,
+    0x00537020u,
+    0x008D5B70u, 0x008E72F0u, 0x008E7430u, 0x008E7BA0u,
+    0x008E5100u, 0x008E9220u, 0x008ED720u, 0x008EF410u, 0x008F01E0u, 0x008F0CF0u,
+    // World::ridgeFactor took a new 5th-arg cache pointer on 27601761; leave stock intact.
+    0x00E9C2D0u, 0x01083DC0u, 0x01083E80u, 0u,
+    0x3198u, 0x23E28u, 0x980u,
+    {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x58u, 0x08u, 0x00u, 0x00u},
+    {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC8u},
 };
 
 constexpr CpuSimProfile kCpuSim27489676 = {
@@ -72,6 +87,7 @@ constexpr CpuSimProfile kCpuSim27489676 = {
     0x00F4ED50u, 0x01156FF0u, 0x011570B0u, 0x011574F0u,
     0x39F0u, 0x25EA8u, 0x980u,
     {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x58u, 0x08u, 0x00u, 0x00u},
+    {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC9u},
 };
 
 constexpr CpuSimProfile kCpuSim27427751 = {
@@ -83,6 +99,7 @@ constexpr CpuSimProfile kCpuSim27427751 = {
     0x00F3EF50u, 0x01143130u, 0x011431F0u, 0x01143630u,
     0x39D0u, 0x25DE8u, 0x980u,
     {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x58u, 0x08u, 0x00u, 0x00u},
+    {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC9u},
 };
 
 constexpr CpuSimProfile kCpuSim27397682 = {
@@ -94,6 +111,7 @@ constexpr CpuSimProfile kCpuSim27397682 = {
     0x00F2E410u, 0x0112E270u, 0x0112E330u, 0x0112E770u,
     0x39D0u, 0x259A8u, 0x980u,
     {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x58u, 0x08u, 0x00u, 0x00u},
+    {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC9u},
 };
 
 constexpr CpuSimProfile kCpuSim27366926 = {
@@ -105,6 +123,7 @@ constexpr CpuSimProfile kCpuSim27366926 = {
     0x00EB65D0u, 0x010AB9D0u, 0x010ABA90u, 0x010ABED0u,
     0x3990u, 0x25728u, 0x958u,
     {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x30u, 0x08u, 0x00u, 0x00u},
+    {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC9u},
 };
 
 constexpr CpuSimProfile kCpuSim27314317 = {
@@ -116,6 +135,7 @@ constexpr CpuSimProfile kCpuSim27314317 = {
     0x00E5A090u, 0x010502D0u, 0x01050390u, 0x010507D0u,
     0x3990u, 0x26428u, 0x958u,
     {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x30u, 0x08u, 0x00u, 0x00u},
+    {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC9u},
 };
 
 constexpr CpuSimProfile kCpuSim27290801 = {
@@ -127,6 +147,7 @@ constexpr CpuSimProfile kCpuSim27290801 = {
     0x00E4D150u, 0x01041BD0u, 0x01041C90u, 0x010420D0u,
     0x3990u, 0x26408u, 0x940u,
     {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x18u, 0x08u, 0x00u, 0x00u},
+    {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC9u},
 };
 
 constexpr CpuSimProfile kCpuSim27184849 = {
@@ -138,6 +159,7 @@ constexpr CpuSimProfile kCpuSim27184849 = {
     0x00E81810u, 0x01086520u, 0x010865E0u, 0x01086A30u,
     0x3850u, 0x253C8u, 0x940u,
     {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x18u, 0x08u, 0x00u, 0x00u},
+    {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC9u},
 };
 
 constexpr CpuSimProfile kCpuSim27140130 = {
@@ -149,6 +171,7 @@ constexpr CpuSimProfile kCpuSim27140130 = {
     0x00E2BB10u, 0x01029660u, 0x01029720u, 0x01029B70u,
     0x3830u, 0x24D48u, 0x928u,
     {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x18u, 0x08u, 0x00u, 0x00u},
+    {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC9u},
 };
 
 size_t g_off_world_ground = kCpuSim27184849.off_world_ground;
@@ -391,6 +414,12 @@ GroundCell* DT_WIN_ABI hook_ground_read_cell(uint8_t* ground, uint32_t cell) {
     return read_cell_known(ground, cell, block, local_idx);
 }
 
+inline int32_t block_sheet_count(const BlockSheetVec& vec) {
+    return g_core_ctx.vec_size_abi
+        ? static_cast<int32_t>(reinterpret_cast<uintptr_t>(vec.end))
+        : static_cast<int32_t>(vec.end - vec.begin);
+}
+
 const GroundCell* DT_WIN_ABI hook_ground_top_cell(uint8_t* ground, uint32_t cell) {
     const uint32_t width = rd_u32(ground_dimensions(ground) + kOffGroundWidth);
     const uint32_t blocks_x = rd_u32(ground_dimensions(ground) + kOffGroundBlocksX);
@@ -402,7 +431,7 @@ const GroundCell* DT_WIN_ABI hook_ground_top_cell(uint8_t* ground, uint32_t cell
     fd.cell_to_block_local(cell, blocks_x, row, col, block, local_idx);
 
     const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground_blocks(ground) + kOffGroundBlockSheetIds)[block];
-    const int32_t count = static_cast<int32_t>(vec.end - vec.begin);
+    const int32_t count = block_sheet_count(vec);
     const GroundCell* best = read_cell_known(ground, cell, block, local_idx);
     if (count > 0) {
         const GroundCell* sheets = rd_ptr<const GroundCell>(ground_blocks(ground) + kOffGroundSheetCells);
@@ -434,7 +463,7 @@ LayerRef* DT_WIN_ABI hook_ground_resolve_layer(LayerRef* out, uint8_t* ground, u
     out->local_idx = local_idx;
 
     const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground_blocks(ground) + kOffGroundBlockSheetIds)[block];
-    const int32_t count = static_cast<int32_t>(vec.end - vec.begin);
+    const int32_t count = block_sheet_count(vec);
     if (count == 0)
         return out;
 
@@ -478,7 +507,7 @@ float DT_WIN_ABI hook_ground_clip_sheet_height(uint8_t* ground, uint32_t cell, f
     fd.cell_to_block_local(cell, blocks_x, row, col, block, local_idx);
 
     const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground_blocks(ground) + kOffGroundBlockSheetIds)[block];
-    const int32_t count = static_cast<int32_t>(vec.end - vec.begin);
+    const int32_t count = block_sheet_count(vec);
     if (count <= 0)
         return y;
 
@@ -522,7 +551,7 @@ inline float read_surface_height_coords(
     const GroundCell* chosen = read_cell_known(ground, cell, block, local_idx);
     if constexpr (CheckSheets) {
         const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground_blocks(ground) + kOffGroundBlockSheetIds)[block];
-        const int32_t count = static_cast<int32_t>(vec.end - vec.begin);
+        const int32_t count = block_sheet_count(vec);
         if (count > 0) {
             float best_base_y = chosen->base_y;
             const GroundCell* sheets = rd_ptr<const GroundCell>(ground_blocks(ground) + kOffGroundSheetCells);
@@ -558,7 +587,7 @@ float DT_WIN_ABI hook_world_read_surface_height(uint8_t* world, uint32_t cell, f
 
     const GroundCell* chosen = read_cell_known(ground, cell, block, local_idx);
     const BlockSheetVec& vec = rd_ptr<const BlockSheetVec>(ground_blocks(ground) + kOffGroundBlockSheetIds)[block];
-    const int32_t count = static_cast<int32_t>(vec.end - vec.begin);
+    const int32_t count = block_sheet_count(vec);
     if (count > 0) {
         float best_base_y = chosen->base_y;
         const GroundCell* sheets = rd_ptr<const GroundCell>(ground_blocks(ground) + kOffGroundSheetCells);
@@ -584,6 +613,8 @@ float DT_WIN_ABI hook_world_read_surface_height(uint8_t* world, uint32_t cell, f
 // 512-Slot Epoch-Keyed Soil-Stencil Hooks (neighborWallHeight & ridgeFactor)
 // ============================================================================
 inline bool world_has_any_sheets(const uint8_t* ground) {
+    if (g_core_ctx.vec_size_abi)
+        return rd_u64(ground_blocks(ground) + kOffGroundSheetCellsEnd) != 0u;
     return rd_u64(ground_blocks(ground) + kOffGroundSheetCells) != rd_u64(ground_blocks(ground) + kOffGroundSheetCellsEnd);
 }
 
@@ -717,7 +748,9 @@ float DT_WIN_ABI hook_world_ridge_factor(
 // ============================================================================
 int32_t DT_WIN_ABI hook_model_find_part_by_name(const uint8_t* model, const char* name) {
     const auto* parts_begin = rd_ptr<const ModelPartEntry>(model + kOffModelPartsBegin);
-    const auto* parts_end = rd_ptr<const ModelPartEntry>(model + kOffModelPartsEnd);
+    const auto* parts_end = g_core_ctx.vec_size_abi
+        ? (parts_begin + rd_u64(model + kOffModelPartsEnd))
+        : rd_ptr<const ModelPartEntry>(model + kOffModelPartsEnd);
     const bool allow_cache = is_cache_owner(g_draw_owner_tid);
     if (allow_cache && __atomic_load_n(&g_model_part_cache_reset_req, __ATOMIC_ACQUIRE) != 0u) {
         if (__atomic_exchange_n(&g_model_part_cache_reset_req, 0u, __ATOMIC_ACQ_REL) != 0u) {
@@ -739,18 +772,30 @@ inline void prereserve_empty_vec(StdVecU8* out, size_t bytes) {
     if (!mem)
         return;
     out->begin = mem;
-    out->end = mem;
-    out->cap = mem + bytes;
+    if (g_core_ctx.vec_size_abi) {
+        out->end = nullptr;
+        out->cap = reinterpret_cast<uint8_t*>(bytes);
+    } else {
+        out->end = mem;
+        out->cap = mem + bytes;
+    }
 }
 
 void* DT_WIN_ABI hook_serialize_save(const uint8_t* save_data, StdVecU8* out) {
     if (save_data && out && out->begin == nullptr) {
-        const uintptr_t ground_beg = *reinterpret_cast<const uintptr_t*>(save_data + kOffSaveGroundBegin);
-        const uintptr_t ground_end = *reinterpret_cast<const uintptr_t*>(save_data + kOffSaveGroundEnd);
-        const uintptr_t mach_beg = *reinterpret_cast<const uintptr_t*>(save_data + kOffSaveMachineBegin);
-        const uintptr_t mach_end = *reinterpret_cast<const uintptr_t*>(save_data + kOffSaveMachineEnd);
-        const size_t ground_bytes = (ground_end >= ground_beg) ? static_cast<size_t>(ground_end - ground_beg) : 0u;
-        const size_t mach_bytes = (mach_end >= mach_beg) ? static_cast<size_t>(mach_end - mach_beg) : 0u;
+        size_t ground_bytes = 0u;
+        size_t mach_bytes = 0u;
+        if (g_core_ctx.vec_size_abi) {
+            ground_bytes = static_cast<size_t>(rd_u64(save_data + kOffSaveGroundEnd));
+            mach_bytes = static_cast<size_t>(rd_u64(save_data + kOffSaveMachineEnd)) * 0x3E8u;
+        } else {
+            const uintptr_t ground_beg = *reinterpret_cast<const uintptr_t*>(save_data + kOffSaveGroundBegin);
+            const uintptr_t ground_end = *reinterpret_cast<const uintptr_t*>(save_data + kOffSaveGroundEnd);
+            const uintptr_t mach_beg = *reinterpret_cast<const uintptr_t*>(save_data + kOffSaveMachineBegin);
+            const uintptr_t mach_end = *reinterpret_cast<const uintptr_t*>(save_data + kOffSaveMachineEnd);
+            ground_bytes = (ground_end >= ground_beg) ? static_cast<size_t>(ground_end - ground_beg) : 0u;
+            mach_bytes = (mach_end >= mach_beg) ? static_cast<size_t>(mach_end - mach_beg) : 0u;
+        }
         prereserve_empty_vec(out, estimate_save_reserve_bytes(ground_bytes, mach_bytes));
     }
     return g_stock_serialize_save(save_data, out);
@@ -1108,7 +1153,8 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     if (!api || !api->resolve_rva || !api->hook_jump || !api->hook_call)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27489676) ? kCpuSim27489676
+    const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27601761) ? kCpuSim27601761
+                           : (g_core_ctx.build == GameBuild::Build27489676) ? kCpuSim27489676
                            : (g_core_ctx.build == GameBuild::Build27427751) ? kCpuSim27427751
                            : (g_core_ctx.build == GameBuild::Build27397682) ? kCpuSim27397682
                            : (g_core_ctx.build == GameBuild::Build27366926) ? kCpuSim27366926
@@ -1155,9 +1201,6 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     };
     static constexpr uint8_t kExpGroundResolveLayer[7] = {
         0x57u, 0x56u, 0x53u, 0x48u, 0x83u, 0xECu, 0x30u
-    };
-    static constexpr uint8_t kExpGroundClipSheetHeight[7] = {
-        0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC9u
     };
     static constexpr uint8_t kExpWorldReadSurfaceHeight[7] = {
         0x57u, 0x56u, 0x53u, 0x48u, 0x83u, 0xECu, 0x30u
@@ -1269,7 +1312,7 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     }
 
     rc = api->hook_jump(
-        p.ground_clip_sheet, kExpGroundClipSheetHeight, sizeof(kExpGroundClipSheetHeight),
+        p.ground_clip_sheet, p.exp_ground_clip_sheet, sizeof(p.exp_ground_clip_sheet),
         reinterpret_cast<void*>(&hook_ground_clip_sheet_height), nullptr
     );
     if (rc != DT_MOD_OK) {
@@ -1296,13 +1339,15 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
         return rc;
     }
 
-    rc = api->hook_jump(
-        p.world_ridge_factor, kExpPush8, sizeof(kExpPush8),
-        reinterpret_cast<void*>(&hook_world_ridge_factor), nullptr
-    );
-    if (rc != DT_MOD_OK) {
-        core_warn("cpu_sim_opt: failed to hook World::ridgeFactor");
-        return rc;
+    if (p.world_ridge_factor != 0u) {
+        rc = api->hook_jump(
+            p.world_ridge_factor, kExpPush8, sizeof(kExpPush8),
+            reinterpret_cast<void*>(&hook_world_ridge_factor), nullptr
+        );
+        if (rc != DT_MOD_OK) {
+            core_warn("cpu_sim_opt: failed to hook World::ridgeFactor");
+            return rc;
+        }
     }
 
     // 4. Install cached Model::findPartByName hook.

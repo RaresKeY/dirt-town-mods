@@ -66,6 +66,25 @@ struct MpGhostProfile {
     uint8_t exp_get_conn_info[6];
 };
 
+constexpr MpGhostProfile kMpGhost27601761 = {
+    0x1C73E10u, 0x1C73DB0u, 0x1203FE0u, 0x1CA23A0u, 0x1D3FF60u, 0x1B5FF80u,
+    0x21E7EC8u, 0x21E7EE0u, 0x21E7EA0u,
+    0x8B70D0u, 0x8B8F60u,
+    0x8B8120u, 0xB91A81u, 0xBFCE9Bu,
+    0x8BAE80u, 0xBA2304u, 0xBE3D75u,
+    0x8B3930u, 0xB94C71u,
+    0x8C0B50u, 0xBB958Cu,
+    0x8C14F0u, 0xB99D4Du,
+    0x8BA520u, 0xB95EC3u,
+    0x8C1DD0u, 0xBC161Au,
+    0xB97980u, 0xBC204Fu,
+    0xB95B00u, 0xBC2CF6u, 0xB95BEEu, 0xB95BB5u,
+    0xC008E0u, 0xB91650u, 0xB91183u,
+    0xC026D2u,
+    0xB942B0u, 0xB94880u,
+    {0xFFu, 0x15u, 0xC8u, 0x57u, 0x5Eu, 0x01u},
+};
+
 constexpr MpGhostProfile kMpGhost27267753 = {
     0x1B55180u, 0x1B55120u, 0x1183910u, 0x1B7F4C0u, 0x1C49180u, 0x1A1A220u,
     0x20EDDD8u, 0x20EDDF0u, 0x20EDDB0u,
@@ -308,6 +327,29 @@ inline void copy_bytes_local(uint8_t* dst, const uint8_t* src, size_t n) {
         dst[i] = src[i];
 }
 
+inline size_t vec_u8_len(const StdVecU8* v) {
+    if (!v || !v->begin)
+        return 0u;
+    if (dt_mp_opt::g_mp_ctx.vec_size_abi)
+        return reinterpret_cast<size_t>(v->end);
+    return (v->end >= v->begin) ? static_cast<size_t>(v->end - v->begin) : 0u;
+}
+
+inline size_t vec_u8_cap(const StdVecU8* v) {
+    if (!v || !v->begin)
+        return 0u;
+    if (dt_mp_opt::g_mp_ctx.vec_size_abi)
+        return reinterpret_cast<size_t>(v->cap);
+    return (v->cap >= v->begin) ? static_cast<size_t>(v->cap - v->begin) : 0u;
+}
+
+inline void vec_u8_set_len(StdVecU8* v, size_t len) {
+    if (dt_mp_opt::g_mp_ctx.vec_size_abi)
+        v->end = reinterpret_cast<uint8_t*>(len);
+    else
+        v->end = v->begin + len;
+}
+
 inline void prereserve_empty_vec(StdVecU8* out, size_t bytes) {
     if (!out || !g_game_new || bytes == 0u)
         return;
@@ -317,19 +359,20 @@ inline void prereserve_empty_vec(StdVecU8* out, size_t bytes) {
     if (!mem)
         return;
     out->begin = mem;
-    out->end = mem;
-    out->cap = mem + bytes;
+    if (dt_mp_opt::g_mp_ctx.vec_size_abi) {
+        out->end = nullptr;
+        out->cap = reinterpret_cast<uint8_t*>(bytes);
+    } else {
+        out->end = mem;
+        out->cap = mem + bytes;
+    }
 }
 
 inline bool ensure_vec_append_capacity(StdVecU8* out, size_t add_bytes, size_t min_alloc) {
     if (!out || !g_game_new)
         return false;
-    const size_t cur_len = (out->begin && out->end >= out->begin)
-                         ? static_cast<size_t>(out->end - out->begin)
-                         : 0u;
-    const size_t cur_cap = (out->begin && out->cap >= out->begin)
-                         ? static_cast<size_t>(out->cap - out->begin)
-                         : 0u;
+    const size_t cur_len = vec_u8_len(out);
+    const size_t cur_cap = vec_u8_cap(out);
     if (out->begin != nullptr && cur_len + add_bytes <= cur_cap)
         return true;
 
@@ -344,8 +387,13 @@ inline bool ensure_vec_append_capacity(StdVecU8* out, size_t add_bytes, size_t m
     if (out->begin != nullptr && g_game_delete != nullptr)
         g_game_delete(out->begin, cur_cap);
     out->begin = mem;
-    out->end = mem + cur_len;
-    out->cap = mem + new_cap;
+    if (dt_mp_opt::g_mp_ctx.vec_size_abi) {
+        out->end = reinterpret_cast<uint8_t*>(cur_len);
+        out->cap = reinterpret_cast<uint8_t*>(new_cap);
+    } else {
+        out->end = mem + cur_len;
+        out->cap = mem + new_cap;
+    }
     return true;
 }
 
@@ -391,7 +439,7 @@ inline uint32_t count_active_peers(const uint8_t* net) {
         return 0u;
     const auto& no = dt_mp_opt::g_mp_ctx.net_off;
     auto* const* beg = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_begin);
-    auto* const* end = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_end);
+    auto* const* end = dt_mp_opt::peer_iter_end(net, no, dt_mp_opt::g_mp_ctx.vec_size_abi);
     uint32_t count = 0u;
     for (auto* const* it = beg; it != end; ++it) {
         const uint8_t* peer = *it;
@@ -413,19 +461,16 @@ void DT_WIN_ABI hook_serialize_status_pkt6(const void* msg, StdVecU8* out) {
 void DT_WIN_ABI hook_serialize_bed_pkt8(const void* msg, StdVecU8* out) {
     if (msg && out && out->begin == nullptr) {
         const auto* base = static_cast<const uint8_t*>(msg);
-        const uintptr_t beg = *reinterpret_cast<const uintptr_t*>(base + 0x08u);
-        const uintptr_t end = *reinterpret_cast<const uintptr_t*>(base + 0x10u);
-        if (end > beg) {
+        const bool size_abi = dt_mp_opt::g_mp_ctx.vec_size_abi;
+        const size_t bed_count = dt_mp_opt::vec_elem_count(base + 0x08u, 0x88u, size_abi);
+        if (bed_count != 0u) {
             constexpr size_t kBedStride = 0x88u;
-            const size_t bed_count = static_cast<size_t>(end - beg) / kBedStride;
+            const uintptr_t beg = *reinterpret_cast<const uintptr_t*>(base + 0x08u);
             size_t total_cells = 0u;
             const size_t scan_beds = (bed_count > 1024u) ? 1024u : bed_count;
             for (size_t i = 0; i < scan_beds; ++i) {
                 const auto* bed = reinterpret_cast<const uint8_t*>(beg + i * kBedStride);
-                const uintptr_t c_beg = *reinterpret_cast<const uintptr_t*>(bed + 0x08u);
-                const uintptr_t c_end = *reinterpret_cast<const uintptr_t*>(bed + 0x10u);
-                if (c_end > c_beg)
-                    total_cells += static_cast<size_t>(c_end - c_beg) / 24u;
+                total_cells += dt_mp_opt::vec_elem_count(bed + 0x08u, 24u, size_abi);
             }
             prereserve_empty_vec(out, dt_mp_opt::estimate_bed_packet_bytes(bed_count, total_cells));
         }
@@ -436,8 +481,7 @@ void DT_WIN_ABI hook_serialize_bed_pkt8(const void* msg, StdVecU8* out) {
 // Pkt 0x04: exact 5 + 4*count bytes.
 void DT_WIN_ABI hook_serialize_pkt04(const void* msg, StdVecU8* out) {
     if (msg && out && out->begin == nullptr) {
-        const auto* vec = static_cast<const uintptr_t*>(msg);
-        const size_t count = (vec[1] > vec[0]) ? static_cast<size_t>(vec[1] - vec[0]) / 4u : 0u;
+        const size_t count = dt_mp_opt::vec_elem_count(msg, 4u, dt_mp_opt::g_mp_ctx.vec_size_abi);
         prereserve_empty_vec(out, dt_mp_opt::estimate_pkt04_bytes(count));
     }
     g_stock_serialize_pkt04(msg, out);
@@ -446,8 +490,7 @@ void DT_WIN_ABI hook_serialize_pkt04(const void* msg, StdVecU8* out) {
 // Pkt 0x0E (roster): entry stride 0x78 bytes.
 void DT_WIN_ABI hook_serialize_pkt0e(const void* msg, StdVecU8* out) {
     if (msg && out && out->begin == nullptr) {
-        const auto* vec = static_cast<const uintptr_t*>(msg);
-        const size_t entries = (vec[1] > vec[0]) ? static_cast<size_t>(vec[1] - vec[0]) / 0x78u : 0u;
+        const size_t entries = dt_mp_opt::vec_elem_count(msg, 0x78u, dt_mp_opt::g_mp_ctx.vec_size_abi);
         prereserve_empty_vec(out, dt_mp_opt::estimate_pkt0e_bytes(entries));
     }
     g_stock_serialize_pkt0e(msg, out);
@@ -457,9 +500,7 @@ void DT_WIN_ABI hook_serialize_pkt0e(const void* msg, StdVecU8* out) {
 void DT_WIN_ABI hook_serialize_pkt30(const void* msg, StdVecU8* out) {
     if (msg && out && out->begin == nullptr) {
         const auto* base = static_cast<const uint8_t*>(msg);
-        const uintptr_t beg = *reinterpret_cast<const uintptr_t*>(base + 0x18u);
-        const uintptr_t end = *reinterpret_cast<const uintptr_t*>(base + 0x20u);
-        const size_t pts = (end > beg) ? static_cast<size_t>(end - beg) / 24u : 0u;
+        const size_t pts = dt_mp_opt::vec_elem_count(base + 0x18u, 24u, dt_mp_opt::g_mp_ctx.vec_size_abi);
         prereserve_empty_vec(out, dt_mp_opt::estimate_pkt30_bytes(pts));
     }
     g_stock_serialize_pkt30(msg, out);
@@ -476,11 +517,7 @@ void DT_WIN_ABI hook_serialize_ghost_0b(const void* msg_void, StdVecU8* out) {
 
     const auto* msg = static_cast<const uint8_t*>(msg_void);
     const auto* grains_beg = *reinterpret_cast<const uint8_t* const*>(msg + 0x20u);
-    const auto* grains_end = *reinterpret_cast<const uint8_t* const*>(msg + 0x28u);
-    const size_t grain_bytes = (grains_end >= grains_beg)
-                             ? static_cast<size_t>(grains_end - grains_beg)
-                             : 0u;
-    const size_t grain_count = grain_bytes >> 3;
+    const size_t grain_count = dt_mp_opt::vec_elem_count(msg + 0x20u, 8u, dt_mp_opt::g_mp_ctx.vec_size_abi);
 
     if (grain_count > dt_mp_opt::kGhostMaxGrainsPerPacket) {
         prereserve_empty_vec(out, dt_mp_opt::kGhostPkt0BReserveBytes);
@@ -494,8 +531,9 @@ void DT_WIN_ABI hook_serialize_ghost_0b(const void* msg_void, StdVecU8* out) {
         return;
     }
 
-    dt_mp_opt::write_ghost_0b_header(msg, out->end);
-    out->end += dt_mp_opt::kGhostHeaderWireBytes;
+    const size_t cur_len = vec_u8_len(out);
+    dt_mp_opt::write_ghost_0b_header(msg, out->begin + cur_len);
+    vec_u8_set_len(out, cur_len + dt_mp_opt::kGhostHeaderWireBytes);
 
     uint8_t soa[dt_mp_opt::kGhostSoaMaxBytes];
     const size_t soa_len = dt_mp_opt::transpose_ghost_aos_to_soa(grains_beg, grain_count, soa);
@@ -526,7 +564,8 @@ void DT_WIN_ABI hook_serialize_mach_05(const uint8_t* msg, StdVecU8* out, int32_
         || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27366926
         || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27397682
         || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27427751
-        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27489676) {
+        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27489676
+        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27601761) {
         ensure_vec_append_capacity(out, dt_mp_opt::kMachPkt05ReserveBytes, dt_mp_opt::kMachPkt05ReserveBytes);
         if (g_stock_serialize_mach05)
             g_stock_serialize_mach05(msg, out, full_precision);
@@ -653,7 +692,7 @@ void DT_WIN_ABI hook_update_ghost_backoff(uint8_t* net) {
         return;
     const auto& no = dt_mp_opt::g_mp_ctx.net_off;
     auto* const* beg = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_begin);
-    auto* const* end = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_end);
+    auto* const* end = dt_mp_opt::peer_iter_end(net, no, dt_mp_opt::g_mp_ctx.vec_size_abi);
 
     const uint32_t active_peers = count_active_peers(net);
     dt_mp_opt::g_mp_state.active_peer_count = active_peers;
@@ -692,11 +731,11 @@ void DT_WIN_ABI hook_update_ghost_backoff(uint8_t* net) {
 // --- Hoisted broadcast & host-relay fast path (0xB210E0 & 0xB21690) ---
 
 void broadcast_impl(uint8_t* net, const StdVecU8* packet, const uint8_t* exclude_peer) {
-    if (!net || !packet || !packet->begin || packet->end <= packet->begin)
+    const size_t pkt_len = vec_u8_len(packet);
+    if (!net || !packet || !packet->begin || pkt_len == 0u)
         return;
 
     const uint8_t* pkt_data = packet->begin;
-    const size_t pkt_len = static_cast<size_t>(packet->end - packet->begin);
     const uint8_t pkt_type = pkt_data[0];
 
     // Hoist global channel-enable bitmask check once before scanning peers.
@@ -706,7 +745,7 @@ void broadcast_impl(uint8_t* net, const StdVecU8* packet, const uint8_t* exclude
         return;
 
     auto* const* peer_beg = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_begin);
-    auto* const* peer_end = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_end);
+    auto* const* peer_end = dt_mp_opt::peer_iter_end(net, no, dt_mp_opt::g_mp_ctx.vec_size_abi);
     if (peer_beg == peer_end) {
         dt_mp_opt::g_mp_state.active_peer_count = 0u;
         return;
@@ -906,6 +945,7 @@ __attribute__((used)) uint8_t DT_WIN_ABI dt_gso_conn_info_gate_cpp(
 }
 
 void dt_gso_conn_info_gate_asm();
+void dt_gso_conn_info_gate_27601761_asm();
 
 // Replaces 6-byte IAT call at 0xB88A3D (allocates private 32-byte Win64 shadow space; 0xC0(%rsp) = pre-sub 0xA0(%rsp) = rt_status).
 __asm__(
@@ -918,6 +958,20 @@ __asm__(
     "  .seh_stackalloc 0x20\n"
     "  .seh_endprologue\n"
     "  leaq 0xc0(%rsp), %r9\n"
+    "  call dt_gso_conn_info_gate_cpp\n"
+    "  addq $0x20, %rsp\n"
+    "  jmp *dt_gso_conn_info_continue(%rip)\n"
+    ".seh_endproc\n"
+
+    // Build 27601761 places rt_status at pre-sub 0x70(%rsp) (0x90(%rsp) after shadow space).
+    ".globl dt_gso_conn_info_gate_27601761_asm\n"
+    ".def dt_gso_conn_info_gate_27601761_asm; .scl 2; .type 32; .endef\n"
+    ".seh_proc dt_gso_conn_info_gate_27601761_asm\n"
+    "dt_gso_conn_info_gate_27601761_asm:\n"
+    "  subq $0x20, %rsp\n"
+    "  .seh_stackalloc 0x20\n"
+    "  .seh_endprologue\n"
+    "  leaq 0x90(%rsp), %r9\n"
     "  call dt_gso_conn_info_gate_cpp\n"
     "  addq $0x20, %rsp\n"
     "  jmp *dt_gso_conn_info_continue(%rip)\n"
@@ -972,7 +1026,8 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     if (!api)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27489676) ? kMpGhost27489676
+    const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27601761) ? kMpGhost27601761
+                            : (g_mp_ctx.build == MpGameBuild::Build27489676) ? kMpGhost27489676
                             : (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpGhost27427751
                             : (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpGhost27397682
                             : (g_mp_ctx.build == MpGameBuild::Build27366926) ? kMpGhost27366926
@@ -997,11 +1052,12 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     g_iat_set_global_cfg_int32 = static_cast<void* const*>(api->resolve_rva(p.iat_set_global_cfg_int32));
     g_iat_get_conn_info = static_cast<void* const*>(api->resolve_rva(p.iat_get_connection_info));
 
-    // Public 27366926 and Staging 3 pass a byte span in RDX/R8, replacing the two vector arguments.
+    // Public 27366926, Staging 3, and Staging 4 pass a byte span in RDX/R8, replacing the two vector arguments.
     const bool uses_span = g_mp_ctx.build == MpGameBuild::Build27366926
                         || g_mp_ctx.build == MpGameBuild::Build27397682
                         || g_mp_ctx.build == MpGameBuild::Build27427751
-                        || g_mp_ctx.build == MpGameBuild::Build27489676;
+                        || g_mp_ctx.build == MpGameBuild::Build27489676
+                        || g_mp_ctx.build == MpGameBuild::Build27601761;
     void* deflater = api->resolve_rva(p.deflate_wrapper);
     g_deflate_span = uses_span ? reinterpret_cast<DeflateSpanFn>(deflater) : nullptr;
     g_deflate_wrapper = uses_span ? nullptr : reinterpret_cast<DeflateWrapperFn>(deflater);
@@ -1020,7 +1076,10 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     // 2. 1 Hz Steam GetConnectionInfo cadence gate + outbound queue caching (6 bytes).
     DT_GSO_CHECK_OK(api->hook_jump(
         p.site_get_conn_info_call, p.exp_get_conn_info, sizeof(p.exp_get_conn_info),
-        reinterpret_cast<void*>(&dt_gso_conn_info_gate_asm), &dt_gso_conn_info_continue), "get_conn_info_gate");
+        reinterpret_cast<void*>(g_mp_ctx.build == MpGameBuild::Build27601761
+            ? &dt_gso_conn_info_gate_27601761_asm
+            : &dt_gso_conn_info_gate_asm),
+        &dt_gso_conn_info_continue), "get_conn_info_gate");
 
     // 3. Hoisted broadcast & host-relay fast paths (12-byte verified prologues).
     static constexpr uint8_t kExpBroadcastPrologue[12] = {
@@ -1083,8 +1142,12 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
         reinterpret_cast<void**>(&g_stock_send_loose_grains)), "send_loose_grains");
 
     static constexpr uint8_t kExpGhostCapCmp[6] = {0x48u, 0x83u, 0xF8u, 0x20u, 0x76u, 0xBBu};
+    static constexpr uint8_t kExpGhostCapCmp27601761[6] = {0x48u, 0x83u, 0xF8u, 0x20u, 0x76u, 0xC1u};
+    const uint8_t* exp_ghost_cap_cmp = (g_mp_ctx.build == MpGameBuild::Build27601761)
+        ? kExpGhostCapCmp27601761
+        : kExpGhostCapCmp;
     DT_GSO_CHECK_OK(api->hook_jump(
-        p.ghost_pkt_cap_cmp, kExpGhostCapCmp, sizeof(kExpGhostCapCmp),
+        p.ghost_pkt_cap_cmp, exp_ghost_cap_cmp, sizeof(kExpGhostCapCmp),
         reinterpret_cast<void*>(&dt_gso_ghost_pkt_cap_asm), &dt_gso_ghost_cap_done), "ghost_pkt_cap");
 
     // 7. Single-pass cached-F16 machine-state (0x05) serializer.

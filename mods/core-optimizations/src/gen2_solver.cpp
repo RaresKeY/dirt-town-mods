@@ -15,6 +15,7 @@
 
 extern "C" {
 extern void* dt_ptr_dt_gen2_stock_aligned_delete;
+extern uint8_t dt_gen2_vec_size_abi;
 }
 
 namespace dt_chain {
@@ -157,20 +158,55 @@ inline void zero_bytes_32(void* dst, size_t bytes) noexcept {
 }
 
 // Match libstdc++ std::vector<T>::resize(n) semantics using the game's operator new/delete.
+// Engine vectors switched from {begin, end, cap} to {data, size, cap} on build 27601761.
+template <typename T>
+inline size_t gen2_vec_size(const RawVec<T>& v) noexcept {
+    if (dt_gen2_vec_size_abi != 0u) {
+        return static_cast<size_t>(reinterpret_cast<uintptr_t>(v.end));
+    }
+    return v.size();
+}
+
+template <typename T>
+inline size_t gen2_vec_capacity(const RawVec<T>& v) noexcept {
+    if (dt_gen2_vec_size_abi != 0u) {
+        return static_cast<size_t>(reinterpret_cast<uintptr_t>(v.cap));
+    }
+    return v.capacity();
+}
+
+template <typename T>
+inline void gen2_vec_set_size(RawVec<T>& v, size_t n) noexcept {
+    if (dt_gen2_vec_size_abi != 0u) {
+        v.end = reinterpret_cast<T*>(static_cast<uintptr_t>(n));
+    } else {
+        v.end = v.begin + n;
+    }
+}
+
+template <typename T>
+inline void gen2_vec_set_cap(RawVec<T>& v, size_t cap) noexcept {
+    if (dt_gen2_vec_size_abi != 0u) {
+        v.cap = reinterpret_cast<T*>(static_cast<uintptr_t>(cap));
+    } else {
+        v.cap = v.begin + cap;
+    }
+}
+
 template <typename T>
 inline void vec_resize_zero_preserve(RawVec<T>& v, size_t n) noexcept {
-    const size_t cur_sz = v.size();
+    const size_t cur_sz = gen2_vec_size(v);
     if (n == cur_sz) {
         return;
     }
     if (n < cur_sz) {
-        v.end = v.begin + n;
+        gen2_vec_set_size(v, n);
         return;
     }
-    const size_t cur_cap = v.capacity();
+    const size_t cur_cap = gen2_vec_capacity(v);
     if (n <= cur_cap) {
         zero_bytes_32(v.begin + cur_sz, (n - cur_sz) * sizeof(T));
-        v.end = v.begin + n;
+        gen2_vec_set_size(v, n);
         return;
     }
     const size_t delta = n - cur_sz;
@@ -185,8 +221,8 @@ inline void vec_resize_zero_preserve(RawVec<T>& v, size_t n) noexcept {
         dt_chain_free(v.begin, cur_cap * sizeof(T));
     }
     v.begin = mem;
-    v.end = mem + n;
-    v.cap = mem + new_cap;
+    gen2_vec_set_size(v, n);
+    gen2_vec_set_cap(v, new_cap);
 }
 
 template <int Col, int Dim>
@@ -509,7 +545,7 @@ DT_MS_ABI uint8_t dt_gen2_block4_factor(const RawVec<Mat4d>* diag,
                                         const RawVec<Mat4d>* upper,
                                         RawVec<Mat4d>* out_inv_diag,
                                         RawVec<Mat4d>* out_upper_mult) {
-    const size_t n = diag->size();
+    const size_t n = gen2_vec_size(*diag);
     vec_resize_zero_preserve(*out_inv_diag, n);
     vec_resize_zero_preserve(*out_upper_mult, n);
     if (n == 0) {
@@ -588,7 +624,7 @@ DT_MS_ABI void dt_gen2_block4_solve(const RawVec<Mat4d>* inv_diag,
                                     const RawVec<Vec4d>* rhs,
                                     RawVec<Vec4d>* out_x,
                                     RawVec<Vec4d>* scratch_y) {
-    const size_t n = inv_diag->size();
+    const size_t n = gen2_vec_size(*inv_diag);
     vec_resize_zero_preserve(*out_x, n);
     vec_resize_zero_preserve(*scratch_y, n);
     if (n == 0) {

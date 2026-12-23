@@ -963,6 +963,74 @@ void test_pkt0c_and_pkt14_cohort_caches() {
     std::printf("[PASS] test_pkt0c_and_pkt14_cohort_caches (0x0C hits=112/112, 0x14 hits=224/224)\n");
 }
 
+void test_pkt07_vec_size_abi() {
+    // Build 27601761 stores CellDiffEntry sublayer vectors as {data, elem_count, elem_cap}
+    // where elem_count is a count of 32-byte sublayer records, not an end pointer.
+    std::vector<uint8_t> sub0(2u * dt_mp_opt::kPkt07SublayerBytes);
+    std::vector<uint8_t> sub1(1u * dt_mp_opt::kPkt07SublayerBytes);
+    for (size_t i = 0u; i < sub0.size(); ++i)
+        sub0[i] = static_cast<uint8_t>(0x10u + i);
+    for (size_t i = 0u; i < sub1.size(); ++i)
+        sub1[i] = static_cast<uint8_t>(0x80u + i);
+
+    std::vector<dt_mp_opt::CellDiffEntry> size_entries(3u);
+    std::vector<dt_mp_opt::CellDiffEntry> ptr_entries(3u);
+    for (auto& e : size_entries) std::memset(&e, 0, sizeof(e));
+    for (auto& e : ptr_entries) std::memset(&e, 0, sizeof(e));
+
+    const uint32_t ids[3] = {50u, 10u, 35u};
+    for (size_t i = 0u; i < 3u; ++i) {
+        size_entries[i].cell_idx = ids[i];
+        ptr_entries[i].cell_idx = ids[i];
+        for (size_t b = 0u; b < 32u; ++b) {
+            const uint8_t v = static_cast<uint8_t>(i * 19u + b);
+            size_entries[i].payload[b] = v;
+            ptr_entries[i].payload[b] = v;
+        }
+    }
+    // Entry 0: 2 sublayers
+    size_entries[0].sub_beg = sub0.data();
+    size_entries[0].sub_end = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(2u));
+    size_entries[0].sub_cap = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(4u));
+    ptr_entries[0].sub_beg = sub0.data();
+    ptr_entries[0].sub_end = sub0.data() + sub0.size();
+    ptr_entries[0].sub_cap = ptr_entries[0].sub_end;
+    // Entry 1: empty (non-null data with 0 count, and null data with stale count ignored)
+    size_entries[1].sub_beg = nullptr;
+    size_entries[1].sub_end = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(99u));
+    ptr_entries[1].sub_beg = nullptr;
+    ptr_entries[1].sub_end = nullptr;
+    // Entry 2: 1 sublayer
+    size_entries[2].sub_beg = sub1.data();
+    size_entries[2].sub_end = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(1u));
+    size_entries[2].sub_cap = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(1u));
+    ptr_entries[2].sub_beg = sub1.data();
+    ptr_entries[2].sub_end = sub1.data() + sub1.size();
+    ptr_entries[2].sub_cap = ptr_entries[2].sub_end;
+
+    assert(dt_mp_opt::cell_sub_bytes(size_entries[0], true) == sub0.size());
+    assert(dt_mp_opt::cell_sub_bytes(size_entries[1], true) == 0u);
+    assert(dt_mp_opt::cell_sub_bytes(size_entries[2], true) == sub1.size());
+    assert(dt_mp_opt::cell_sub_bytes(ptr_entries[0], false) == sub0.size());
+    assert(dt_mp_opt::cell_sub_bytes(ptr_entries[1], false) == 0u);
+    assert(dt_mp_opt::cell_sub_bytes(ptr_entries[2], false) == sub1.size());
+
+    const size_t size_raw_total = dt_mp_opt::compute_pkt07_raw_size(size_entries.data(), 3u, true);
+    const size_t ptr_raw_total = dt_mp_opt::compute_pkt07_raw_size(ptr_entries.data(), 3u, false);
+    assert(size_raw_total == ptr_raw_total);
+    assert(size_raw_total == 3u * dt_mp_opt::kPkt07PlaneCount + sub0.size() + sub1.size());
+
+    std::vector<uint32_t> idx_a(3u), tmp_a(3u), idx_b(3u), tmp_b(3u);
+    std::vector<uint8_t> raw_a(size_raw_total, 0u), raw_b(ptr_raw_total, 0u);
+    size_t len_a = 0u, len_b = 0u;
+    assert(dt_mp_opt::encode_pkt07_raw_planes(
+        size_entries.data(), 3u, idx_a.data(), tmp_a.data(), raw_a.data(), raw_a.size(), len_a, true));
+    assert(dt_mp_opt::encode_pkt07_raw_planes(
+        ptr_entries.data(), 3u, idx_b.data(), tmp_b.data(), raw_b.data(), raw_b.size(), len_b, false));
+    assert(len_a == len_b && raw_a == raw_b);
+    std::printf("[PASS] test_pkt07_vec_size_abi ({data,size,cap} == {begin,end,cap}, %zu bytes)\n", len_a);
+}
+
 } // namespace
 
 int main() {
@@ -973,6 +1041,7 @@ int main() {
     test_whole_block_dedup_oracle_and_bench();
     test_pkt0c_dual_build_wire_headers();
     test_pkt0c_and_pkt14_cohort_caches();
+    test_pkt07_vec_size_abi();
     std::printf("ALL mp_terrain_opt host tests PASSED.\n");
     return 0;
 }

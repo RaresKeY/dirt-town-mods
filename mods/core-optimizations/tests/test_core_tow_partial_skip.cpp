@@ -438,4 +438,5 @@ int main() {
     test_profile(GameBuild::Build27397682, kBuild27397682, kBuild27397682Sha, 6, kStaging3);
     test_profile(GameBuild::Build27427751, kBuild27427751, kBuild27427751Sha, 6, kStaging3);
     test_profile(GameBuild::Build27489676, kBuild27489676, kBuild27489676Sha, 6, kStaging3);
+    test_profile(GameBuild::Build27601761, kBuild27601761, kBuild27601761Sha, 5, kStaging3);
 }

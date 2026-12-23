@@ -270,18 +270,20 @@ void test_build_layouts_and_relay_bounds() {
     constexpr auto staging = net_offsets_for(MpGameBuild::Build27397682);
     constexpr auto staging_new = net_offsets_for(MpGameBuild::Build27427751);
     constexpr auto staging_latest = net_offsets_for(MpGameBuild::Build27489676);
+    constexpr auto staging4 = net_offsets_for(MpGameBuild::Build27601761);
     static_assert(previous.peers_begin == 0x1440 && previous.peer_queue == 0x130);
     static_assert(previous.peer_terrain_set == 0x290 && previous.peer_backoff == 0x31C);
     static_assert(current.relay_table_size == 0x35 && staging.relay_table_size == 0x3A
-                  && staging_new.relay_table_size == 0x3A && staging_latest.relay_table_size == 0x3A);
+                  && staging_new.relay_table_size == 0x3A && staging_latest.relay_table_size == 0x3A
+                  && staging4.relay_table_size == 0x3A);
     static_assert(kStockMaxDispatchOpcode == staging.relay_table_size);
-    for (const auto& offsets : {current, staging, staging_new, staging_latest}) {
+    for (const auto& offsets : {current, staging, staging_new, staging_latest, staging4}) {
         assert(offsets.peers_begin == 0x1460 && offsets.peers_end == 0x1468);
         assert(offsets.tick_div == 0x15B8 && offsets.last_status_tick == 0x1618);
         assert(offsets.stat_slot_base == 0x1798 && offsets.is_host == 0x1BBC);
         assert(offsets.peer_queue == 0x140 && offsets.peer_terrain_set == 0x2A0 && offsets.peer_backoff == 0x32C);
     }
-    for (const auto& offsets : {previous, current, staging, staging_new, staging_latest}) {
+    for (const auto& offsets : {previous, current, staging, staging_new, staging_latest, staging4}) {
         std::vector<uint8_t> table(offsets.relay_table_size, 1u);
         for (unsigned op = 0; op <= 255; ++op) {
             const uint8_t packet = static_cast<uint8_t>(op);

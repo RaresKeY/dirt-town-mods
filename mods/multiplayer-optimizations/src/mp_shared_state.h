@@ -22,6 +22,8 @@
 
 namespace dt_mp_opt {
 
+constexpr char kBuild27601761Sha[] =
+    "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27489676Sha[] =
     "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] =
@@ -51,6 +53,7 @@ enum class MpGameBuild : uint8_t {
     Build27397682 = 6,
     Build27427751 = 7,
     Build27489676 = 8,
+    Build27601761 = 9,
 };
 
 constexpr uint32_t kMaxPlayers = 16u;
@@ -130,6 +133,7 @@ struct MpNetOffsets {
 
 constexpr MpNetOffsets net_offsets_for(MpGameBuild build) {
     switch (build) {
+        case MpGameBuild::Build27601761:
         case MpGameBuild::Build27489676:
         case MpGameBuild::Build27427751:
         case MpGameBuild::Build27397682:
@@ -158,7 +162,41 @@ struct MpRuntimeContext {
     bool verbose = false;
     MpGameBuild build = MpGameBuild::Build27184849;
     MpNetOffsets net_off{};
+    // Build 27601761 switched engine vectors from {begin, end, cap} to {data, size, cap}.
+    bool vec_size_abi = false;
 };
+
+// Build-gated engine vector accessors (supports both legacy {begin, end, cap} and
+// Staging 4 27601761 {data, size, cap} layouts over the same 24-byte footprint).
+inline size_t vec_byte_len(const void* vec_ptr, bool size_abi) {
+    if (!vec_ptr)
+        return 0u;
+    const auto* raw = static_cast<const uintptr_t*>(vec_ptr);
+    if (!raw[0])
+        return 0u;
+    if (size_abi)
+        return static_cast<size_t>(raw[1]);
+    return (raw[1] >= raw[0]) ? static_cast<size_t>(raw[1] - raw[0]) : 0u;
+}
+
+inline size_t vec_elem_count(const void* vec_ptr, size_t elem_size, bool size_abi) {
+    if (!vec_ptr || elem_size == 0u)
+        return 0u;
+    const auto* raw = static_cast<const uintptr_t*>(vec_ptr);
+    if (!raw[0])
+        return 0u;
+    if (size_abi)
+        return static_cast<size_t>(raw[1]);
+    return (raw[1] >= raw[0]) ? (static_cast<size_t>(raw[1] - raw[0]) / elem_size) : 0u;
+}
+
+inline uint8_t* const* peer_iter_end(const uint8_t* net, const MpNetOffsets& no, bool size_abi) {
+    auto* const* beg = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_begin);
+    if (!size_abi)
+        return *reinterpret_cast<uint8_t* const* const*>(net + no.peers_end);
+    const size_t count = *reinterpret_cast<const size_t*>(net + no.peers_end);
+    return beg ? (beg + count) : nullptr;
+}
 
 extern MpRuntimeContext g_mp_ctx;
 extern MpSharedState g_mp_state;

@@ -370,14 +370,18 @@ inline void stable_sort_cell_indices(
     }
 }
 
-inline size_t compute_pkt07_raw_size(const CellDiffEntry* entries, size_t count) {
+inline size_t cell_sub_bytes(const CellDiffEntry& entry, bool vec_size_abi) {
+    if (vec_size_abi)
+        return entry.sub_beg ? (reinterpret_cast<size_t>(entry.sub_end) << 5u) : 0u;
+    const uintptr_t b = reinterpret_cast<uintptr_t>(entry.sub_beg);
+    const uintptr_t e = reinterpret_cast<uintptr_t>(entry.sub_end);
+    return (e > b) ? static_cast<size_t>(e - b) : 0u;
+}
+
+inline size_t compute_pkt07_raw_size(const CellDiffEntry* entries, size_t count, bool vec_size_abi = false) {
     size_t sub_bytes = 0u;
-    for (size_t i = 0u; i < count; ++i) {
-        const uintptr_t b = reinterpret_cast<uintptr_t>(entries[i].sub_beg);
-        const uintptr_t e = reinterpret_cast<uintptr_t>(entries[i].sub_end);
-        if (e > b)
-            sub_bytes += static_cast<size_t>(e - b);
-    }
+    for (size_t i = 0u; i < count; ++i)
+        sub_bytes += cell_sub_bytes(entries[i], vec_size_abi);
     return count * kPkt07PlaneCount + sub_bytes;
 }
 
@@ -390,13 +394,14 @@ inline bool encode_pkt07_raw_planes(
     uint32_t* sort_tmp,
     uint8_t* raw_out,
     size_t raw_cap,
-    size_t& out_raw_len
+    size_t& out_raw_len,
+    bool vec_size_abi = false
 ) {
     out_raw_len = 0u;
     if (count == 0u)
         return true;
 
-    const size_t total_raw = compute_pkt07_raw_size(entries, count);
+    const size_t total_raw = compute_pkt07_raw_size(entries, count, vec_size_abi);
     if (total_raw > raw_cap)
         return false;
 
@@ -432,9 +437,7 @@ inline bool encode_pkt07_raw_planes(
             plane2[i + k] = static_cast<uint8_t>((delta >> 16) & 0xFFu);
             plane3[i + k] = static_cast<uint8_t>((delta >> 24) & 0xFFu);
 
-            const uintptr_t sb = reinterpret_cast<uintptr_t>(entry.sub_beg);
-            const uintptr_t se = reinterpret_cast<uintptr_t>(entry.sub_end);
-            const size_t sub_bytes = (se > sb) ? static_cast<size_t>(se - sb) : 0u;
+            const size_t sub_bytes = cell_sub_bytes(entry, vec_size_abi);
             if ((sub_bytes & 31u) != 0u || (sub_bytes >> 5u) > 255u) {
                 out_raw_len = 0u;
                 return false;
@@ -481,9 +484,7 @@ inline bool encode_pkt07_raw_planes(
         for (size_t b = 0u; b < 32u; ++b)
             payload_planes[b * count + i] = entry.payload[b];
 
-        const uintptr_t sb = reinterpret_cast<uintptr_t>(entry.sub_beg);
-        const uintptr_t se = reinterpret_cast<uintptr_t>(entry.sub_end);
-        const size_t sub_bytes = (se > sb) ? static_cast<size_t>(se - sb) : 0u;
+        const size_t sub_bytes = cell_sub_bytes(entry, vec_size_abi);
         if ((sub_bytes & 31u) != 0u || (sub_bytes >> 5u) > 255u) {
             out_raw_len = 0u;
             return false;
