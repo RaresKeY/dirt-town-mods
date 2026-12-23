@@ -1290,7 +1290,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "5cfc1fd973216c5ea9fc73920d358afe46beb831b46f651a7ab3c08cae633fb8",
+          "dll_sha256": "96469995c29c738ee025edc713dd722dd942e6271ca5b60b0ccbe1432e871b10",
           "sites": [
             [
               9303010,
@@ -4374,7 +4374,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "5cfc1fd973216c5ea9fc73920d358afe46beb831b46f651a7ab3c08cae633fb8",
+          "dll_sha256": "96469995c29c738ee025edc713dd722dd942e6271ca5b60b0ccbe1432e871b10",
           "sites": [
             [
               7380071,
@@ -7188,7 +7188,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "5cfc1fd973216c5ea9fc73920d358afe46beb831b46f651a7ab3c08cae633fb8",
+          "dll_sha256": "96469995c29c738ee025edc713dd722dd942e6271ca5b60b0ccbe1432e871b10",
           "sites": [
             [
               9138509,
@@ -7665,10 +7665,10 @@
               "d0ea5d4653da4a3ea9974f37eee8be02861f7450c4a37fb4d6d47a8389d8b53d"
             ],
             [
-              16055852,
+              16055817,
               5,
               "hook_call",
-              "e5ee409c548c790814952819ce5e98f4d18b5722b3b09991bb04c486bf530371"
+              "c1e8ca3498068c6329bfcf284388a463ae056c24932e67b3021193ec181ff05f"
             ],
             [
               16055861,
@@ -10074,7 +10074,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "5cfc1fd973216c5ea9fc73920d358afe46beb831b46f651a7ab3c08cae633fb8",
+          "dll_sha256": "96469995c29c738ee025edc713dd722dd942e6271ca5b60b0ccbe1432e871b10",
           "sites": [
             [
               8526103,
@@ -13146,7 +13146,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "5cfc1fd973216c5ea9fc73920d358afe46beb831b46f651a7ab3c08cae633fb8",
+          "dll_sha256": "96469995c29c738ee025edc713dd722dd942e6271ca5b60b0ccbe1432e871b10",
           "sites": [
             [
               7579671,
@@ -16002,7 +16002,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "5cfc1fd973216c5ea9fc73920d358afe46beb831b46f651a7ab3c08cae633fb8",
+          "dll_sha256": "96469995c29c738ee025edc713dd722dd942e6271ca5b60b0ccbe1432e871b10",
           "sites": [
             [
               8620631,
@@ -18936,7 +18936,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "5cfc1fd973216c5ea9fc73920d358afe46beb831b46f651a7ab3c08cae633fb8",
+          "dll_sha256": "96469995c29c738ee025edc713dd722dd942e6271ca5b60b0ccbe1432e871b10",
           "sites": [
             [
               9344354,
@@ -22443,7 +22443,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "5cfc1fd973216c5ea9fc73920d358afe46beb831b46f651a7ab3c08cae633fb8",
+          "dll_sha256": "96469995c29c738ee025edc713dd722dd942e6271ca5b60b0ccbe1432e871b10",
           "sites": [
             [
               8293207,
@@ -25371,7 +25371,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "5cfc1fd973216c5ea9fc73920d358afe46beb831b46f651a7ab3c08cae633fb8",
+          "dll_sha256": "96469995c29c738ee025edc713dd722dd942e6271ca5b60b0ccbe1432e871b10",
           "sites": [
             [
               8939954,
@@ -28305,7 +28305,7 @@
           ]
         },
         "multiplayer-optimizations": {
-          "dll_sha256": "5cfc1fd973216c5ea9fc73920d358afe46beb831b46f651a7ab3c08cae633fb8",
+          "dll_sha256": "96469995c29c738ee025edc713dd722dd942e6271ca5b60b0ccbe1432e871b10",
           "sites": [
             [
               9247650,

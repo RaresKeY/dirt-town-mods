@@ -1258,6 +1258,23 @@ def verify_disassembly_struct_contracts(
                     f"mp_cap_16p avatar_reset_off=+0x{av_reset:X} (init=0x{av_init_off:X}, stride=0x{av_stride:X})"
                 )
 
+    # 7c. mp_cap_16p call_set_avatar_name must target 2-arg SetMachineName(Machine+0x8, StdString*),
+    # NOT 3-arg add_machine(World*, Machine*, MachineSpec*) which clobbers %r8.
+    san_site = int(cap["call_set_avatar_name"])  # type: ignore[arg-type]
+    san_tgt = int(cap["set_machine_name"])  # type: ignore[arg-type]
+    san_dis = dis(san_site - 0x0C, 0x11)
+    if (
+        not re.search(r"leaq?\s+0x8\(%\w+\),\s*%rcx\b", san_dis, re.I)
+        or re.search(r",\s*%r8\b", san_dis, re.I)
+        or not re.search(rf"callq?\s+0x{pe.image_base + san_tgt:x}\b", san_dis, re.I)
+    ):
+        errors.append(
+            f"DISASM CONTRACT FAIL mp_cap_16p call_set_avatar_name @ 0x{san_site:X} -> 0x{san_tgt:X}: "
+            "expected 2-arg SetMachineName(lea 0x8(%reg), %rcx) without %r8"
+        )
+    else:
+        passed.append(f"mp_cap_16p call_set_avatar_name @ 0x{san_site:X} -> 0x{san_tgt:X}")
+
     # 8. sim_hz float == 60.0f
     hz_bytes = pe.read_rva(int(ghost["sim_hz_float"]), 4)  # type: ignore[arg-type]
     if hz_bytes is None or struct.unpack("<f", hz_bytes)[0] != 60.0:
