@@ -1434,6 +1434,39 @@ void test_dlss_async_init_state_machine() {
     std::printf("DLSS async preload/init state machine & multithreaded stress tests passed.\n");
 }
 
+void test_world_vec_abi_decoding() {
+    constexpr size_t kDrawStride = 0x120u;
+    constexpr size_t kRangeStride = 16u;
+    constexpr size_t kAvatarStride = 32u;
+    alignas(16) uint8_t draw_buf[kDrawStride * 4]{};
+    alignas(16) uint8_t range_buf[kRangeStride * 3]{};
+    alignas(16) uint8_t avatar_buf[kAvatarStride * 2]{};
+    const auto draw_base = reinterpret_cast<uintptr_t>(draw_buf);
+    const auto range_base = reinterpret_cast<uintptr_t>(range_buf);
+    const auto avatar_base = reinterpret_cast<uintptr_t>(avatar_buf);
+
+    auto decode_count = [](uintptr_t first, uintptr_t second, size_t elem_size, bool size_abi) -> size_t {
+        if (!first)
+            return 0u;
+        if (size_abi)
+            return static_cast<size_t>(second);
+        return second >= first ? static_cast<size_t>((second - first) / elem_size) : 0u;
+    };
+
+    // Legacy {begin, end, cap}
+    expect(decode_count(draw_base, draw_base + 4u * kDrawStride, kDrawStride, false) == 4u, "legacy draw count");
+    expect(decode_count(range_base, range_base + 3u * kRangeStride, kRangeStride, false) == 3u, "legacy tow range count");
+    expect(decode_count(avatar_base, avatar_base + 2u * kAvatarStride, kAvatarStride, false) == 2u, "legacy avatar count");
+    expect(decode_count(draw_base, draw_base - kDrawStride, kDrawStride, false) == 0u, "legacy inverted pointers");
+
+    // Staging 4 (27601761) {data, size, cap}
+    expect(decode_count(draw_base, 4u, kDrawStride, true) == 4u, "size-abi draw count");
+    expect(decode_count(range_base, 3u, kRangeStride, true) == 3u, "size-abi tow range count");
+    expect(decode_count(avatar_base, 2u, kAvatarStride, true) == 2u, "size-abi avatar count");
+    expect(decode_count(0u, 5u, kDrawStride, true) == 0u, "size-abi null data");
+    std::printf("World {begin,end,cap} vs {data,size,cap} ABI decoding tests passed.\n");
+}
+
 } // namespace
 
 int main() {
@@ -1446,6 +1479,7 @@ int main() {
     test_dlss_fxaa_skip_contract();
     test_mip_bias_env_parsing_and_custom_mv_queue();
     test_dlss_async_init_state_machine();
+    test_world_vec_abi_decoding();
     if (failures != 0) {
         std::fprintf(stderr, "TOTAL FAILURES: %d\n", failures);
         return 1;

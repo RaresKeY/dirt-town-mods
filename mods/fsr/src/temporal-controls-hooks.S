@@ -1,7 +1,8 @@
 .text
 .globl dt_temporal_graphics_hook, dt_temporal_read_settings_hook, dt_temporal_write_settings_hook
 .globl dt_temporal_graphics_hook_27184849, dt_temporal_read_settings_hook_27184849, dt_temporal_write_settings_hook_27184849
-.globl dt_temporal_graphics_hook_27267753
+.globl dt_temporal_graphics_hook_27267753, dt_temporal_graphics_hook_27601761
+.globl dt_temporal_read_settings_hook_27601761, dt_temporal_write_settings_hook_27601761
 
 dt_temporal_graphics_hook:
 .seh_proc dt_temporal_graphics_hook
@@ -42,6 +43,19 @@ dt_temporal_graphics_hook_27267753:
     jmp dt_temporal_graphics_continue
 .seh_endproc
 
+dt_temporal_graphics_hook_27601761:
+.seh_proc dt_temporal_graphics_hook_27601761
+    /* Build 27601761: RBX points to settings (+0x2C = render_scale), 0xCC(%rsp) -> 0xEC(%rsp) = row_height. */
+    subq $0x20, %rsp
+    .seh_stackalloc 32
+    .seh_endprologue
+    leaq 0x2c(%rbx), %rcx
+    vmovss 0xec(%rsp), %xmm1
+    call dt_temporal_graphics
+    addq $0x20, %rsp
+    jmp dt_temporal_graphics_continue
+.seh_endproc
+
 dt_temporal_read_settings_hook:
 .seh_proc dt_temporal_read_settings_hook
     /* Build 27140130: RSI = TOML end iterator, RBX + 0x24 = render_scale. */
@@ -76,4 +90,30 @@ dt_temporal_write_settings_hook:
 dt_temporal_write_settings_hook_27184849:
     /* Build 27184849: stock machine-settings writer keeps open FILE* in R15. */
     movq %r15, %rdx
+    jmp dt_temporal_write_settings
+
+dt_temporal_read_settings_hook_27601761:
+.seh_proc dt_temporal_read_settings_hook_27601761
+    /* Build 27601761: hooked at `call toml_v2_find(rcx=cfg_ctx, rdx=&stock_key)`.
+     * Preserve rcx/rdx across dt_temporal_read_settings_v2, then execute the original lookup. */
+    pushq %rcx
+    .seh_pushreg %rcx
+    pushq %rdx
+    .seh_pushreg %rdx
+    subq $0x20, %rsp
+    .seh_stackalloc 32
+    .seh_endprologue
+    xorl %r8d, %r8d
+    leaq 0x2c(%rbx), %r9
+    call dt_temporal_read_settings_v2
+    addq $0x20, %rsp
+    popq %rdx
+    popq %rcx
+    call dt_stock_toml_find
+    jmp dt_temporal_read_continue
+.seh_endproc
+
+dt_temporal_write_settings_hook_27601761:
+    /* Build 27601761: stock machine-settings writer keeps open FILE* in RDI. */
+    movq %rdi, %rdx
     jmp dt_temporal_write_settings

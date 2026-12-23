@@ -86,10 +86,34 @@ static void test_fsr_custom_mv_queue() {
     assert(dt_mv::should_replay_custom_draw(q.current_frame().draws[0], *prior, cam1, cam0));
 }
 
+static void test_world_vec_abi_decoding() {
+    constexpr size_t kDrawStride = 0x120u;
+    constexpr size_t kAvatarStride = 32u;
+    alignas(16) uint8_t draw_buf[kDrawStride * 4]{};
+    alignas(16) uint8_t avatar_buf[kAvatarStride * 2]{};
+    const auto draw_base = reinterpret_cast<uintptr_t>(draw_buf);
+    const auto avatar_base = reinterpret_cast<uintptr_t>(avatar_buf);
+
+    auto decode_count = [](uintptr_t first, uintptr_t second, size_t elem_size, bool size_abi) -> size_t {
+        if (!first)
+            return 0u;
+        if (size_abi)
+            return static_cast<size_t>(second);
+        return second >= first ? static_cast<size_t>((second - first) / elem_size) : 0u;
+    };
+
+    assert(decode_count(draw_base, draw_base + 4u * kDrawStride, kDrawStride, false) == 4u);
+    assert(decode_count(avatar_base, avatar_base + 2u * kAvatarStride, kAvatarStride, false) == 2u);
+    assert(decode_count(draw_base, 4u, kDrawStride, true) == 4u);
+    assert(decode_count(avatar_base, 2u, kAvatarStride, true) == 2u);
+    assert(decode_count(0u, 3u, kDrawStride, true) == 0u);
+}
+
 int main() {
     test_fsr_rcas_sharpness();
     test_fsr_mip_bias_and_fxaa_skip();
     test_fsr_custom_mv_queue();
+    test_world_vec_abi_decoding();
     std::printf("ALL FSR CONTROLS & CUSTOM MV TESTS PASSED!\n");
     return 0;
 }

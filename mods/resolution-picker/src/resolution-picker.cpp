@@ -115,6 +115,7 @@ using SdlLoadFileFn = void* (WIN_ABI *)(const char*, size_t*);
 using SdlSaveFileFn = bool (WIN_ABI *)(const char*, const void*, size_t);
 using SdlRenamePathFn = bool (WIN_ABI *)(const char*, const char*);
 
+constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
@@ -141,6 +142,12 @@ struct ResolutionBuildTable {
     uint32_t settings_call_site;
     uint32_t settings_call_target;
     uint32_t settings_fullscreen_offset;
+};
+
+constexpr ResolutionBuildTable kBuild27601761 = {
+    0x7E0120u, 0x13470C0u, 0x17D6810u, 0x17D6830u, 0x17D7370u, 0x12C3500u,
+    0x17D6AB0u, 0x18683A0u, 0x1868A00u, 0x1877890u, 0x17D7CE0u,
+    0x1ADB60u, 0xB2C59Fu, 0xB27680u, 0x11u,
 };
 
 constexpr ResolutionBuildTable kBuild27366926 = {
@@ -708,7 +715,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
     const ResolutionBuildTable* tbl = nullptr;
     const bool has_sha = api->exe_sha256 && *api->exe_sha256;
-    if (has_sha && str_eq(api->exe_sha256, kBuild27489676Sha)) {
+    if (has_sha && str_eq(api->exe_sha256, kBuild27601761Sha)) {
+        tbl = &kBuild27601761;
+    } else if (has_sha && str_eq(api->exe_sha256, kBuild27489676Sha)) {
         tbl = &kBuild27489676;
     } else if (has_sha && str_eq(api->exe_sha256, kBuild27427751Sha)) {
         tbl = &kBuild27427751;
@@ -729,7 +738,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, "resolution-picker", "Unsupported Dirt Town build (requires Steam build 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping");
+        api->log(DT_LOG_WARN, "resolution-picker", "Unsupported Dirt Town build (requires Steam build 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
     g_settings_fullscreen_offset = tbl->settings_fullscreen_offset;

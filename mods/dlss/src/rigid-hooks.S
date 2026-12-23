@@ -1,5 +1,5 @@
 .text
-.globl dt_upload_rigid, dt_upload_rigid_27184849, dt_upload_rigid_27267753
+.globl dt_upload_rigid, dt_upload_rigid_27184849, dt_upload_rigid_27267753, dt_upload_rigid_27601761
 .seh_proc dt_upload_rigid
 dt_upload_rigid:
     # Build 27140130: RDI is the draw record at these callsites.
@@ -36,8 +36,20 @@ dt_upload_rigid_27267753:
     ret
 .seh_endproc
 
+.seh_proc dt_upload_rigid_27601761
+dt_upload_rigid_27601761:
+    # Build 27601761: RBX is the draw record at the merged uniform callsite.
+    subq $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
+    movq %rbx, 32(%rsp)
+    call dt_track_mesh_uniform
+    addq $40, %rsp
+    ret
+.seh_endproc
+
 .ifdef DT_REPLAY_SKIN
-.globl dt_upload_skin, dt_upload_skin_27184849, dt_upload_skin_27267753
+.globl dt_upload_skin, dt_upload_skin_27184849, dt_upload_skin_27267753, dt_upload_skin_27601761
 .seh_proc dt_upload_skin
 dt_upload_skin:
     # Build 27140130: Both avatar uniform calls keep the draw record in RDI.
@@ -69,6 +81,18 @@ dt_upload_skin_27267753:
     .seh_stackalloc 40
     .seh_endprologue
     movq %r12, 32(%rsp)
+    call dt_track_skin_uniform
+    addq $40, %rsp
+    ret
+.seh_endproc
+
+.seh_proc dt_upload_skin_27601761
+dt_upload_skin_27601761:
+    # Build 27601761: Both avatar uniform calls keep the draw record in RBX.
+    subq $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
+    movq %rbx, 32(%rsp)
     call dt_track_skin_uniform
     addq $40, %rsp
     ret
@@ -168,3 +192,75 @@ DT_TOW_RANGE_VARIANTS _27366926, %r14, 0x48, 0x58, 0x16d44, 0x165a0, 0x165a8, 0x
 DT_TOW_RANGE_VARIANTS _27397682, %r14, 0x48, 0x58, 0x16f84, 0x16790, 0x16798, 0x420, 0x0f83e0f83e0f83e1
 DT_TOW_RANGE_VARIANTS _27427751, %r14, 0x48, 0x58, 0x17144, 0x16950, 0x16958, 0x420, 0x0f83e0f83e0f83e1
 DT_TOW_RANGE_VARIANTS _27489676, %r14, 0x68, 0x78, 0x171e4, 0x169f0, 0x169f8, 0x420, 0x0f83e0f83e0f83e1
+
+/* Build 27601761: World vectors use {data, count, cap} instead of {begin, end, cap}.
+ * tow_begin hooks `imul rax, [rsp+0x80], 0x420` (12B) at 0xDBEAE4, leaves rax = idx*0x420,
+ * and continues at `add rax, [rbp+0xf6b0]` (0xDBEAF0).
+ * tow_end hooks `add qword ptr [rsp+0x80], 1` (9B) at 0xDBEACD, preserves rdx (tow count),
+ * converts draw count deltas to byte offsets (* 0x120), and resets the sentinel to avoid
+ * double-recording when the `r12 <= 1` shortcut jumps directly to 0xDBEACD. */
+.globl dt_begin_tow_range_27601761, dt_end_tow_range_27601761
+dt_begin_tow_range_27601761:
+    imulq $0x420, 0x80(%rsp), %rax
+    pushq %r10
+    pushq %r11
+    pushq %rcx
+    movq 0xf6b0(%rbp), %r11
+    addq %rax, %r11
+    leaq dt_tow_ranges(%rip), %r10
+    cmpq $0, 0x98(%rsp)
+    jne .Ltow_start_27601761
+    movq %rbp, (%r10)
+    movl $0, 24(%r10)
+    movl 0x14e44(%rbp), %ecx
+    movl %ecx, 28(%r10)
+.Ltow_start_27601761:
+    movq 0x14608(%rbp), %rcx
+    movq %rcx, 8(%r10)
+    movl 0xd0(%r11), %ecx
+    movl %ecx, 16(%r10)
+    movl 0x98(%rsp), %ecx
+    shll $8, %ecx
+    movb (%r11), %cl
+    cmpb $2, (%r11)
+    jne .Ltow_store_source_27601761
+    cmpb $4, 8(%r11)
+    jne .Ltow_store_source_27601761
+    orl $0x80000000, %ecx
+.Ltow_store_source_27601761:
+    movl %ecx, 20(%r10)
+    popq %rcx
+    popq %r11
+    popq %r10
+    jmp dt_tow_begin_continue
+
+dt_end_tow_range_27601761:
+    pushq %r10
+    pushq %r11
+    pushq %r9
+    leaq dt_tow_ranges(%rip), %r10
+    movl 24(%r10), %r11d
+    cmpl $64, %r11d
+    jae .Ltow_continue_27601761
+    movq 0x14608(%rbp), %r8
+    movq 8(%r10), %r9
+    cmpq %r9, %r8
+    jbe .Ltow_continue_27601761
+    leaq (%r11,%r11,2), %r11
+    leaq 32(%r10,%r11,8), %r11
+    leaq (%r9,%r9,8), %r9
+    shlq $5, %r9
+    leaq (%r8,%r8,8), %r8
+    shlq $5, %r8
+    movq %r9, 0(%r11)
+    movq %r8, 8(%r11)
+    movq 16(%r10), %r8
+    movq %r8, 16(%r11)
+    incl 24(%r10)
+.Ltow_continue_27601761:
+    movq $-1, 8(%r10)
+    popq %r9
+    popq %r11
+    popq %r10
+    addq $1, 0x80(%rsp)
+    jmp dt_tow_end_continue

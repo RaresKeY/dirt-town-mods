@@ -169,6 +169,7 @@ extern uint32_t dt_off_world_draws;
 extern uint32_t dt_off_world_tow_straight;
 extern uint32_t dt_off_world_tow_curved;
 extern uint32_t dt_off_world_sim_tick;
+extern uint32_t dt_world_vec_size_abi;
 }
 
 unsigned copy_tow_ranges(TowDrawRange* result, TowRanges& ranges, const void* scene, uintptr_t record_count) {
@@ -188,13 +189,16 @@ unsigned copy_tow_ranges(TowDrawRange* result, TowRanges& ranges, const void* sc
         const unsigned ordinal = (range.source & 0x7fffffff) >> 8;
         const auto* const* stock = reinterpret_cast<const StockRange* const*>(
             state + (straight ? dt_off_world_tow_straight : dt_off_world_tow_curved));
-        if (!stock[0] || stock[1] < stock[0] || ordinal >= static_cast<uintptr_t>(stock[1] - stock[0]))
+        const uintptr_t stock_count = dt_world_vec_size_abi
+            ? reinterpret_cast<uintptr_t>(stock[1])
+            : static_cast<uintptr_t>(stock[1] - stock[0]);
+        if (!stock[0] || (!dt_world_vec_size_abi && stock[1] < stock[0]) || ordinal >= stock_count)
             continue;
         const auto& actual = stock[0][ordinal];
         if (i == 0) {
             ranges.stock_begin = actual.begin;
             ranges.stock_end = actual.end;
-            ranges.stock_count = stock[1] - stock[0];
+            ranges.stock_count = stock_count;
         }
         if (actual.begin > actual.end || actual.end > record_count)
             continue;
@@ -348,7 +352,10 @@ static void track_mesh_impl(void* renderer, void* command, void* pass, const voi
         for (unsigned i = 0; i < mesh_pipeline_count; ++i)
             history.mesh_pipelines[i] = *reinterpret_cast<void* const*>(render + opaque_mesh_pipelines[i] + rd);
         history.first_record = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_draws);
-        history.end_record = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_draws + 8u);
+        const uintptr_t draws_second = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_draws + 8u);
+        history.end_record = dt_world_vec_size_abi
+            ? (history.first_record + draws_second * record_bytes)
+            : draws_second;
         history.group_begin = history.group_end = 0;
         const uint32_t tick = *reinterpret_cast<const uint32_t*>(state + dt_off_world_sim_tick);
         history.tow_count = history.end_record >= history.first_record

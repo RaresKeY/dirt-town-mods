@@ -29,6 +29,9 @@ uint8_t g_sharp_env_override = 0xFFu;
 extern "C" {
 extern DT_HIDDEN TemporalControls dt_temporal_controls;
 extern uint32_t dt_off_settings_render_scale;
+extern void* dt_ptr_dt_stock_toml_find;
+extern void* dt_ptr_dt_stock_toml_bool;
+extern void* dt_ptr_dt_stock_toml_integer;
 GAME_ABI const void* dt_stock_toml_find(const void* table, const TomlKey* key);
 GAME_ABI bool dt_stock_toml_bool(const void* value, const bool* fallback);
 GAME_ABI uint64_t dt_stock_toml_integer(const void* value);
@@ -287,6 +290,46 @@ extern "C" GAME_ABI void dt_temporal_read_settings(const void* table, const Toml
     if (const void* value = toml_value(table, stock_key, end)) {
         const uint64_t raw = dt_stock_toml_integer(value);
         if ((raw & (UINT64_C(0xff) << 32)) && temporal_preset_for_scale(static_cast<uint32_t>(raw)))
+            *render_scale = static_cast<uint32_t>(raw);
+    }
+}
+
+extern "C" GAME_ABI void dt_temporal_read_settings_v2(const void* table, const TomlKey* stock_key,
+                                                       const void*, uint32_t* render_scale) {
+    using V2FindFn = const void* (GAME_ABI *)(const void*, const TomlKey*);
+    using V2BoolFn = bool (GAME_ABI *)(const void* const*, bool);
+    using V2IntFn = int32_t (GAME_ABI *)(const void* const*, int32_t);
+    auto v2_find = reinterpret_cast<V2FindFn>(dt_ptr_dt_stock_toml_find);
+    auto v2_bool = reinterpret_cast<V2BoolFn>(dt_ptr_dt_stock_toml_bool);
+    auto v2_int = reinterpret_cast<V2IntFn>(dt_ptr_dt_stock_toml_integer);
+    if (!v2_find || !v2_bool || !v2_int)
+        return;
+    constexpr char key[] = "dt_upscaler_enabled";
+    const TomlKey upscaler{sizeof(key) - 1, key};
+    if (const void* node = v2_find(table, &upscaler)) {
+        dt_temporal_controls.off = dt_temporal_controls.saved_off = !v2_bool(&node, true);
+    }
+    constexpr char skey[] = "dt_fsr_sharpness";
+    const TomlKey sharp_key{sizeof(skey) - 1, skey};
+    if (const void* node = v2_find(table, &sharp_key)) {
+        const int32_t raw = v2_int(&node, -1);
+        if (raw >= 0 && dt_fsr::is_valid_sharpness_mode(static_cast<uint32_t>(raw))) {
+            dt_temporal_controls.sharpness_mode = static_cast<uint8_t>(raw);
+            dt_temporal_controls.saved_sharpness_mode = static_cast<uint8_t>(raw);
+        }
+    }
+    constexpr char mkey[] = "dt_fsr_mip_bias";
+    const TomlKey mip_key{sizeof(mkey) - 1, mkey};
+    if (const void* node = v2_find(table, &mip_key)) {
+        const int32_t raw = v2_int(&node, -1);
+        if (raw >= 0 && dt_fsr::is_valid_mip_bias_mode(static_cast<uint32_t>(raw))) {
+            dt_temporal_controls.mip_bias_mode = static_cast<uint8_t>(raw);
+            dt_temporal_controls.saved_mip_bias_mode = static_cast<uint8_t>(raw);
+        }
+    }
+    if (const void* node = v2_find(table, stock_key)) {
+        const int32_t raw = v2_int(&node, -1);
+        if (raw >= 0 && temporal_preset_for_scale(static_cast<uint32_t>(raw)))
             *render_scale = static_cast<uint32_t>(raw);
     }
 }

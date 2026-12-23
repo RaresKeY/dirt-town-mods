@@ -81,22 +81,33 @@ extern "C" {
 extern uint32_t dt_off_renderer_tail;
 extern uint32_t dt_off_world_draws;
 extern uint32_t dt_off_world_skin_draws;
+extern uint32_t dt_world_vec_size_abi;
 }
 
 const AvatarDraw* avatar_for_record(const void* scene, const unsigned char* draw) {
     const auto* state = static_cast<const unsigned char*>(scene);
     const auto record = reinterpret_cast<uintptr_t>(draw);
     const auto base = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_draws);
-    const auto end = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_draws + 8u);
+    const auto draws_second = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_draws + 8u);
+    const auto end = dt_world_vec_size_abi ? (base + draws_second * draw_record_bytes) : draws_second;
     if (!base || record < base || record >= end || (record - base) % draw_record_bytes)
         return nullptr;
     const auto index = (record - base) / draw_record_bytes;
     const auto palette = *reinterpret_cast<const uint32_t*>(draw + 0x74);
     const auto begin = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_skin_draws);
-    const auto finish = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_skin_draws + 8u);
-    if (!begin || finish < begin || (finish - begin) % sizeof(AvatarDraw)
-        || finish - begin > 256 * sizeof(AvatarDraw))
+    const auto skin_second = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_skin_draws + 8u);
+    if (!begin)
         return nullptr;
+    if (dt_world_vec_size_abi && skin_second > 256u)
+        return nullptr;
+    const uintptr_t skin_bytes = dt_world_vec_size_abi
+        ? skin_second * sizeof(AvatarDraw)
+        : (skin_second >= begin ? skin_second - begin : 1u);
+    if ((!dt_world_vec_size_abi && skin_second < begin)
+        || skin_bytes % sizeof(AvatarDraw)
+        || skin_bytes > 256 * sizeof(AvatarDraw))
+        return nullptr;
+    const auto finish = begin + skin_bytes;
     const AvatarDraw* match = nullptr;
     for (auto* actor = reinterpret_cast<const AvatarDraw*>(begin);
          actor != reinterpret_cast<const AvatarDraw*>(finish); ++actor) {

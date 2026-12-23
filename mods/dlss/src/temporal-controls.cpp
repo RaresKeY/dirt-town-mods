@@ -25,6 +25,9 @@ struct Point {
 extern "C" {
 extern DT_HIDDEN TemporalControls dt_temporal_controls;
 extern uint32_t dt_off_settings_render_scale;
+extern void* dt_ptr_dt_stock_toml_find;
+extern void* dt_ptr_dt_stock_toml_bool;
+extern void* dt_ptr_dt_stock_toml_integer;
 GAME_ABI const void* dt_stock_toml_find(const void* table, const TomlKey* key);
 GAME_ABI bool dt_stock_toml_bool(const void* value, const bool* fallback);
 GAME_ABI uint64_t dt_stock_toml_integer(const void* value);
@@ -370,6 +373,55 @@ extern "C" GAME_ABI void dt_temporal_read_settings(const void* table, const Toml
         // The native integer getter packs its presence byte above the 32-bit value.
         const uint64_t raw = dt_stock_toml_integer(value);
         if ((raw & (UINT64_C(0xff) << 32)) && temporal_preset_for_scale(static_cast<uint32_t>(raw)))
+            *render_scale = static_cast<uint32_t>(raw);
+    }
+}
+
+extern "C" GAME_ABI void dt_temporal_read_settings_v2(const void* table, const TomlKey* stock_key,
+                                                       const void*, uint32_t* render_scale) {
+    using V2FindFn = const void* (GAME_ABI *)(const void*, const TomlKey*);
+    using V2BoolFn = bool (GAME_ABI *)(const void* const*, bool);
+    using V2IntFn = int32_t (GAME_ABI *)(const void* const*, int32_t);
+    auto v2_find = reinterpret_cast<V2FindFn>(dt_ptr_dt_stock_toml_find);
+    auto v2_bool = reinterpret_cast<V2BoolFn>(dt_ptr_dt_stock_toml_bool);
+    auto v2_int = reinterpret_cast<V2IntFn>(dt_ptr_dt_stock_toml_integer);
+    if (!v2_find || !v2_bool || !v2_int)
+        return;
+    constexpr char key[] = "dt_upscaler_enabled";
+    const TomlKey upscaler{sizeof(key) - 1, key};
+    if (const void* node = v2_find(table, &upscaler)) {
+        dt_temporal_controls.off = dt_temporal_controls.saved_off = !v2_bool(&node, true);
+    }
+#ifdef DT_PRESENT_NGX
+    if (dt_temporal_controls.off) {
+        ngx_temporal::shutdown_async();
+    } else if (preferred_temporal_provider() != provider_off) {
+        ngx_temporal::request_preload();
+    }
+#endif
+#ifdef DT_PRESENT_NGX
+    constexpr char pkey[] = "dt_dlss_preset";
+    const TomlKey preset_key{sizeof(pkey) - 1, pkey};
+    if (const void* node = v2_find(table, &preset_key)) {
+        const int32_t raw = v2_int(&node, -1);
+        if (raw >= 0 && is_valid_dlss_preset_choice(static_cast<uint32_t>(raw))) {
+            dt_temporal_controls.dlss_preset_choice = static_cast<uint32_t>(raw);
+            dt_temporal_controls.saved_dlss_preset_choice = static_cast<uint32_t>(raw);
+        }
+    }
+#endif
+    constexpr char mkey[] = "dt_dlss_mip_bias";
+    const TomlKey mip_key{sizeof(mkey) - 1, mkey};
+    if (const void* node = v2_find(table, &mip_key)) {
+        const int32_t raw = v2_int(&node, -1);
+        if (raw >= 0 && dt_dlss::is_valid_mip_bias_mode(static_cast<uint32_t>(raw))) {
+            dt_temporal_controls.mip_bias_mode = static_cast<uint8_t>(raw);
+            dt_temporal_controls.saved_mip_bias_mode = static_cast<uint8_t>(raw);
+        }
+    }
+    if (const void* node = v2_find(table, stock_key)) {
+        const int32_t raw = v2_int(&node, -1);
+        if (raw >= 0 && temporal_preset_for_scale(static_cast<uint32_t>(raw)))
             *render_scale = static_cast<uint32_t>(raw);
     }
 }
