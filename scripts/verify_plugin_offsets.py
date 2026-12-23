@@ -1218,6 +1218,46 @@ def verify_disassembly_struct_contracts(
         [(f"local_slot 0x{ls:x}", rf"0x{ls:x}\("), ("stride 0x78", r"\$0x78"), ("src_root +0x58", r"0x58\(")],
     )
 
+    # 7b. mp_cap_16p avatar_reset_off must equal loop_init_off - stride because the
+    # continuation after avatar_loop_check adds stride before reading the cursor.
+    # (Caught 27601761 setting 0x10D18 instead of 0x10BE0 -> slot 15 read OOB at 0x116D8.)
+    av_chk = int(cap["avatar_loop_check"])  # type: ignore[arg-type]
+    av_len = int(cap["avatar_loop_len"])  # type: ignore[arg-type]
+    av_reset = int(cap["avatar_reset_off"])  # type: ignore[arg-type]
+    av_next_dis = dis(av_chk + av_len, 0x20)
+    m_av_add = re.search(r"addq?\s+\$(0x[0-9a-f]+),\s*(%\w+)", av_next_dis, re.I)
+    if not m_av_add:
+        errors.append(
+            f"DISASM CONTRACT FAIL mp_cap_16p avatar_reset_off @ 0x{av_chk + av_len:X}: "
+            "missing cursor add $stride, %reg"
+        )
+    else:
+        av_stride = int(m_av_add.group(1), 16)
+        av_reg = m_av_add.group(2)
+        av_pre_dis = dis(av_chk - 0x600, 0x600)
+        av_leas = re.findall(
+            rf"leaq?\s+(0x[0-9a-f]+)\((%\w+)\),\s*{re.escape(av_reg)}\b",
+            av_pre_dis,
+            re.I,
+        )
+        if not av_leas:
+            errors.append(
+                f"DISASM CONTRACT FAIL mp_cap_16p avatar_reset_off @ 0x{av_chk:X}: "
+                f"missing loop init lea off(%base), {av_reg}"
+            )
+        else:
+            av_init_off = int(av_leas[-1][0], 16)
+            expected_reset = av_init_off - av_stride
+            if av_reset != expected_reset:
+                errors.append(
+                    f"DISASM CONTRACT FAIL mp_cap_16p avatar_reset_off=0x{av_reset:X} "
+                    f"!= loop_init(0x{av_init_off:X}) - stride(0x{av_stride:X}) = 0x{expected_reset:X}"
+                )
+            else:
+                passed.append(
+                    f"mp_cap_16p avatar_reset_off=+0x{av_reset:X} (init=0x{av_init_off:X}, stride=0x{av_stride:X})"
+                )
+
     # 8. sim_hz float == 60.0f
     hz_bytes = pe.read_rva(int(ghost["sim_hz_float"]), 4)  # type: ignore[arg-type]
     if hz_bytes is None or struct.unpack("<f", hz_bytes)[0] != 60.0:
