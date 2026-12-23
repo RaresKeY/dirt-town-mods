@@ -7042,6 +7042,33 @@ int main() {
         std::printf("[PASS] Full fleet paint-zone coverage audit (S70, TX240, Baja, QH-400) & Reset-to-Stock parity\n");
     }
 
+    // 46. Per-site sidecar hash on 27601761+ (raw C-string at World+0x5548) vs legacy std::string
+    {
+        constexpr uint32_t kOffSite = 0x20u;
+        const char* site_a = "saves/quarry_alpha";
+        const char* site_b = "saves/river_bravo";
+        alignas(8) uint8_t world_a[0x40]{};
+        alignas(8) uint8_t world_b[0x40]{};
+        const size_t bogus_len = 0xDEADBEEFull;
+        std::memcpy(world_a + kOffSite, &site_a, sizeof(site_a));
+        std::memcpy(world_a + kOffSite + 8u, &bogus_len, sizeof(bogus_len));
+        std::memcpy(world_b + kOffSite, &site_b, sizeof(site_b));
+        std::memcpy(world_b + kOffSite + 8u, &bogus_len, sizeof(bogus_len));
+
+        const uint32_t hash_a = dt_vf::compute_world_site_hash_layout(world_a, kOffSite, true, 0ull);
+        const uint32_t hash_b = dt_vf::compute_world_site_hash_layout(world_b, kOffSite, true, 0ull);
+        assert(hash_a != 0x44545646u && hash_b != 0x44545646u);
+        assert(hash_a != hash_b);
+
+        // Must match legacy {ptr, len} ABI identically for the same string and site_uid.
+        const size_t len_a = std::strlen(site_a);
+        std::memcpy(world_a + kOffSite + 8u, &len_a, sizeof(len_a));
+        const uint32_t legacy_a = dt_vf::compute_world_site_hash_layout(world_a, kOffSite, false, 0ull);
+        assert(hash_a == legacy_a);
+        assert(dt_vf::compute_world_site_hash_layout(world_a, 0u, true, 0x1234ull) == 0x44545646u);
+        std::printf("[PASS] 27601761 raw C-string World::site_dir hashing & legacy parity\n");
+    }
+
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");
     return 0;
 }

@@ -371,8 +371,12 @@ inline void stable_sort_cell_indices(
 }
 
 inline size_t cell_sub_bytes(const CellDiffEntry& entry, bool vec_size_abi) {
-    if (vec_size_abi)
-        return entry.sub_beg ? (reinterpret_cast<size_t>(entry.sub_end) << 5u) : 0u;
+    if (vec_size_abi) {
+        if (!entry.sub_beg) return 0u;
+        const size_t n = reinterpret_cast<size_t>(entry.sub_end);
+        // Guard against << 5 shift overflow while preserving encode_pkt07_raw_planes rejection (> 255).
+        return (n > 255u) ? (256u << 5u) : (n << 5u);
+    }
     const uintptr_t b = reinterpret_cast<uintptr_t>(entry.sub_beg);
     const uintptr_t e = reinterpret_cast<uintptr_t>(entry.sub_end);
     return (e > b) ? static_cast<size_t>(e - b) : 0u;

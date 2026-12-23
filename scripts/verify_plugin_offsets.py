@@ -736,7 +736,20 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                             if rva == 0:
                                 if staging_slot_patch:
                                     raise ValueError("Staging slot patch is missing its profile address")
-                                continue
+                                # Only allow the verified 27601761 omitted steam_dial dirty-cap site.
+                                if (
+                                    build_id == "27601761"
+                                    and mod == "multiplayer-optimizations"
+                                    and fname == "mp_terrain_opt.cpp"
+                                    and rva_expr.strip() == "rva"
+                                    and resolve_scalar("p.dirty_cap_steam_dial") == 0
+                                    and resolve_scalar("p.dirty_cap_socket_accept") != 0
+                                    and resolve_scalar("p.dirty_cap_steam_accept") != 0
+                                ):
+                                    continue
+                                raise ValueError(
+                                    f"Unexpected zero patch_bytes RVA in {mod}/{fname} ({rva_expr.strip()}) for build {build_id}"
+                                )
                             ops.append(
                                 HookOp(
                                     mod,
@@ -764,7 +777,17 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                         exp_b = exp_b[:n]
                         for rva in resolve_rvas(rva_expr, m.start()):
                             if rva == 0:
-                                continue
+                                # Only allow the verified 27601761 omitted world_ridge_factor hook.
+                                if (
+                                    build_id == "27601761"
+                                    and mod == "core-optimizations"
+                                    and fname == "cpu_sim_opt.cpp"
+                                    and rva_expr.strip() == "p.world_ridge_factor"
+                                ):
+                                    continue
+                                raise ValueError(
+                                    f"Unexpected zero hook_jump RVA in {mod}/{fname} ({rva_expr.strip()}) for build {build_id}"
+                                )
                             ops.append(HookOp(mod, fname, kind, rva, len(exp_b), expected_bytes=exp_b, detail=exp_expr))
                     elif kind == "hook_call":
                         call_expr, target_expr, _rep_expr, _orig_expr = args
@@ -1074,6 +1097,50 @@ def verify_disassembly_struct_contracts(
         [(f"terrain_revision 0x{rev_off:x}", rf"0x{rev_off:x}\(")],
     )
 
+    # 1b. GroundLayout (core_opt_common.h) exact match vs Ground::readCell & ground_flag_pack_orig
+    # (caught 27601761 flag_base/b/c/d shifting +0x08 above ground.blocks -> 0xc0000005 reading 0x100!)
+    core_common_src = (ROOT / "mods/core-optimizations/src/core_opt_common.h").read_text(encoding="utf-8")
+    m_gl = re.search(
+        rf"case\s+GameBuild::Build{build_id}:\s*(?:case\s+GameBuild::Build\d+:\s*)*"
+        r"return\s*\{\s*([^}]+)\s*\};",
+        core_common_src,
+    )
+    if not m_gl:
+        m_gl = re.search(r"default:\s*return\s*\{\s*([^}]+)\s*\};", core_common_src)
+    if not m_gl:
+        errors.append(f"core_opt_common.h missing ground_layout entry for Build{build_id}")
+    else:
+        gl_vals = [int(tok.strip().rstrip("uUlL"), 0) for tok in m_gl.group(1).split(",")]
+        if len(gl_vals) != 7:
+            errors.append(f"core_opt_common.h ground_layout for Build{build_id} expected 7 fields, got {len(gl_vals)}")
+        else:
+            gl_dim, gl_cells, gl_blocks, gl_fb, gl_fc_b, gl_fc_c, gl_fc_d = gl_vals
+            expect_dis(
+                f"Ground::readCell GroundLayout(dim=+0x{gl_dim:X},cells=+0x{gl_cells:X},blocks=+0x{gl_blocks:X})",
+                int(cpu["ground_read_cell"]),  # type: ignore[arg-type]
+                0xD0,
+                [
+                    (f"width +0x{0x9C + gl_dim:x}", rf"0x{0x9C + gl_dim:x}\(%rcx\)"),
+                    (f"blocks_x +0x{0xA4 + gl_dim:x}", rf"0x{0xA4 + gl_dim:x}\(%rcx\)"),
+                    (f"base_cells +0x{0xE8 + gl_cells:x}", rf"0x{0xE8 + gl_cells:x}\(%rcx\)"),
+                    (f"edit_map_size +0x{0x148 + gl_cells:x}", rf"0x{0x148 + gl_cells:x}\(%rcx\)"),
+                    (f"block_edit_count +0x{0x708 + gl_blocks:x}", rf"0x{0x708 + gl_blocks:x}\(%rcx\)"),
+                    (f"block_cpu_gen +0x{0x818 + gl_blocks:x}", rf"0x{0x818 + gl_blocks:x}\(%rcx\)"),
+                    (f"block_gpu_gen +0x{0x830 + gl_blocks:x}", rf"0x{0x830 + gl_blocks:x}\(%rcx\)"),
+                ],
+            )
+            expect_dis(
+                f"ground_flag_pack GroundLayout(0x{gl_fb:X},0x{gl_fc_b:X},0x{gl_fc_c:X},0x{gl_fc_d:X})",
+                int(gpu["ground_flag_pack_site"]),  # type: ignore[arg-type]
+                0x20,
+                [
+                    (f"flag_base +0x{gl_fb:x}", rf"0x{gl_fb:x}\(%r15\)"),
+                    (f"flag_b +0x{gl_fc_b:x}", rf"0x{gl_fc_b:x}\(%r15\)"),
+                    (f"flag_c +0x{gl_fc_c:x}", rf"0x{gl_fc_c:x}\(%r15\)"),
+                    (f"flag_d +0x{gl_fc_d:x}", rf"0x{gl_fc_d:x}\(%r15\)"),
+                ],
+            )
+
     # 2. World->ground and World->floorHeights inside World::readSurfaceHeight & World::ridgeFactor
     wg = int(cpu["off_world_ground"])  # type: ignore[arg-type]
     wf = int(cpu["off_world_floor_heights"])  # type: ignore[arg-type]
@@ -1349,7 +1416,15 @@ def verify_disassembly_struct_contracts(
         )
         site_sig_rva = int(vf_prof["world_compute_site_sig"])  # type: ignore[arg-type]
         site_dir_off = int(vf_prof["off_world_site_dir"])  # type: ignore[arg-type]
-        if site_sig_rva != 0 and site_dir_off != 0:
+        if site_sig_rva == 0 or site_dir_off == 0:
+            if build_id == "27140130" and site_sig_rva == 0 and site_dir_off == 0:
+                passed.append("World::computeSiteSignature intentionally absent on build 27140130")
+            else:
+                errors.append(
+                    f"vehicle-framework missing world_compute_site_sig (0x{site_sig_rva:X}) "
+                    f"or off_world_site_dir (0x{site_dir_off:X}) in kBuild{build_id}"
+                )
+        else:
             expect_dis(
                 f"World::computeSiteSignature loads World+0x{site_dir_off:X}",
                 site_sig_rva,
@@ -1791,10 +1866,16 @@ def verify_disassembly_struct_contracts(
             )
 
     if tow_prof and int(tow_prof.get("is_gen2", 0)) == 1:  # type: ignore[arg-type]
-        if int(tow_prof.get("gen2_factor_target", 0)) != 0:  # type: ignore[arg-type]
+        gen2_factor_rva = int(tow_prof.get("gen2_factor_target", 0))  # type: ignore[arg-type]
+        if gen2_factor_rva == 0:
+            if build_id == "27601761":
+                passed.append("Tow Gen-2 block4_factor intentionally absent/inlined on build 27601761")
+            else:
+                errors.append(f"core-optimizations missing gen2_factor_target in kBuild{build_id}")
+        else:
             expect_dis(
                 "Tow Gen-2 block4_factor Mat4d 128B stride",
-                int(tow_prof["gen2_factor_target"]),  # type: ignore[arg-type]
+                gen2_factor_rva,
                 0x90,
                 [("Mat4d 128B sarq $0x7", r"sarq\s+\$0x7,")],
             )

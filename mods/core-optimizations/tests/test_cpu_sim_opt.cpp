@@ -8,6 +8,7 @@
  *     && /tmp/test_cpu_sim_opt
  */
 
+#include "core_opt_common.h"
 #include "cpu_sim_opt.h"
 
 #include <chrono>
@@ -928,6 +929,18 @@ int main() {
     test_model_part_cache();
     test_model_part_cache_collision();
     test_save_reserve();
+    {
+        constexpr auto g276 = dt_core_opt::ground_layout(dt_core_opt::GameBuild::Build27601761);
+        static_assert(g276.dimensions == 0u && g276.cells == 0x08u && g276.blocks == 0x40u);
+        static_assert(g276.flag_base == 0x7D8u && g276.flag_b == 0x4D8u && g276.flag_c == 0x508u && g276.flag_d == 0x538u);
+        constexpr auto g274 = dt_core_opt::ground_layout(dt_core_opt::GameBuild::Build27489676);
+        static_assert(g274.blocks == 0x40u && g274.flag_base == 0x7D0u && g274.flag_b == 0x4D0u && g274.flag_c == 0x500u && g274.flag_d == 0x530u);
+        constexpr auto g273 = dt_core_opt::ground_layout(dt_core_opt::GameBuild::Build27366926);
+        static_assert(g273.blocks == 0x18u && g273.flag_base == 0x7A8u && g273.flag_b == 0x4A8u && g273.flag_c == 0x4D8u && g273.flag_d == 0x508u);
+        constexpr auto g272 = dt_core_opt::ground_layout(dt_core_opt::GameBuild::Build27290801);
+        static_assert(g272.blocks == 0u && g272.flag_base == 0x790u && g272.flag_b == 0x490u && g272.flag_c == 0x4C0u && g272.flag_d == 0x4F0u);
+        std::printf("[PASS] test_ground_layout_contracts\n");
+    }
     run_benchmarks();
     std::printf("\nAll cpu_sim_opt tests passed.\n");
     return 0;

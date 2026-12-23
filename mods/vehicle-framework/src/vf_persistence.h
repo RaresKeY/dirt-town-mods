@@ -352,4 +352,42 @@ inline double resettle_altitude_after_vanilla(
     return saved_y;
 }
 
+// Unified FNV1a-32 site identity hash shared identically by World* load AND SerializeSave.
+inline uint32_t hash_site_identity(const char* name_ptr, size_t name_len, uint64_t site_uid) {
+    uint32_t h = 2166136261u;
+    if (name_ptr && name_len > 0u && name_len < 256u) {
+        for (size_t i = 0; i < name_len; ++i) {
+            h ^= static_cast<uint8_t>(name_ptr[i]);
+            h *= 16777619u;
+        }
+    }
+    for (int b = 0; b < 8; ++b) {
+        h ^= static_cast<uint8_t>((site_uid >> (b * 8)) & 0xFFu);
+        h *= 16777619u;
+    }
+    return (h != 0u) ? h : 0x44545646u;
+}
+
+// Read World::site_dir as either std::string ({ptr, len, cap}) or raw C-string (27601761+,
+// where World+off_site_dir is passed straight to strlen) and hash with site_uid.
+inline uint32_t compute_world_site_hash_layout(
+    const void* world,
+    uint32_t off_site_dir,
+    bool vec_size_abi,
+    uint64_t site_uid) {
+    if (!world) return 0u;
+    if (off_site_dir == 0u) return 0x44545646u;
+    const auto* w = static_cast<const uint8_t*>(world);
+    const char* name_ptr = *reinterpret_cast<const char* const*>(w + off_site_dir);
+    size_t name_len = 0u;
+    if (vec_size_abi) {
+        if (name_ptr) {
+            while (name_len < 4096u && name_ptr[name_len] != '\0') ++name_len;
+        }
+    } else {
+        name_len = *reinterpret_cast<const size_t*>(w + off_site_dir + 8u);
+    }
+    return hash_site_identity(name_ptr, name_len, site_uid);
+}
+
 } // namespace dt_vf

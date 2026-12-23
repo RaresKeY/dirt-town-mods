@@ -410,4 +410,39 @@ inline void* safe_find_local_avatar(const void* world, const AvatarLookupOffsets
     return safe_find_avatar_for_slot(world, off, local_slot).walker;
 }
 
+// Mirrors Dirt Town's canonical on-foot check (World::is_local_player_on_foot):
+// true only when control_mode == 2 and machines[active_machine] is the local walker.
+// Handles both legacy {begin, end, cap} and 27601761+ {data, size, cap} machine vectors.
+inline bool is_world_player_on_foot_layout(
+    const void* world,
+    const void* avatar,
+    uint32_t off_control_mode,
+    uint32_t off_active_machine,
+    uint32_t off_machines,
+    bool vec_size_abi) {
+    if (!is_aligned_user_ptr(world, 8u) || !is_aligned_user_ptr(avatar, 8u)) {
+        return false;
+    }
+    const auto* w = static_cast<const uint8_t*>(world);
+    const int32_t mode = *reinterpret_cast<const int32_t*>(w + off_control_mode);
+    if (mode != 2) return false;
+    const int32_t active_idx = *reinterpret_cast<const int32_t*>(w + off_active_machine);
+    if (active_idx < 0 || active_idx >= 4096) return false;
+    auto* const m_begin = *reinterpret_cast<void* const* const*>(w + off_machines);
+    const uintptr_t m_second = *reinterpret_cast<const uintptr_t*>(w + off_machines + 8u);
+    if (!is_aligned_user_ptr(m_begin, 8u)) {
+        return false;
+    }
+    size_t count = 0u;
+    if (vec_size_abi) {
+        count = static_cast<size_t>(m_second);
+    } else {
+        auto* const m_end = reinterpret_cast<void* const*>(m_second);
+        if (!is_aligned_user_ptr(m_end, 8u) || m_end <= m_begin) return false;
+        count = static_cast<size_t>(m_end - m_begin);
+    }
+    if (count > 4096u || static_cast<size_t>(active_idx) >= count) return false;
+    return m_begin[active_idx] == avatar;
+}
+
 } // namespace qh_assets

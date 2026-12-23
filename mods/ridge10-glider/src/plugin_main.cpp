@@ -1297,12 +1297,16 @@ void WIN_ABI hook_net_recv_dispatch_call(uint8_t* net, uint8_t* world, uint8_t* 
     if (r10::is_aligned_user_ptr(world)) {
         g_mp.set_local_slot(read_world_local_slot(world));
     }
-    if (r10::is_aligned_user_ptr(peer) && pkt && pkt->begin && pkt->end > pkt->begin) {
-        const size_t len = static_cast<size_t>(pkt->end - pkt->begin);
-        const int32_t slot = *reinterpret_cast<const int32_t*>(peer + 0x08u);
-        if (g_mp.handle_net_packet(slot, pkt->begin, len, g_glider)) {
-            if (g_mp.any_remote_active) request_assets_async();
-            return; // Consumed 0xF9 / 0xFA cleanly; never touches stock or other mods!
+    if (r10::is_aligned_user_ptr(peer) && pkt) {
+        const uint8_t* pkt_data = nullptr;
+        size_t len = 0u;
+        if (r10_mp::resolve_net_packet_bytes(
+                pkt->begin, pkt->end, g_build->vec_size_abi, 1024u * 1024u, pkt_data, len)) {
+            const int32_t slot = *reinterpret_cast<const int32_t*>(peer + 0x08u);
+            if (g_mp.handle_net_packet(slot, pkt_data, len, g_glider)) {
+                if (g_mp.any_remote_active) request_assets_async();
+                return; // Consumed 0xF9 / 0xFA cleanly; never touches stock or other mods!
+            }
         }
     }
     auto orig = reinterpret_cast<NetRecvDispatchFn>(g_orig_net_recv[Site]);

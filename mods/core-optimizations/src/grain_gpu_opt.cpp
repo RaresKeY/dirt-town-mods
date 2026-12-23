@@ -276,11 +276,8 @@ constexpr size_t kGsHullFullLogged = 0x5C0u;
 constexpr size_t kHullPlanesPreReserveBytes = kMaxHullPlanes * kHullPlaneBytes;
 constexpr size_t kHullRefsMinReserveCount = 256u;
 
-// Ground block offsets relative to the selected block layout.
-constexpr size_t kGroundBaseFlagsPtr = 0x790u;
-constexpr size_t kGroundFlagBPtr = 0x490u;
-constexpr size_t kGroundFlagCPtr = 0x4C0u;
-constexpr size_t kGroundFlagDPtr = 0x4F0u;
+// Ground flag-pack pointer offsets are stored per build in GroundLayout
+// (flag_base/flag_b/flag_c/flag_d) because 27601761 shifted them +0x08 relative to blocks.
 
 struct StdVecRaw {
     uint8_t* begin;
@@ -622,11 +619,12 @@ extern "C" __attribute__((used)) void DT_WIN_ABI dt_ground_flag_pack_dispatch(
 ) {
     if (!ground || !dst || count == 0u)
         return;
-    const auto* const g = ground_blocks(static_cast<const uint8_t*>(ground));
-    const auto* const src_base = *reinterpret_cast<const uint8_t* const*>(g + kGroundBaseFlagsPtr);
-    const auto* const flag_b = *reinterpret_cast<const uint8_t* const*>(g + kGroundFlagBPtr);
-    const auto* const flag_c = *reinterpret_cast<const uint8_t* const*>(g + kGroundFlagCPtr);
-    const auto* const flag_d = *reinterpret_cast<const uint8_t* const*>(g + kGroundFlagDPtr);
+    const auto* const g = static_cast<const uint8_t*>(ground);
+    const auto& gl = g_core_ctx.ground;
+    const auto* const src_base = *reinterpret_cast<const uint8_t* const*>(g + gl.flag_base);
+    const auto* const flag_b = *reinterpret_cast<const uint8_t* const*>(g + gl.flag_b);
+    const auto* const flag_c = *reinterpret_cast<const uint8_t* const*>(g + gl.flag_c);
+    const auto* const flag_d = *reinterpret_cast<const uint8_t* const*>(g + gl.flag_d);
     if (g_ground_pack_use_avx2) {
         pack_ground_flags_avx2(dst, src_base, flag_b, flag_c, flag_d, static_cast<size_t>(count));
     } else {

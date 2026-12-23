@@ -1597,22 +1597,14 @@ int32_t read_local_player_slot(void* world) {
 // true only when control_mode == 2 and machines[active_machine] is the local walker.
 // Prevents hijacking F while riding the dirtbike or any other stock vehicle near the heli.
 bool is_world_player_on_foot(const void* world, const void* avatar) {
-    if (!g_build || !qh_assets::is_aligned_user_ptr(world, 8u) || !qh_assets::is_aligned_user_ptr(avatar, 8u)) {
-        return false;
-    }
-    const auto* w = static_cast<const uint8_t*>(world);
-    const int32_t mode = *reinterpret_cast<const int32_t*>(w + g_build->off_world_control_mode);
-    if (mode != 2) return false;
-    const int32_t active_idx = *reinterpret_cast<const int32_t*>(w + g_build->off_world_active_machine);
-    if (active_idx < 0 || active_idx >= 4096) return false;
-    auto* const m_begin = *reinterpret_cast<void* const* const*>(w + g_build->off_world_machines);
-    auto* const m_end = *reinterpret_cast<void* const* const*>(w + g_build->off_world_machines + 8u);
-    if (!qh_assets::is_aligned_user_ptr(m_begin, 8u) || !qh_assets::is_aligned_user_ptr(m_end, 8u) || m_end <= m_begin) {
-        return false;
-    }
-    const size_t count = static_cast<size_t>(m_end - m_begin);
-    if (count > 4096u || static_cast<size_t>(active_idx) >= count) return false;
-    return m_begin[active_idx] == avatar;
+    if (!g_build) return false;
+    return qh_assets::is_world_player_on_foot_layout(
+        world,
+        avatar,
+        g_build->off_world_control_mode,
+        g_build->off_world_active_machine,
+        g_build->off_world_machines,
+        g_build->vec_size_abi);
 }
 
 bool is_avatar_jolt_body_active(void* physics, const void* avatar) {

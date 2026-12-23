@@ -361,7 +361,7 @@ constexpr VehicleFrameworkBuildTable kBuild27601761 = {
     0x67360, 0x1ADB60u,
     0x12C3500u, 0x12FE2B0u, 0x17D6740u, 0x17D6810u, 0x17D6830u, 0x17D7370u, 0x17D1430u,
     0x17F8190u, 0x1804AB0u, 0x1804F40u, 0x1866B10u, 0x12FC300u, 0x12FD1C0u, 0x12C36B0u, 0x17D1240u,
-    0x17CD760u, 0x17D11D0u, 0x1CA2330u, 0u, 0u,
+    0x17CD760u, 0x17D11D0u, 0x1CA2330u, 0x1062440u, 0x5548u,
     0x4260u, 0xF6B0u, 0x13A74u, 0xFC50u,
     0x10D10u, 0x134E0u, 0x135B0u, 0x139ACu, 0x139B0u, 0x13A78u, 0x7260u, 0x1060u, 0x1140u, 0x1200u,
     0x1460u, 0x1468u, 0x5E0u, 0xB8u, 0x1C0u, 0x420u,
@@ -1539,29 +1539,16 @@ void send_vf_net_packet(int32_t target_slot, int32_t exclude_slot, bool reliable
 
 // Unified FNV1a-32 site identity hash shared identically by World* load AND SerializeSave!
 uint32_t hash_site_identity(const char* name_ptr, size_t name_len, uint64_t site_uid) {
-    uint32_t h = 2166136261u;
-    if (name_ptr && name_len > 0u && name_len < 256u) {
-        for (size_t i = 0; i < name_len; ++i) {
-            h ^= static_cast<uint8_t>(name_ptr[i]);
-            h *= 16777619u;
-        }
-    }
-    for (int b = 0; b < 8; ++b) {
-        h ^= static_cast<uint8_t>((site_uid >> (b * 8)) & 0xFFu);
-        h *= 16777619u;
-    }
-    return (h != 0u) ? h : 0x44545646u;
+    return dt_vf::hash_site_identity(name_ptr, name_len, site_uid);
 }
 
 // The site directory moves between builds. Load and save must hash the same directory and signature.
 uint32_t compute_world_site_hash(void* world) {
     if (!world) return 0u;
     if (g_build->off_world_site_dir == 0u) return 0x44545646u;
-    const auto* w = static_cast<const uint8_t*>(world);
-    const char* name_ptr = *reinterpret_cast<const char* const*>(w + g_build->off_world_site_dir);
-    const size_t name_len = *reinterpret_cast<const size_t*>(w + g_build->off_world_site_dir + 8u);
     const uint64_t site_uid = g_world_compute_site_sig ? g_world_compute_site_sig(world) : 0ull;
-    return hash_site_identity(name_ptr, name_len, site_uid);
+    return dt_vf::compute_world_site_hash_layout(
+        world, g_build->off_world_site_dir, g_build->vec_size_abi, site_uid);
 }
 
 // Derive per-site hash from Dirt Town's SaveData (+0x00 MinGW std::string site dir, +0x20 uint64 site signature).

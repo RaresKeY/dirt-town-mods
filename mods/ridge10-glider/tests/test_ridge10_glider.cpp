@@ -1416,6 +1416,37 @@ void test_multizone_paint_toml_and_lightps_routing() {
     std::printf("  [paint] 4-zone mapping, 9 swatches, TOML round-trip/fuzz, and batched LightPS routing verified\n");
 }
 
+void test_net_packet_vec_size_abi() {
+    uint8_t pkt[4] = {0xF9u, 0x01u, 0x02u, 0x03u};
+    const uint8_t* out_data = nullptr;
+    size_t out_len = 0u;
+
+    // 27601761+ {data, size, cap}: size (4) is numerically smaller than heap pointer `pkt`.
+    EXPECT_TRUE(r10_mp::resolve_net_packet_bytes(
+        pkt, reinterpret_cast<const void*>(static_cast<uintptr_t>(sizeof(pkt))),
+        true, 1024u * 1024u, out_data, out_len));
+    EXPECT_TRUE(out_data == pkt && out_len == sizeof(pkt));
+
+    // Zero, null begin, and oversized (> 1 MiB) must be rejected cleanly.
+    EXPECT_TRUE(!r10_mp::resolve_net_packet_bytes(
+        pkt, reinterpret_cast<const void*>(static_cast<uintptr_t>(0u)),
+        true, 1024u * 1024u, out_data, out_len));
+    EXPECT_TRUE(!r10_mp::resolve_net_packet_bytes(
+        nullptr, reinterpret_cast<const void*>(static_cast<uintptr_t>(sizeof(pkt))),
+        true, 1024u * 1024u, out_data, out_len));
+    EXPECT_TRUE(!r10_mp::resolve_net_packet_bytes(
+        pkt, reinterpret_cast<const void*>(static_cast<uintptr_t>(1024u * 1024u + 1u)),
+        true, 1024u * 1024u, out_data, out_len));
+
+    // Legacy {begin, end, cap} ABI continues to subtract pointers.
+    EXPECT_TRUE(r10_mp::resolve_net_packet_bytes(
+        pkt, pkt + sizeof(pkt), false, 1024u * 1024u, out_data, out_len));
+    EXPECT_TRUE(out_data == pkt && out_len == sizeof(pkt));
+    EXPECT_TRUE(!r10_mp::resolve_net_packet_bytes(
+        pkt, pkt, false, 1024u * 1024u, out_data, out_len));
+    std::printf("  [net] vec_size_abi and legacy packet length decoding verified\n");
+}
+
 } // namespace
 
 int main() {
@@ -1437,6 +1468,7 @@ int main() {
     test_settings_read_and_write_retry_preserve_existing_preferences();
     test_settings_confirmed_missing_file_allows_defaults_without_writing();
     test_multizone_paint_toml_and_lightps_routing();
+    test_net_packet_vec_size_abi();
     if (g_failures == 0) {
         std::printf("ALL RIDGE 10 TESTS PASSED!\n");
         return 0;

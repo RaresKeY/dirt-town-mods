@@ -2236,6 +2236,48 @@ int main() {
               "Fallback mode clears heli_filter_only on vanilla category change");
     }
 
+    // H) 27601761 vec_size_abi & legacy is_world_player_on_foot_layout check
+    {
+        alignas(8) uint8_t world[0x100]{};
+        alignas(8) uint8_t walker[0x10]{};
+        alignas(8) uint8_t other[0x10]{};
+        void* machines[2] = {other, walker};
+        constexpr uint32_t kOffMode = 0x10u;
+        constexpr uint32_t kOffActive = 0x14u;
+        constexpr uint32_t kOffMachines = 0x20u;
+        auto wr_i32 = [&](uint32_t off, int32_t v) { std::memcpy(world + off, &v, sizeof(v)); };
+        auto wr_u64 = [&](uint32_t off, uintptr_t v) { std::memcpy(world + off, &v, sizeof(v)); };
+
+        // 27601761 {data, size, cap}
+        wr_i32(kOffMode, 2);
+        wr_i32(kOffActive, 1);
+        wr_u64(kOffMachines, reinterpret_cast<uintptr_t>(machines));
+        wr_u64(kOffMachines + 8u, 2u);
+        check(qh_assets::is_world_player_on_foot_layout(world, walker, kOffMode, kOffActive, kOffMachines, true),
+              "27601761 vec_size_abi on-foot check returns true when active machine is walker");
+        check(!qh_assets::is_world_player_on_foot_layout(world, other, kOffMode, kOffActive, kOffMachines, true),
+              "27601761 vec_size_abi on-foot check returns false when active machine differs");
+        wr_i32(kOffActive, 2);
+        check(!qh_assets::is_world_player_on_foot_layout(world, walker, kOffMode, kOffActive, kOffMachines, true),
+              "27601761 vec_size_abi on-foot check rejects out-of-range active_idx");
+        wr_i32(kOffActive, 1);
+        wr_u64(kOffMachines + 8u, 4097u);
+        check(!qh_assets::is_world_player_on_foot_layout(world, walker, kOffMode, kOffActive, kOffMachines, true),
+              "27601761 vec_size_abi on-foot check rejects count > 4096");
+        wr_u64(kOffMachines + 8u, 2u);
+        wr_i32(kOffMode, 1);
+        check(!qh_assets::is_world_player_on_foot_layout(world, walker, kOffMode, kOffActive, kOffMachines, true),
+              "27601761 vec_size_abi on-foot check rejects non-foot control mode");
+
+        // Legacy {begin, end, cap}
+        wr_i32(kOffMode, 2);
+        wr_u64(kOffMachines + 8u, reinterpret_cast<uintptr_t>(machines + 2));
+        check(qh_assets::is_world_player_on_foot_layout(world, walker, kOffMode, kOffActive, kOffMachines, false),
+              "Legacy pointer-end ABI on-foot check returns true when active machine is walker");
+        check(!qh_assets::is_world_player_on_foot_layout(world, walker, kOffMode, kOffActive, kOffMachines, true),
+              "Legacy pointer-end ABI does not pass vec_size_abi bounds check");
+    }
+
     std::printf("ALL QH-400 BINDINGS TESTS PASSED!\n");
     std::printf("ALL QH-400 SIM, CONTROLS & AUDIO UNIT TESTS PASSED! (audio peak=%d)\n", peak);
     return 0;

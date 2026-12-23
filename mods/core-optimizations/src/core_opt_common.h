@@ -53,23 +53,31 @@ enum class GameBuild : uint8_t {
     Build27601761 = 9,
 };
 
-// The dimension, cell storage and block fields moved independently on Staging 3.
-// Resolve the layout once so the simulation and GPU hooks share the same offsets.
+// The dimension, cell storage, block, and GPU flag-pack fields moved independently on Staging 3/4.
+// Resolve the layout once so the simulation and GPU hooks share the exact verified offsets.
 struct GroundLayout {
     uint32_t dimensions;
     uint32_t cells;
     uint32_t blocks;
+    uint32_t flag_base;
+    uint32_t flag_b;
+    uint32_t flag_c;
+    uint32_t flag_d;
 };
 
 constexpr GroundLayout ground_layout(GameBuild build) {
     switch (build) {
         case GameBuild::Build27601761:
+            return {0u, 0x08u, 0x40u, 0x7D8u, 0x4D8u, 0x508u, 0x538u};
         case GameBuild::Build27489676:
         case GameBuild::Build27427751:
-        case GameBuild::Build27397682: return {0u, 0x08u, 0x40u};
+        case GameBuild::Build27397682:
+            return {0u, 0x08u, 0x40u, 0x7D0u, 0x4D0u, 0x500u, 0x530u};
         case GameBuild::Build27366926:
-        case GameBuild::Build27314317: return {0x18u, 0x18u, 0x18u};
-        default: return {};
+        case GameBuild::Build27314317:
+            return {0x18u, 0x18u, 0x18u, 0x7A8u, 0x4A8u, 0x4D8u, 0x508u};
+        default:
+            return {0u, 0u, 0u, 0x790u, 0x490u, 0x4C0u, 0x4F0u};
     }
 }
 

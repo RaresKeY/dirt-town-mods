@@ -749,7 +749,7 @@ float DT_WIN_ABI hook_world_ridge_factor(
 int32_t DT_WIN_ABI hook_model_find_part_by_name(const uint8_t* model, const char* name) {
     const auto* parts_begin = rd_ptr<const ModelPartEntry>(model + kOffModelPartsBegin);
     const auto* parts_end = g_core_ctx.vec_size_abi
-        ? (parts_begin + rd_u64(model + kOffModelPartsEnd))
+        ? (parts_begin ? (parts_begin + rd_u64(model + kOffModelPartsEnd)) : nullptr)
         : rd_ptr<const ModelPartEntry>(model + kOffModelPartsEnd);
     const bool allow_cache = is_cache_owner(g_draw_owner_tid);
     if (allow_cache && __atomic_load_n(&g_model_part_cache_reset_req, __ATOMIC_ACQUIRE) != 0u) {

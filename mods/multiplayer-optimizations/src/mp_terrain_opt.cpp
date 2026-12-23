@@ -1151,32 +1151,43 @@ uint8_t DT_WIN_ABI hook_enqueue_whole_block_dedup(
         return 0u;
     }
 
-    // 4. Commit to target set + append to whole-block queue + update O(1) bitset.
+    // 4. Pre-allocate queue growth before mutating target_set so OOM leaves no partial state.
+    uint32_t* new_q_mem = nullptr;
+    size_t cur_sz = 0u;
+    size_t new_cap = 0u;
+    if (size_abi) {
+        cur_sz = q_beg ? reinterpret_cast<size_t>(queue_vec->end) : 0u;
+        const size_t cur_cap = q_beg ? reinterpret_cast<size_t>(queue_vec->cap) : 0u;
+        if (!(cur_sz < cur_cap && q_beg)) {
+            if (!g_game_new)
+                return 0u;
+            new_cap = cur_cap ? (cur_cap * 2u) : 1u;
+            if (new_cap < cur_sz + 1u)
+                new_cap = cur_sz + 1u;
+            new_q_mem = static_cast<uint32_t*>(g_game_new(new_cap * sizeof(uint32_t)));
+            if (!new_q_mem)
+                return 0u;
+        }
+    }
+
+    // 5. Commit to target set + append to whole-block queue + update O(1) bitset.
     void* target_set = (is_water_only == 0u) ? static_cast<void*>(terrain_set) : static_cast<void*>(water_set);
     UsetInsertPair inserted{};
     g_uset_insert_u32(&inserted, target_set, &key_local);
 
     if (size_abi) {
-        const size_t cur_sz = q_beg ? reinterpret_cast<size_t>(queue_vec->end) : 0u;
-        const size_t cur_cap = q_beg ? reinterpret_cast<size_t>(queue_vec->cap) : 0u;
-        if (cur_sz < cur_cap && q_beg) {
+        if (new_q_mem) {
+            if (q_beg && cur_sz != 0u)
+                fast_copy_bytes(reinterpret_cast<uint8_t*>(new_q_mem), reinterpret_cast<const uint8_t*>(q_beg), cur_sz * sizeof(uint32_t));
+            if (q_beg && g_game_delete)
+                g_game_delete(q_beg);
+            new_q_mem[cur_sz] = block_id;
+            queue_vec->begin = new_q_mem;
+            queue_vec->end = reinterpret_cast<uint32_t*>(cur_sz + 1u);
+            queue_vec->cap = reinterpret_cast<uint32_t*>(new_cap);
+        } else {
             q_beg[cur_sz] = block_id;
             queue_vec->end = reinterpret_cast<uint32_t*>(cur_sz + 1u);
-        } else {
-            size_t new_cap = cur_cap ? (cur_cap * 2u) : 1u;
-            if (new_cap < cur_sz + 1u)
-                new_cap = cur_sz + 1u;
-            auto* mem = static_cast<uint32_t*>(g_game_new(new_cap * sizeof(uint32_t)));
-            if (mem) {
-                if (q_beg && cur_sz != 0u)
-                    fast_copy_bytes(reinterpret_cast<uint8_t*>(mem), reinterpret_cast<const uint8_t*>(q_beg), cur_sz * sizeof(uint32_t));
-                if (q_beg && g_game_delete)
-                    g_game_delete(q_beg);
-                mem[cur_sz] = block_id;
-                queue_vec->begin = mem;
-                queue_vec->end = reinterpret_cast<uint32_t*>(cur_sz + 1u);
-                queue_vec->cap = reinterpret_cast<uint32_t*>(new_cap);
-            }
         }
         q_beg = queue_vec->begin;
         q_end = q_beg ? q_beg + reinterpret_cast<size_t>(queue_vec->end) : nullptr;

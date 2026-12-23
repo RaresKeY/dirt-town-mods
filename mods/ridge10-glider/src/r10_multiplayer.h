@@ -691,4 +691,31 @@ inline bool safe_find_avatar_for_slot(
     return false;
 }
 
+// Safely decode incoming raw packet vector bytes across both {begin, end, cap} and
+// 27601761+ {data, size, cap} ABIs. Bounded by max_bytes to guard against corrupt lengths.
+inline bool resolve_net_packet_bytes(
+    const void* begin,
+    const void* end_or_size,
+    bool vec_size_abi,
+    size_t max_bytes,
+    const uint8_t*& out_data,
+    size_t& out_len) {
+    out_data = nullptr;
+    out_len = 0u;
+    if (!begin) return false;
+    size_t len = 0u;
+    if (vec_size_abi) {
+        len = static_cast<size_t>(reinterpret_cast<uintptr_t>(end_or_size));
+    } else {
+        const uintptr_t b = reinterpret_cast<uintptr_t>(begin);
+        const uintptr_t e = reinterpret_cast<uintptr_t>(end_or_size);
+        if (e <= b) return false;
+        len = static_cast<size_t>(e - b);
+    }
+    if (len == 0u || len > max_bytes) return false;
+    out_data = static_cast<const uint8_t*>(begin);
+    out_len = len;
+    return true;
+}
+
 } // namespace r10_mp

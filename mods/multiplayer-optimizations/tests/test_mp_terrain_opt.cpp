@@ -1028,6 +1028,16 @@ void test_pkt07_vec_size_abi() {
     assert(dt_mp_opt::encode_pkt07_raw_planes(
         ptr_entries.data(), 3u, idx_b.data(), tmp_b.data(), raw_b.data(), raw_b.size(), len_b, false));
     assert(len_a == len_b && raw_a == raw_b);
+
+    // Overflow guard: sub_end > 255 must not shift-overflow and must fail encoding cleanly.
+    dt_mp_opt::CellDiffEntry ovf{};
+    ovf.sub_beg = sub0.data();
+    ovf.sub_end = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(~size_t{0}));
+    assert(dt_mp_opt::cell_sub_bytes(ovf, true) == (256u << 5u));
+    uint32_t ovf_idx = 0u, ovf_tmp = 0u;
+    std::vector<uint8_t> ovf_raw(16384u, 0u);
+    size_t ovf_len = 0u;
+    assert(!dt_mp_opt::encode_pkt07_raw_planes(&ovf, 1u, &ovf_idx, &ovf_tmp, ovf_raw.data(), ovf_raw.size(), ovf_len, true));
     std::printf("[PASS] test_pkt07_vec_size_abi ({data,size,cap} == {begin,end,cap}, %zu bytes)\n", len_a);
 }
 
