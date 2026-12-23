@@ -1,8 +1,8 @@
 # Dirt Town Mods — Specs Index
 
-Public and Staging 3 [27535554](../loader/stock-files-27535554.sha256) share game commit `8bc760ee0dcf` and 139 stock files. The verified native profiles cover Asset Overlay, Flowing Water, Outlines, Visual Overhaul, standalone Materials and Heavy Shaders, and the legacy In-Game Control menu. Other plugins retain their earlier build restrictions.
+Staging 4 [27601761](../loader/stock-files-27601761.sha256) uses game commit `c0b48cb517ec` with 139 stock files and full 20-plugin native support. All 135 shaders match `27535554` byte-for-byte. Public and Staging 3 [27535554](../loader/stock-files-27535554.sha256) share game commit `8bc760ee0dcf` and 139 stock files with partial 8-profile support (built-in host menu plus Asset Overlay, Flowing Water, Outlines, Visual Overhaul, standalone Materials and Heavy Shaders, and the legacy In-Game Control menu). Other plugins retain their earlier build restrictions on `27535554`.
 
-Committed project specifications for `dirt-town-mods` targeting **Dirt Town** Steam App `5275590`. Staging 3 `27489676`, `27427751` and `27397682` and Public `27366926` support all 17 bundled plugins and the two standalone graphics alternatives. Resolution Picker remains excluded from distribution. Earlier supported builds include Staging `27314317`, `27290801` and `27267753`, Public `27184849`, and Legacy `27140130`.
+Committed project specifications for `dirt-town-mods` targeting **Dirt Town** Steam App `5275590` across **11 builds** (`27601761`, partial `27535554`, and 9 earlier full-support builds). Staging 3 `27489676`, `27427751` and `27397682` and Public `27366926` support all 17 bundled plugins and the two standalone graphics alternatives. Resolution Picker remains excluded from distribution. Earlier supported builds include Staging `27314317`, `27290801` and `27267753`, Public `27184849`, and Legacy `27140130`.
 
 | Spec | Owning Sources | Read When |
 |---|---|---|

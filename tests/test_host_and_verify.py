@@ -248,13 +248,12 @@ class TestHostAndVerify(unittest.TestCase):
                 os.environ.pop("SOURCE_DATE_EPOCH", None)
             else:
                 os.environ["SOURCE_DATE_EPOCH"] = old_env
-        self.assertEqual(pe_meta.parse_version_tuple("0.7.5-rc1"), (0, 7, 5, 0))
         self.assertEqual(pe_meta.parse_version_tuple("0.7.5"), (0, 7, 5, 0))
-        self.assertLessEqual(
-            pe_meta.parse_version_tuple("0.7.5-rc1"),
-            pe_meta.parse_version_tuple("0.7.5"),
-        )
         self.assertEqual(pe_meta.parse_version_tuple("0.7.5.1"), (0, 7, 5, 1))
+        self.assertLessEqual(
+            pe_meta.parse_version_tuple("0.7.5"),
+            pe_meta.parse_version_tuple("0.7.5.1"),
+        )
         if shutil.which("llvm-rc"):
             with tempfile.TemporaryDirectory(prefix="dt-pe-meta-") as td:
                 args = pe_meta.pe_link_args_for_mod(ROOT / "mods/outlines", Path(td))
@@ -263,6 +262,19 @@ class TestHostAndVerify(unittest.TestCase):
                 self.assertTrue(any(a.startswith("/version:") for a in args))
                 self.assertFalse(any("cetcompat" in a.lower() for a in args))
                 self.assertTrue(Path(args[-1]).is_file())
+
+    def test_staging4_27601761_manifest_registered(self):
+        self.assertEqual(verify.STAGING_BUILD_27601761, "27601761")
+        self.assertEqual(
+            verify.KNOWN_STOCK_BUILDS[verify.STOCK_EXE_27601761_SHA256],
+            ("27601761", "stock-files-27601761.sha256"),
+        )
+        self.assertEqual(verify.format_build_label("27601761"), "Staging4 27601761")
+        manifest = core.load_stock_manifest(ROOT / "loader", "stock-files-27601761.sha256")
+        self.assertEqual(len(manifest), 139)
+        self.assertEqual(manifest["dirttown.exe"], verify.STOCK_EXE_27601761_SHA256)
+        self.assertIn(verify.STOCK_EXE_27601761_SHA256, core._EXPANDED_AVATAR_EXES)
+        self.assertEqual(core._GAME_COMMITS.get(verify.STOCK_EXE_27601761_SHA256), "c0b48cb517ec")
 
     def test_staging3_27535554_manifest_registered(self):
         self.assertEqual(verify.PUBLIC_BUILD_27535554, "27535554")
@@ -667,7 +679,7 @@ class TestHostAndVerify(unittest.TestCase):
                 mock.patch.object(vpo, "host_hook_ops", return_value=[op_host]),
                 mock.patch.object(vpo, "verify_exe", return_value=0),
             ):
-                vpo.write_hook_catalog(catalog_path, "v0.7.5-rc1", dist, [exe])
+                vpo.write_hook_catalog(catalog_path, "v0.7.5", dist, [exe])
 
             written = json.loads(catalog_path.read_text(encoding="utf-8"))
             build_mods = written["builds"][exe_sha]["mods"]
@@ -682,8 +694,13 @@ class TestHostAndVerify(unittest.TestCase):
             self.assertEqual(cov["beta"].status, "unverified")
             self.assertIn("No matching entry", cov["beta"].detail)
 
-            # Confirm shipped catalog omits unported plugins on partial build 27535554.
+            # Confirm shipped catalog omits unported plugins on partial build 27535554
+            # and includes all non-held audited plugins on full build 27601761.
             shipped = json.loads((ROOT / "loader" / native_hooks.CATALOG_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(len(shipped["builds"]), 11)
+            entry_27601761 = shipped["builds"][verify.STOCK_EXE_27601761_SHA256]
+            expected_full = {"<host>", *(set(vpo.AUDITED_MODS) - vpo.HELD_RELEASE_MOD_IDS)}
+            self.assertEqual(set(entry_27601761["mods"]), expected_full)
             entry_27535554 = shipped["builds"][verify.STOCK_EXE_27535554_SHA256]
             expected_partial = {"<host>", *(set(vpo.PARTIAL_PROFILES.get("27535554", vpo.AUDITED_MODS)) - vpo.HELD_RELEASE_MOD_IDS)}
             self.assertEqual(set(entry_27535554["mods"]), expected_partial)

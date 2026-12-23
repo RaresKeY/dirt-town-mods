@@ -20,7 +20,7 @@ REPO_ROOT = HOST_DIR.parent
 def _read_host_version() -> str:
     core_h = (HOST_DIR / "host_core.h").read_text(encoding="utf-8")
     m = re.search(r'#define\s+DT_HOST_VERSION\s+"([^"]+)"', core_h)
-    return m.group(1) if m else "0.7.5-rc1"
+    return m.group(1) if m else "0.7.5"
 
 
 def _load_pe_metadata():

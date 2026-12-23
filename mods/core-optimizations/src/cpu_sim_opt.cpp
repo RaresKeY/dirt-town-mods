@@ -70,7 +70,7 @@ constexpr CpuSimProfile kCpuSim27601761 = {
     0x01C73E10u, 0x0051ADC0u, 0x0051E2AEu,
     0x00537020u,
     0x008D5B70u, 0x008E72F0u, 0x008E7430u, 0x008E7BA0u,
-    0x008E5100u, 0x008E9220u, 0x008ED720u, 0x008EF410u, 0x008F01E0u, 0x008F0CF0u,
+    0x008E5100u, 0x008ED720u, 0x008EF410u, 0x008F01E0u, 0x008E9220u, 0x008F0CF0u,
     // World::ridgeFactor took a new 5th-arg cache pointer on 27601761; leave stock intact.
     0x00E9C2D0u, 0x01083DC0u, 0x01083E80u, 0u,
     0x3198u, 0x23E28u, 0x980u,

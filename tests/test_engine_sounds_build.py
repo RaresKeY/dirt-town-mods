@@ -23,7 +23,7 @@ class EngineSoundsBuildTests(unittest.TestCase):
         pairs = list(zip(manifest["supported_steam_builds"], manifest["supported_exe_sha256"], strict=True))
         self.assertCountEqual(
             [build for build, _ in pairs],
-            ["27489676", "27427751", "27397682", "27366926", "27314317", "27290801", "27267753", "27184849", "27140130"],
+            ["27601761", "27489676", "27427751", "27397682", "27366926", "27314317", "27290801", "27267753", "27184849", "27140130"],
         )
         for build, digest in pairs:
             self.assertEqual(KNOWN_STOCK_BUILDS[digest][0], build)

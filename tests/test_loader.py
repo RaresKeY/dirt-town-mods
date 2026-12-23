@@ -685,6 +685,8 @@ class TestLoader(unittest.TestCase):
 
     def test_workshop_stock_manifests(self):
         for build, branch, exe, pack in (
+            ("27601761", "staging4", core.STOCK_EXE_27601761_SHA256,
+             "4e3f0d8235b2edabff4428042efad3ddb6e0b2b81a841d96b35f87382fa3458c"),
             ("27535554", "public", core.STOCK_EXE_27535554_SHA256,
              "3827dc4bd9906fdae0b8ac4317e82b9d4ef337016a0ad54e84db0d22aead9cb4"),
             ("27489676", "staging3", core.STOCK_EXE_27489676_SHA256,
