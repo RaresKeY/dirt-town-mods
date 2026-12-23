@@ -39,24 +39,41 @@ struct TerrainMaterialCutTable {
 
 inline TerrainMaterialCutTable read_terrain_material_cuts(
     const uintptr_t (&vector)[3], bool (*readable)(uintptr_t, size_t),
-    uint32_t material_limit = kStockTerrainMaterialCount
+    uint32_t material_limit = kStockTerrainMaterialCount,
+    bool vec_size_abi = false,
+    size_t stride = 0x170u,
+    size_t cut_offset = 0xDCu
 ) {
-    constexpr size_t stride = 0x170u;
     constexpr size_t hard_offset = 0x40u;
-    constexpr size_t cut_offset = 0xDCu;
     constexpr size_t key_inline_offset = 0x10u;
     constexpr size_t key_inline_size = 16u;
 
-    const auto [begin, end, cap] = vector;
-    if (!readable || !begin || begin % alignof(uintptr_t) != 0u || end <= begin || cap < end) return {};
+    const auto [begin, second, third] = vector;
+    if (!readable || !begin || begin % alignof(uintptr_t) != 0u) return {};
+    if (stride < hard_offset + 1u || cut_offset + sizeof(float) > stride) return {};
     if (material_limit < kStockTerrainMaterialCount || material_limit > kGroundMaterialSlots)
         material_limit = kStockTerrainMaterialCount;
-    const size_t bytes = end - begin;
-    if (bytes % stride != 0u || bytes > material_limit * stride
-        || (cap - begin) % stride != 0u || !readable(begin, bytes)) return {};
+
+    size_t elem_count = 0u;
+    size_t bytes = 0u;
+    uintptr_t cap = 0u;
+    if (vec_size_abi) {
+        if (second == 0u || second > material_limit || third < second || third > kGroundMaterialSlots * 64u) return {};
+        elem_count = static_cast<size_t>(second);
+        bytes = elem_count * stride;
+        if (third > (UINTPTR_MAX - begin) / stride || !readable(begin, bytes)) return {};
+        cap = begin + third * stride;
+    } else {
+        if (second <= begin || third < second) return {};
+        bytes = second - begin;
+        if (bytes % stride != 0u || bytes > material_limit * stride
+            || (third - begin) % stride != 0u || !readable(begin, bytes)) return {};
+        elem_count = bytes / stride;
+        cap = third;
+    }
 
     TerrainMaterialCutTable table{};
-    table.count = static_cast<uint32_t>(bytes / stride);
+    table.count = static_cast<uint32_t>(elem_count);
     for (uint32_t i = 0u; i < table.count; ++i) {
         table.cut_pa[i] = kProtectedTerrainCutPa;
         const uintptr_t row = begin + i * stride;

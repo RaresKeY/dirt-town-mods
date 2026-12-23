@@ -32,14 +32,15 @@ struct AvatarLookupOffsets {
     uint32_t off_world_first_walker;
     uint32_t off_world_local_slot;
     uint32_t walker_stride;
+    bool vec_size_abi = false;
 };
 
 /* Hardened lookup of any player slot's Walker* (0..63) in World's libstdc++ std::deque<Walker>
  * + slot_table. Safe under both stock 8-player and multiplayer-optimizations 16-player tables.
  * Checks canonical user-space pointers BEFORE every dereference, bounds first_walker + i against
- * slot_table's [begin, end) vector range, and bounds deque node indexing against
- * [_M_map, _M_map + _M_map_size). Optionally writes the matching World::machines index
- * (first_walker + i) to out_machine_idx (-1 on miss). */
+ * slot_table's vector range ({begin, end, cap} or {data, size, cap} when vec_size_abi is set),
+ * and bounds deque node indexing against [_M_map, _M_map + _M_map_size). Optionally writes the
+ * matching World::machines index (first_walker + i) to out_machine_idx (-1 on miss). */
 inline void* safe_find_avatar_for_slot(const void* world, const AvatarLookupOffsets& off,
                                        int32_t target_slot, int32_t* out_machine_idx = nullptr) {
     if (out_machine_idx) *out_machine_idx = -1;
@@ -54,16 +55,26 @@ inline void* safe_find_avatar_for_slot(const void* world, const AvatarLookupOffs
     const auto* w = static_cast<const uint8_t*>(world);
     const uintptr_t dq_addr = *reinterpret_cast<const uintptr_t*>(w + off.off_world_walker_pool);
     const uintptr_t slot_beg = *reinterpret_cast<const uintptr_t*>(w + off.off_world_slot_table);
-    const uintptr_t slot_end = *reinterpret_cast<const uintptr_t*>(w + off.off_world_slot_table + 8u);
+    const uintptr_t slot_second = *reinterpret_cast<const uintptr_t*>(w + off.off_world_slot_table + 8u);
     const size_t first_walker = *reinterpret_cast<const size_t*>(w + off.off_world_first_walker);
 
     // Validate all root pointers & indices BEFORE dereferencing dq or slot_table.
-    if (!is_aligned_user_ptr(dq_addr) || !is_aligned_user_ptr(slot_beg, 4u)
-        || !is_aligned_user_ptr(slot_end, 4u) || slot_end <= slot_beg) {
+    if (!is_aligned_user_ptr(dq_addr) || !is_aligned_user_ptr(slot_beg, 4u)) {
         return nullptr;
     }
-    const size_t slot_bytes = static_cast<size_t>(slot_end - slot_beg);
-    const size_t slot_count = slot_bytes / sizeof(int32_t);
+    size_t slot_count = 0u;
+    if (off.vec_size_abi) {
+        if (slot_second == 0u || slot_second > 4096u) {
+            return nullptr;
+        }
+        slot_count = static_cast<size_t>(slot_second);
+    } else {
+        if (!is_aligned_user_ptr(slot_second, 4u) || slot_second <= slot_beg) {
+            return nullptr;
+        }
+        const size_t slot_bytes = static_cast<size_t>(slot_second - slot_beg);
+        slot_count = slot_bytes / sizeof(int32_t);
+    }
     if (slot_count == 0u || slot_count > 4096u || first_walker >= slot_count) {
         return nullptr;
     }

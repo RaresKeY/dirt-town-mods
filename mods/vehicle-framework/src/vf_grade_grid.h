@@ -83,6 +83,7 @@ struct GradeLookupOffsets {
     uint32_t off_world_grade_revision = 0u;
     uint32_t off_world_grade_cfg      = 0u;
     uint32_t off_world_on_grade_tol   = 0u;
+    bool     vec_size_abi             = false;
 };
 
 /* Win64 game evaluator callback signature supplied by plugin_main.cpp. */
@@ -152,29 +153,44 @@ inline bool safe_read_area_sticks(
 
     uint8_t road_mode = 0u;
     uintptr_t beg_addr = 0u;
-    uintptr_t end_addr = 0u;
-    uintptr_t cap_addr = 0u;
-    __builtin_memcpy(&road_mode, slot + offsetof(DtGradeArea, is_road_mode), sizeof(road_mode));
-    __builtin_memcpy(&beg_addr,  slot + offsetof(DtGradeArea, sticks_begin), sizeof(beg_addr));
-    __builtin_memcpy(&end_addr,  slot + offsetof(DtGradeArea, sticks_end),   sizeof(end_addr));
-    __builtin_memcpy(&cap_addr,  slot + offsetof(DtGradeArea, sticks_cap),   sizeof(cap_addr));
+    uintptr_t second_word = 0u;
+    uintptr_t third_word = 0u;
+    __builtin_memcpy(&road_mode,   slot + offsetof(DtGradeArea, is_road_mode), sizeof(road_mode));
+    __builtin_memcpy(&beg_addr,    slot + offsetof(DtGradeArea, sticks_begin), sizeof(beg_addr));
+    __builtin_memcpy(&second_word, slot + offsetof(DtGradeArea, sticks_end),   sizeof(second_word));
+    __builtin_memcpy(&third_word,  slot + offsetof(DtGradeArea, sticks_cap),   sizeof(third_word));
 
-    if (!is_aligned_user_ptr(beg_addr, 4u) || !is_aligned_user_ptr(end_addr, 4u) || end_addr <= beg_addr) {
+    if (!is_aligned_user_ptr(beg_addr, 4u)) {
         return false;
     }
-    const uintptr_t span_bytes = end_addr - beg_addr;
-    if ((span_bytes % sizeof(DtGradeStick)) != 0u) {
-        return false;
-    }
-    const size_t count = static_cast<size_t>(span_bytes / sizeof(DtGradeStick));
-    if (count == 0u || count > kMaxGradeSticksPerArea) {
-        return false;
-    }
-    // Accept null cap_addr for minimal mock fixtures; otherwise require valid aligned vector capacity >= end.
-    if (cap_addr != 0u) {
-        if (!is_aligned_user_ptr(cap_addr, 4u) || cap_addr < end_addr
-            || ((cap_addr - beg_addr) % sizeof(DtGradeStick)) != 0u) {
+    size_t count = 0u;
+    if (off.vec_size_abi) {
+        if (second_word == 0u || second_word > kMaxGradeSticksPerArea) {
             return false;
+        }
+        // Accept zero cap for minimal mock fixtures; otherwise require valid capacity >= size.
+        if (third_word != 0u && (third_word < second_word || third_word > (1u << 24u))) {
+            return false;
+        }
+        count = static_cast<size_t>(second_word);
+    } else {
+        if (!is_aligned_user_ptr(second_word, 4u) || second_word <= beg_addr) {
+            return false;
+        }
+        const uintptr_t span_bytes = second_word - beg_addr;
+        if ((span_bytes % sizeof(DtGradeStick)) != 0u) {
+            return false;
+        }
+        count = static_cast<size_t>(span_bytes / sizeof(DtGradeStick));
+        if (count == 0u || count > kMaxGradeSticksPerArea) {
+            return false;
+        }
+        // Accept null cap_addr for minimal mock fixtures; otherwise require valid aligned vector capacity >= end.
+        if (third_word != 0u) {
+            if (!is_aligned_user_ptr(third_word, 4u) || third_word < second_word
+                || ((third_word - beg_addr) % sizeof(DtGradeStick)) != 0u) {
+                return false;
+            }
         }
     }
 

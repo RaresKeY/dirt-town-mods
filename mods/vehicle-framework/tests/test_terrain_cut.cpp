@@ -120,17 +120,21 @@ static void check_chain(const VehicleFrameworkBuildTable& build, uint32_t physic
     *reinterpret_cast<void**>(world + physics + 0x28) = impl;
     *reinterpret_cast<void**>(impl + 0x38) = impl;
     *reinterpret_cast<void**>(world + chains) = lines;
-    *reinterpret_cast<void**>(world + chains + 8) = lines + sizeof(lines);
+    *reinterpret_cast<uintptr_t*>(world + chains + 8) = build.vec_size_abi
+        ? 1u : reinterpret_cast<uintptr_t>(lines + sizeof(lines));
     *reinterpret_cast<void**>(solver + 0xB8) = entries;
-    *reinterpret_cast<void**>(solver + 0xC0) = entries + stride * 2;
+    *reinterpret_cast<uintptr_t*>(solver + 0xC0) = build.vec_size_abi
+        ? 2u : reinterpret_cast<uintptr_t>(entries + stride * 2);
 
     // Only the second entry is live. Looking up index zero would conceal stride drift.
     auto* entry = entries + stride;
     *reinterpret_cast<float*>(entry + 4) = 2.f;
     *reinterpret_cast<void**>(entry + 0x100) = nodes;
-    *reinterpret_cast<void**>(entry + 0x108) = nodes + sizeof(nodes);
+    *reinterpret_cast<uintptr_t*>(entry + 0x108) = build.vec_size_abi
+        ? 2u : reinterpret_cast<uintptr_t>(nodes + sizeof(nodes));
     *reinterpret_cast<double**>(entry + 0x1C0) = lengths;
-    *reinterpret_cast<double**>(entry + 0x1C8) = lengths + 2;
+    *reinterpret_cast<uintptr_t*>(entry + 0x1C8) = build.vec_size_abi
+        ? 2u : reinterpret_cast<uintptr_t>(lengths + 2);
     *reinterpret_cast<double*>(nodes + 0x40) = 1.;
     lines[0] = 2;
     lines[8] = 3;
@@ -158,9 +162,96 @@ static void check_chain(const VehicleFrameworkBuildTable& build, uint32_t physic
     chain_solver = nullptr;
 }
 
+static bool always_readable(uintptr_t, size_t) { return true; }
+
+static void check_27601761_size_abi() {
+    // TerrainMaterialRow stride 0x178, cut_offset 0xE0, {data, size, cap}.
+    alignas(16) uint8_t rows[2 * 0x178u]{};
+    const char name0[] = "sand";
+    const char name1[] = "asphalt";
+    auto init_row = [&](size_t idx, const char* s, uint8_t hard, float cut_pa) {
+        uint8_t* r = rows + idx * 0x178u;
+        size_t len = 0;
+        while (s[len]) ++len;
+        const char* p = reinterpret_cast<const char*>(r + 0x10u);
+        for (size_t i = 0; i <= len; ++i) r[0x10u + i] = static_cast<uint8_t>(s[i]);
+        *reinterpret_cast<const char**>(r + 0x00u) = p;
+        *reinterpret_cast<size_t*>(r + 0x08u) = len;
+        r[0x40u] = hard;
+        *reinterpret_cast<float*>(r + 0xE0u) = cut_pa;
+    };
+    init_row(0, name0, 0u, 123456.0f);
+    init_row(1, name1, 1u, 500000.0f);
+    const uintptr_t vec_size[3] = {reinterpret_cast<uintptr_t>(rows), 2u, 4u};
+    const auto table = dt_vf::read_terrain_material_cuts(
+        vec_size, always_readable, dt_vf::kStockTerrainMaterialCount, true, 0x178u, 0xE0u);
+    assert(table.count == 2u);
+    assert(table.pressure(0) == 123456.0f);
+    assert(table.pressure(1) == dt_vf::kProtectedTerrainCutPa);
+
+    // Tree stride 0x300, shifted +0x20 from 0xE0 onward, {data, size, cap}.
+    alignas(16) uint8_t world[0x10000]{};
+    alignas(16) uint8_t trees[2 * 0x300u]{};
+    alignas(16) uint8_t species[0x138u]{};
+    *reinterpret_cast<float*>(species + 0x20u) = 0.25f;
+    *reinterpret_cast<float*>(species + 0x24u) = 12.0f;
+    uint8_t* t1 = trees + 0x300u;
+    *reinterpret_cast<int32_t*>(t1 + 0x00u) = 0;
+    *reinterpret_cast<float*>(t1 + 0x04u) = 1.0f;
+    *reinterpret_cast<double*>(t1 + 0xE0u) = 10.0;
+    *reinterpret_cast<double*>(t1 + 0xE8u) = 2.0;
+    *reinterpret_cast<double*>(t1 + 0xF0u) = -4.0;
+    t1[0x100u] = 1u;
+    *reinterpret_cast<float*>(t1 + 0x114u) = 0.5f;
+    t1[0x164u] = 1u;
+    *reinterpret_cast<uint32_t*>(t1 + 0x2E4u) = 99u;
+    *reinterpret_cast<uintptr_t*>(world + kBuild27601761.off_world_trees) = reinterpret_cast<uintptr_t>(trees);
+    *reinterpret_cast<uintptr_t*>(world + kBuild27601761.off_world_trees + 8u) = 2u;
+    *reinterpret_cast<uintptr_t*>(world + kBuild27601761.off_world_trees + 16u) = 4u;
+    *reinterpret_cast<uintptr_t*>(world + kBuild27601761.off_world_species) = reinterpret_cast<uintptr_t>(species);
+
+    dt_vf::DtTreeMemoryLayout tlay{};
+    tlay.off_world_trees = kBuild27601761.off_world_trees;
+    tlay.off_world_species = kBuild27601761.off_world_species;
+    tlay.vec_size_abi = true;
+    tlay.tree_stride = kBuild27601761.tree_stride;
+    tlay.off_root_world_pos = kBuild27601761.tree_off_root_pos;
+    tlay.off_standing = kBuild27601761.tree_off_standing;
+    tlay.off_is_log = kBuild27601761.tree_off_is_log;
+    tlay.off_log_t0 = kBuild27601761.tree_off_log_t0;
+    tlay.off_log_t1 = kBuild27601761.tree_off_log_t1;
+    tlay.off_crush_progress = kBuild27601761.tree_off_crush;
+    tlay.off_torn = kBuild27601761.tree_off_torn;
+    tlay.off_awake_on_roots = kBuild27601761.tree_off_awake;
+    tlay.off_local_pushed = kBuild27601761.tree_off_pushed;
+    tlay.off_root_owner_slot = kBuild27601761.tree_off_owner;
+    tlay.off_jolt_body_id = kBuild27601761.tree_off_body_id;
+    assert(dt_vf::get_live_tree_count(world, tlay) == 2u);
+    dt_vf::TreeSnapshot snap{};
+    assert(dt_vf::read_live_tree_snapshot(world, tlay, 1u, &snap));
+    assert(snap.root_pos.x == 10.0 && snap.root_pos.y == 2.0 && snap.root_pos.z == -4.0);
+    assert(snap.standing == 1u && snap.awake_on_roots == 1u && snap.torn == 0.5f && snap.jolt_body_id == 99u);
+
+    // GradeGrid {data, size, cap} adapter.
+    dt_vf::DtGradeStick sticks[2]{};
+    sticks[0] = {5.0f, 6.0f, 12.0f, 11.0f, 0, 1u};
+    sticks[1] = {7.0f, 8.0f, 12.5f, 11.5f, 0, 2u};
+    auto* area = reinterpret_cast<uint8_t*>(world + kBuild27601761.off_world_grade_areas);
+    *reinterpret_cast<uintptr_t*>(area + 0x08u) = reinterpret_cast<uintptr_t>(sticks);
+    *reinterpret_cast<uintptr_t*>(area + 0x10u) = 2u;
+    *reinterpret_cast<uintptr_t*>(area + 0x18u) = 4u;
+    dt_vf::GradeLookupOffsets goff{};
+    goff.off_world_grade_areas = kBuild27601761.off_world_grade_areas;
+    goff.vec_size_abi = true;
+    uint32_t sid = 0u;
+    assert(dt_vf::safe_find_nearest_grade_area(world, goff, 7.1f, 8.1f, 50.0f, &sid) == 0);
+    assert(sid == 2u);
+}
+
 int main() {
     assert(select_vehicle_build(nullptr) == nullptr);
     assert(select_vehicle_build("unknown") == nullptr);
+    assert(select_vehicle_build(kBuild27601761Sha) == &kBuild27601761);
     assert(select_vehicle_build(kBuild27489676Sha) == &kBuild27489676);
     assert(select_vehicle_build(kBuild27427751Sha) == &kBuild27427751);
     assert(select_vehicle_build(kBuild27397682Sha) == &kBuild27397682);
@@ -170,21 +261,25 @@ int main() {
     assert(select_vehicle_build(kBuild27267753Sha) == &kBuild27267753);
     assert(select_vehicle_build(kBuild27184849Sha) == &kBuild27184849);
     assert(select_vehicle_build(kBuild27140130Sha) == &kBuild27140130);
+    check_station(kBuild27601761, 0x88, 0xD8);
     check_station(kBuild27489676, 0x88, 0xD8);
     check_station(kBuild27427751, 0x88, 0xD8);
     check_station(kBuild27397682, 0x88, 0xD8);
     check_station(kBuild27366926, 0x80, 0xD0);
     check_station(kBuild27314317, 0x80, 0xD0);
 
+    check_chain(kBuild27601761, 0x4260, 0xF6B0, 0x5E0);
     check_chain(kBuild27489676, 0x4AB0, 0x10CB0, 0x5E0);
     check_chain(kBuild27427751, 0x4A90, 0x10C70, 0x5E0);
     check_chain(kBuild27397682, 0x4A90, 0x10B50, 0x5E0);
     check_chain(kBuild27366926, 0x4A20, 0x10A90, 0x5C0);
+    check_27601761_size_abi();
     g_vf.active_dig_max_cut_m = 0.05f;
     g_ground_read_cell = read_cell;
     g_ground_write_cell = write_cell;
     g_world_on_ground_modified = modified;
     soil.layer_h[0] = 1.f;
+    check(kBuild27601761, {0x3198, 0x9C, 0x14172, 0x14250, 72, 48});
     check(kBuild27489676, {0x39F0, 0x9C, 0x160FA, 0x161D8, 72, 48});
     check(kBuild27427751, {0x39D0, 0x9C, 0x1605A, 0x16138, 72, 48});
     check(kBuild27397682, {0x39D0, 0x9C, 0x15E9A, 0x15F78, 72, 48});

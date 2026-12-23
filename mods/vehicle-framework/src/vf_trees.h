@@ -142,13 +142,14 @@ struct TreeInteractionResult {
 
 struct DtTreeMemoryLayout {
     /* Build-supplied World member offsets (populated from build table; never hardcoded here). */
-    uint32_t off_world_trees = 0u;         /* std::vector<Tree> { begin, end, cap } */
+    uint32_t off_world_trees = 0u;         /* std::vector<Tree> ({begin, end, cap} or {data, size, cap}) */
     uint32_t off_world_species = 0u;       /* TreeSpecies* pointer */
     uint32_t off_world_mp_is_client = 0u;  /* uint8_t mp_is_client */
     uint32_t off_world_terrain_lock = 0u;  /* uint8_t terrain_locked */
     uint32_t max_species_count = 64u;      /* Upper bound for species_idx validation */
+    bool     vec_size_abi = false;         /* true for {data, size, cap} engine vector ABI */
 
-    /* Verified Tree struct layout (stride 0x2E0 across supported builds). */
+    /* Verified Tree struct layout defaults (stride 0x2E0 through 27535554; 0x300 on 27601761). */
     static constexpr uint32_t kTreeStride          = 0x2E0u;
     static constexpr uint32_t kOffSpeciesIdx       = 0x00u;  /* int32_t */
     static constexpr uint32_t kOffScale            = 0x04u;  /* float */
@@ -163,6 +164,20 @@ struct DtTreeMemoryLayout {
     static constexpr uint32_t kOffLocalPushed      = 0x145u; /* uint8_t */
     static constexpr uint32_t kOffRootOwnerSlot    = 0x148u; /* int32_t */
     static constexpr uint32_t kOffJoltBodyId       = 0x2C4u; /* uint32_t */
+
+    /* Build-selectable runtime Tree layout (defaults match legacy 0x2E0 ABI). */
+    uint32_t tree_stride         = kTreeStride;
+    uint32_t off_root_world_pos  = kOffRootWorldPos;
+    uint32_t off_standing        = kOffStanding;
+    uint32_t off_is_log          = kOffIsLog;
+    uint32_t off_log_t0          = kOffLogT0;
+    uint32_t off_log_t1          = kOffLogT1;
+    uint32_t off_crush_progress  = kOffCrushProgress;
+    uint32_t off_torn            = kOffTorn;
+    uint32_t off_awake_on_roots  = kOffAwakeOnRoots;
+    uint32_t off_local_pushed    = kOffLocalPushed;
+    uint32_t off_root_owner_slot = kOffRootOwnerSlot;
+    uint32_t off_jolt_body_id    = kOffJoltBodyId;
 
     /* Verified TreeSpecies struct layout (stride 0x138 across supported builds). */
     static constexpr uint32_t kSpeciesStride       = 0x138u;
@@ -201,14 +216,19 @@ inline bool vec3d_finite(const Vec3d& v) {
 /* Validate World::trees vector header and return safe tree element count (0 on invalid state). */
 inline uint32_t get_live_tree_count(const void* world, const DtTreeMemoryLayout& layout) {
     if (!is_aligned_user_ptr(world, 8u) || layout.off_world_trees == 0u) return 0u;
+    const uint32_t stride = (layout.tree_stride != 0u) ? layout.tree_stride : DtTreeMemoryLayout::kTreeStride;
     const auto* w = static_cast<const uint8_t*>(world);
     const uintptr_t beg = tree_detail::load_pod<uintptr_t>(w, layout.off_world_trees);
-    const uintptr_t end = tree_detail::load_pod<uintptr_t>(w, layout.off_world_trees + 8u);
-    if (beg == 0u && end == 0u) return 0u;
-    if (!is_canonical_user_ptr(beg) || !is_canonical_user_ptr(end) || end < beg) return 0u;
-    const size_t bytes = static_cast<size_t>(end - beg);
-    if ((bytes % DtTreeMemoryLayout::kTreeStride) != 0u) return 0u;
-    const size_t count = bytes / DtTreeMemoryLayout::kTreeStride;
+    const uintptr_t second = tree_detail::load_pod<uintptr_t>(w, layout.off_world_trees + 8u);
+    if (beg == 0u && second == 0u) return 0u;
+    if (layout.vec_size_abi) {
+        if (!is_canonical_user_ptr(beg) || second > kMaxLiveTreesSanity) return 0u;
+        return static_cast<uint32_t>(second);
+    }
+    if (!is_canonical_user_ptr(beg) || !is_canonical_user_ptr(second) || second < beg) return 0u;
+    const size_t bytes = static_cast<size_t>(second - beg);
+    if ((bytes % stride) != 0u) return 0u;
+    const size_t count = bytes / stride;
     if (count > kMaxLiveTreesSanity) return 0u;
     return static_cast<uint32_t>(count);
 }
@@ -220,9 +240,10 @@ inline const uint8_t* get_live_tree_raw_ptr(
 ) {
     const uint32_t count = get_live_tree_count(world, layout);
     if (tree_idx >= count) return nullptr;
+    const uint32_t stride = (layout.tree_stride != 0u) ? layout.tree_stride : DtTreeMemoryLayout::kTreeStride;
     const auto* w = static_cast<const uint8_t*>(world);
     const uintptr_t beg = tree_detail::load_pod<uintptr_t>(w, layout.off_world_trees);
-    const uintptr_t addr = beg + static_cast<uintptr_t>(tree_idx) * DtTreeMemoryLayout::kTreeStride;
+    const uintptr_t addr = beg + static_cast<uintptr_t>(tree_idx) * stride;
     if (addr < beg || !is_canonical_user_ptr(addr)) return nullptr;
     return reinterpret_cast<const uint8_t*>(addr);
 }
@@ -295,22 +316,34 @@ inline bool read_live_tree_snapshot(
     if (!isfinite_f(spec_trunk_r) || spec_trunk_r <= 0.005f) return false;
     if (!isfinite_f(spec_height)  || spec_height  <= 0.10f)  return false;
 
-    const double rx = tree_detail::load_pod<double>(t, DtTreeMemoryLayout::kOffRootWorldPos + 0u);
-    const double ry = tree_detail::load_pod<double>(t, DtTreeMemoryLayout::kOffRootWorldPos + 8u);
-    const double rz = tree_detail::load_pod<double>(t, DtTreeMemoryLayout::kOffRootWorldPos + 16u);
+    const uint32_t off_root_pos = (layout.off_root_world_pos != 0u) ? layout.off_root_world_pos : DtTreeMemoryLayout::kOffRootWorldPos;
+    const uint32_t off_stand    = (layout.off_standing != 0u)       ? layout.off_standing       : DtTreeMemoryLayout::kOffStanding;
+    const uint32_t off_log      = (layout.off_is_log != 0u)         ? layout.off_is_log         : DtTreeMemoryLayout::kOffIsLog;
+    const uint32_t off_t0       = (layout.off_log_t0 != 0u)         ? layout.off_log_t0         : DtTreeMemoryLayout::kOffLogT0;
+    const uint32_t off_t1       = (layout.off_log_t1 != 0u)         ? layout.off_log_t1         : DtTreeMemoryLayout::kOffLogT1;
+    const uint32_t off_crush    = (layout.off_crush_progress != 0u) ? layout.off_crush_progress : DtTreeMemoryLayout::kOffCrushProgress;
+    const uint32_t off_torn     = (layout.off_torn != 0u)           ? layout.off_torn           : DtTreeMemoryLayout::kOffTorn;
+    const uint32_t off_awake    = (layout.off_awake_on_roots != 0u) ? layout.off_awake_on_roots : DtTreeMemoryLayout::kOffAwakeOnRoots;
+    const uint32_t off_pushed   = (layout.off_local_pushed != 0u)   ? layout.off_local_pushed   : DtTreeMemoryLayout::kOffLocalPushed;
+    const uint32_t off_owner    = (layout.off_root_owner_slot != 0u)? layout.off_root_owner_slot: DtTreeMemoryLayout::kOffRootOwnerSlot;
+    const uint32_t off_body     = (layout.off_jolt_body_id != 0u)   ? layout.off_jolt_body_id   : DtTreeMemoryLayout::kOffJoltBodyId;
+
+    const double rx = tree_detail::load_pod<double>(t, off_root_pos + 0u);
+    const double ry = tree_detail::load_pod<double>(t, off_root_pos + 8u);
+    const double rz = tree_detail::load_pod<double>(t, off_root_pos + 16u);
     const Vec3d root_pos{rx, ry, rz};
     if (!tree_detail::vec3d_finite(root_pos)) return false;
 
-    const uint8_t  standing        = t[DtTreeMemoryLayout::kOffStanding];
-    const uint8_t  is_log          = t[DtTreeMemoryLayout::kOffIsLog];
-    const float    log_t0          = tree_detail::load_pod<float>(t, DtTreeMemoryLayout::kOffLogT0);
-    const float    log_t1          = tree_detail::load_pod<float>(t, DtTreeMemoryLayout::kOffLogT1);
-    const float    crush_progress  = tree_detail::load_pod<float>(t, DtTreeMemoryLayout::kOffCrushProgress);
-    const float    torn            = tree_detail::load_pod<float>(t, DtTreeMemoryLayout::kOffTorn);
-    const uint8_t  awake_on_roots  = t[DtTreeMemoryLayout::kOffAwakeOnRoots];
-    const uint8_t  local_pushed    = t[DtTreeMemoryLayout::kOffLocalPushed];
-    const int32_t  root_owner_slot = tree_detail::load_pod<int32_t>(t, DtTreeMemoryLayout::kOffRootOwnerSlot);
-    const uint32_t jolt_body_id    = tree_detail::load_pod<uint32_t>(t, DtTreeMemoryLayout::kOffJoltBodyId);
+    const uint8_t  standing        = t[off_stand];
+    const uint8_t  is_log          = t[off_log];
+    const float    log_t0          = tree_detail::load_pod<float>(t, off_t0);
+    const float    log_t1          = tree_detail::load_pod<float>(t, off_t1);
+    const float    crush_progress  = tree_detail::load_pod<float>(t, off_crush);
+    const float    torn            = tree_detail::load_pod<float>(t, off_torn);
+    const uint8_t  awake_on_roots  = t[off_awake];
+    const uint8_t  local_pushed    = t[off_pushed];
+    const int32_t  root_owner_slot = tree_detail::load_pod<int32_t>(t, off_owner);
+    const uint32_t jolt_body_id    = tree_detail::load_pod<uint32_t>(t, off_body);
 
     out->root_pos        = root_pos;
     out->trunk_radius    = clampf(scale * spec_trunk_r, 0.03f, 5.0f);
@@ -373,8 +406,10 @@ inline bool mark_live_tree_local_pushed(
     if (w[layout.off_world_mp_is_client] != 0u) return false;
     uint8_t* t = get_live_tree_raw_ptr(world, layout, tree_idx);
     if (!t) return false;
-    t[DtTreeMemoryLayout::kOffLocalPushed] = 1u;
-    tree_detail::store_pod<int32_t>(t, DtTreeMemoryLayout::kOffRootOwnerSlot, root_owner_slot);
+    const uint32_t off_pushed = (layout.off_local_pushed != 0u)    ? layout.off_local_pushed    : DtTreeMemoryLayout::kOffLocalPushed;
+    const uint32_t off_owner  = (layout.off_root_owner_slot != 0u) ? layout.off_root_owner_slot : DtTreeMemoryLayout::kOffRootOwnerSlot;
+    t[off_pushed] = 1u;
+    tree_detail::store_pod<int32_t>(t, off_owner, root_owner_slot);
     return true;
 }
 
@@ -390,7 +425,8 @@ inline bool write_live_tree_torn(
     if (w[layout.off_world_mp_is_client] != 0u) return false;
     uint8_t* t = get_live_tree_raw_ptr(world, layout, tree_idx);
     if (!t) return false;
-    tree_detail::store_pod<float>(t, DtTreeMemoryLayout::kOffTorn, clampf(torn, 0.0f, 1.0f));
+    const uint32_t off_torn = (layout.off_torn != 0u) ? layout.off_torn : DtTreeMemoryLayout::kOffTorn;
+    tree_detail::store_pod<float>(t, off_torn, clampf(torn, 0.0f, 1.0f));
     return true;
 }
 
@@ -406,7 +442,8 @@ inline bool write_live_tree_crush(
     if (w[layout.off_world_mp_is_client] != 0u) return false;
     uint8_t* t = get_live_tree_raw_ptr(world, layout, tree_idx);
     if (!t) return false;
-    tree_detail::store_pod<float>(t, DtTreeMemoryLayout::kOffCrushProgress, clampf(crush, 0.0f, 1.0f));
+    const uint32_t off_crush = (layout.off_crush_progress != 0u) ? layout.off_crush_progress : DtTreeMemoryLayout::kOffCrushProgress;
+    tree_detail::store_pod<float>(t, off_crush, clampf(crush, 0.0f, 1.0f));
     return true;
 }
 

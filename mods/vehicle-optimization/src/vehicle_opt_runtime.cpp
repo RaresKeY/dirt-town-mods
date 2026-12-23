@@ -122,6 +122,7 @@ namespace {
 using namespace dt_vopt;
 
 constexpr char kTag[] = "vehicle-opt";
+constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
@@ -348,6 +349,21 @@ struct VehicleOptBuildTable {
     uint32_t ui_end_combo;
     uint32_t ui_selectable;
     uint32_t ui_default_focus;
+    bool vec_size_abi;
+};
+
+constexpr VehicleOptBuildTable kBuild27601761 = {
+    0x906B6Au, 0xEB9AA2u, 0xEFD979u, 0x1336D50u,
+    0xEFD951u, 0x1334070u,
+    0xC4C9C9u, 0x13544E0u,
+    0xC6392Eu, 0xC6359Bu, 0xC4AA98u, 0xC39810u,
+    0xB80u, 0x8D30u, 0x14600u,
+    0x61Cu, 0x62Cu, 0x63Cu, 0x878u,
+    0x13563E7u, 0x135651Du, 0x1355A90u,
+    0x67360, 0x1ADB60u,
+    0x13470C0u, 0x17D6810u, 0x17D6830u, 0x17D7370u, 0x12C3500u,
+    0x17D6AB0u, 0x18683A0u, 0x1868A00u, 0x1877890u, 0x17D7CE0u,
+    true,
 };
 
 constexpr VehicleOptBuildTable kBuild27366926 = {
@@ -361,6 +377,7 @@ constexpr VehicleOptBuildTable kBuild27366926 = {
     0x615E0, 0x144E80u,
     0x13418B0u, 0x17D0210u, 0x17D0230u, 0x17D0D70u, 0x12DE280u,
     0x17D04B0u, 0x1861DA0u, 0x1862400u, 0x1871290u, 0x17D16E0u,
+    false,
 };
 
 constexpr VehicleOptBuildTable kBuild27489676 = {
@@ -374,6 +391,7 @@ constexpr VehicleOptBuildTable kBuild27489676 = {
     0x139E60, 0x233F80u,
     0x1419730u, 0x18A9310u, 0x18A9330u, 0x18A9E70u, 0x139AE40u,
     0x18A95B0u, 0x193AEA0u, 0x193B500u, 0x194A390u, 0x18AA7E0u,
+    false,
 };
 
 constexpr VehicleOptBuildTable kBuild27427751 = {
@@ -387,6 +405,7 @@ constexpr VehicleOptBuildTable kBuild27427751 = {
     0x124220, 0x21CF80u,
     0x1403AF0u, 0x1892F50u, 0x1892F70u, 0x1893AB0u, 0x1385200u,
     0x18931F0u, 0x1924AE0u, 0x1925140u, 0x1933FD0u, 0x1894420u,
+    false,
 };
 
 constexpr VehicleOptBuildTable kBuild27397682 = {
@@ -400,6 +419,7 @@ constexpr VehicleOptBuildTable kBuild27397682 = {
     0x102920, 0x1F9EC0u,
     0x13E21F0u, 0x1871650u, 0x1871670u, 0x18721B0u, 0x136B780u,
     0x18718F0u, 0x19031E0u, 0x1903840u, 0x19126D0u, 0x1872B20u,
+    false,
 };
 
 constexpr VehicleOptBuildTable kBuild27314317 = {
@@ -413,6 +433,7 @@ constexpr VehicleOptBuildTable kBuild27314317 = {
     -0x5C60, 0xDADE0u,
     0x12DA670u, 0x1768FD0u, 0x1768FF0u, 0x1769B30u, 0x1276800u,
     0x1769270u, 0x17FAB60u, 0x17FB1C0u, 0x180A050u, 0x176A4A0u,
+    false,
 };
 
 constexpr VehicleOptBuildTable kBuild27290801 = {
@@ -426,6 +447,7 @@ constexpr VehicleOptBuildTable kBuild27290801 = {
     -0x14560, 0xCAE20u,
     0x12CBD70u, 0x175A6D0u, 0x175A6F0u, 0x175B230u, 0x1267F00u,
     0x175A970u, 0x17EC260u, 0x17EC8C0u, 0x17FB750u, 0x175BBA0u,
+    false,
 };
 
 constexpr VehicleOptBuildTable kBuild27267753 = {
@@ -439,6 +461,7 @@ constexpr VehicleOptBuildTable kBuild27267753 = {
     -0x53AE0, 0x8AE20u,
     0x128C830u, 0x171B150u, 0x171B170u, 0x171BCB0u, 0x1225B40u,
     0x171B3F0u, 0x17ACCE0u, 0x17AD340u, 0x17BC1D0u, 0x171C620u,
+    false,
 };
 
 constexpr VehicleOptBuildTable kBuild27184849 = {
@@ -452,6 +475,7 @@ constexpr VehicleOptBuildTable kBuild27184849 = {
     0x73200, 0x780E0u,
     0x134D3B0u, 0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x12DDBA0u,
     0x17E2070u, 0x1873960u, 0x1873FC0u, 0x1882E50u, 0x17E32A0u,
+    false,
 };
 
 constexpr VehicleOptBuildTable kBuild27140130 = {
@@ -465,6 +489,7 @@ constexpr VehicleOptBuildTable kBuild27140130 = {
     0, 0x0u,
     0x12DA670u, 0x176EA90u, 0x176EAB0u, 0x176F5F0u, 0x126B6E0u,
     0x176ED30u, 0x1800620u, 0x1800C80u, 0x180FB10u, 0x176FF60u,
+    false,
 };
 
 struct SpinLock {
@@ -2299,9 +2324,11 @@ extern "C" void WIN_ABI dt_vopt_pre_mesh_draw(void* renderer, const void* world,
     }
 
     if (need_sample) {
-        const uint8_t* draws_begin = *reinterpret_cast<const uint8_t* const*>(w + g_rt.profile->off_world_draws);
-        const uint8_t* draws_end = *reinterpret_cast<const uint8_t* const*>(w + g_rt.profile->off_world_draws + 8u);
-        active_vehicles = count_active_vehicles_in_draws(draws_begin, draws_end);
+        const uint8_t* draws_data = *reinterpret_cast<const uint8_t* const*>(w + g_rt.profile->off_world_draws);
+        const uintptr_t draws_second = *reinterpret_cast<const uintptr_t*>(w + g_rt.profile->off_world_draws + 8u);
+        const uint8_t* draws_end = resolve_vec_end_bytes(
+            draws_data, draws_second, kDrawRecStride, kMaxDrawRecordsScan, g_rt.profile->vec_size_abi);
+        active_vehicles = count_active_vehicles_in_draws(draws_data, draws_end);
     }
 
     LodTableValues desired{};
@@ -2355,7 +2382,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const VehicleOptBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27601761Sha)) {
+        tbl = &kBuild27601761;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
         tbl = &kBuild27489676;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
         tbl = &kBuild27427751;

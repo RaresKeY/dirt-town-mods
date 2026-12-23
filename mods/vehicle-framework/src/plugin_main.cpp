@@ -1,7 +1,7 @@
 /* Dirt Town Vehicle Framework Mod — Standalone Native Runtime Plugin (vehicle_framework.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590 Builds 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Targets Steam App 5275590 Builds 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Zero non-chainable hook_jump sites — 100% composable with multiplayer-optimizations (16p),
  * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
@@ -130,6 +130,7 @@ struct BssStorage {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
@@ -321,6 +322,70 @@ struct VehicleFrameworkBuildTable {
     uint32_t off_world_material_rows;
     uint32_t off_ground_width;
     uint32_t off_shop_mode;
+    /* Engine vector & struct layout selectors (defaults match <= 27535554). */
+    bool vec_size_abi;                     /* true for {data, size, cap} engine vectors (27601761+) */
+    uint32_t tool_owner_stride;            /* sizeof(ToolOwner): 0x18 legacy, 0x1C on 27601761 */
+    uint32_t material_row_stride;          /* sizeof(TerrainMaterialRow): 0x170 legacy, 0x178 on 27601761 */
+    uint32_t material_row_cut_offset;      /* TerrainMaterialRow cut_pa: 0xDC legacy, 0xE0 on 27601761 */
+    uint32_t tree_stride;
+    uint32_t tree_off_root_pos;
+    uint32_t tree_off_standing;
+    uint32_t tree_off_is_log;
+    uint32_t tree_off_log_t0;
+    uint32_t tree_off_log_t1;
+    uint32_t tree_off_crush;
+    uint32_t tree_off_torn;
+    uint32_t tree_off_awake;
+    uint32_t tree_off_pushed;
+    uint32_t tree_off_owner;
+    uint32_t tree_off_body_id;
+};
+
+constexpr VehicleFrameworkBuildTable kBuild27601761 = {
+    0xC417B4u,
+    0xCA8C20u, 0xCAA890u, true, 0x7E0120u, 0xB27680u, 0x14u,
+    0x952F17u, 0x9237E0u,
+    0xC61948u, 0xC4A070u, 0x68u,
+    {0x9222DEu, 0x954066u, 0x99FD6Eu, 0x9B8310u}, 0x1809D30u,
+    0x51E2AEu, 0x51ADC0u,
+    {0xBBCD20u, 0xBBE424u, 0xBC47CFu, 0xBC675Bu}, 0x11F8CF0u,
+    0x95D259u, 0x12F8BA0u, 0x12F145Du,
+    {0xBD02E7u, 0xBD0351u, 0u}, 0xBC42B0u,
+    0xDCB33Du, 0xDC5190u,
+    0xDA9F20u, 4u, {0xDB9EDEu, 0xDBA05Fu, 0xDBA14Du, 0xDBB48Eu},
+    0xDB64D0u, {0xDB701Cu, 0xDB74BCu, 0xDB76C9u, 0xDB76DFu, 0xDC9B76u, 0xDDC6C3u, 0xDDC6DAu, 0xDDDEF3u, 0xDE547Bu, 0xDE54F2u},
+    0x4B43B0u, 0x4B6010u, 0x4B6080u, 0x4BC7F0u, 0x4C1D90u,
+    0x16FCEA0u, 0x1A74B90u, 0x1A4AA90u,
+    0x1E448B0u, 0x1E447E0u, 0x1E43D10u,
+    0x1C73EA0u, 0x1C73DC0u,
+    0x67360, 0x1ADB60u,
+    0x12C3500u, 0x12FE2B0u, 0x17D6740u, 0x17D6810u, 0x17D6830u, 0x17D7370u, 0x17D1430u,
+    0x17F8190u, 0x1804AB0u, 0x1804F40u, 0x1866B10u, 0x12FC300u, 0x12FD1C0u, 0x12C36B0u, 0x17D1240u,
+    0x17CD760u, 0x17D11D0u, 0x1CA2330u, 0u, 0u,
+    0x4260u, 0xF6B0u, 0x13A74u, 0xFC50u,
+    0x10D10u, 0x134E0u, 0x135B0u, 0x139ACu, 0x139B0u, 0x13A78u, 0x7260u, 0x1060u, 0x1140u, 0x1200u,
+    0x1460u, 0x1468u, 0x5E0u, 0xB8u, 0x1C0u, 0x420u,
+    0x4BA3F0u, 0x5E75F0u,
+    0x11443F2u, 0xD5E860u, 0x11443FAu, 0xD60870u, 0x1144D9Fu, 0xE37B30u,
+    0x11445F6u, 0xCD7820u, 0xCD799Bu, 0x5F0CCFu, 0x5F2606u, 0x5EF910u, 0xCD79EDu,
+    0x67D80, 0x12FF9F0u, 0x16A0D30u, 0x4BD850u,
+    0x3198u, 0x14172u, 0x14250u, 0x48u, 0x30u,
+    0x8D5B70u, 0x8F01E0u, 0x11E3CB0u, 0x1A81A80u, 0xD24940u,
+    0x1C918C0u, 0x1CA2390u, 0x17D8u,
+    0x114496Du, 0x13668E0u, 0x135C3B0u, 0x135BFA0u, 0x4308u, 0x14500u, 0x241C0u, 0x139C0u,
+    0x4BA7C0u, 0x1687460u,
+    0x1687AA0u, 0x16890A0u, 0x168B210u, 0x168BC50u,
+    0x168C720u, 0x168CAE0u, 0x168F7F0u, 0x168FD40u, 0x16E1390u,
+    0xC5F602u, 0xC3E8A0u, 0x9068u, 0x90D0u,
+    0xF0A0u, 0xEF68u, 0x11B6360u, 0x11B6C80u, 0x11ACC60u, 0x11AC8E0u,
+    0x13BC8u,
+    0x12373BEu, 0x1227730u, 0x1227C76u, 0x1227D52u, 0x12280E9u,
+    0x122DF97u, 0x12C4220u, 0x1242AAEu, 0x130C350u, 0x1237AD0u, 0x21FE0u,
+    0xCBDE20u, 0xF08u, 0x1008u, 0x1308u, 0x1334u, 0x100B4u,
+    0xC39810u, 0xC6392Eu, 0xC63D5Bu,
+    0x160u, 0x29D8u, 0x9Cu, 0x88u,
+    true, 0x1Cu, 0x178u, 0xE0u,
+    0x300u, 0xE0u, 0x100u, 0x101u, 0x104u, 0x108u, 0x110u, 0x114u, 0x164u, 0x165u, 0x168u, 0x2E4u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27489676 = {
@@ -366,6 +431,8 @@ constexpr VehicleFrameworkBuildTable kBuild27489676 = {
     0xD54C80u, 0x1650u, 0x1750u, 0x1A50u, 0x1A7Cu, 0x11674u,
     0xCB9810u, 0xCE5D97u, 0xCE634Du,
     0x158u, 0x3238u, 0x9Cu, 0x88u,
+    false, 0x18u, 0x170u, 0xDCu,
+    0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27427751 = {
@@ -411,6 +478,8 @@ constexpr VehicleFrameworkBuildTable kBuild27427751 = {
     0xD48EC0u, 0x1630u, 0x1730u, 0x1A30u, 0x1A5Cu, 0x11634u,
     0xCAF150u, 0xCDBA23u, 0xCDBCD6u,
     0x158u, 0x3218u, 0x9Cu, 0x88u,
+    false, 0x18u, 0x170u, 0xDCu,
+    0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27397682 = {
@@ -456,6 +525,8 @@ constexpr VehicleFrameworkBuildTable kBuild27397682 = {
     0xD39300u, 0x1630u, 0x1730u, 0x1A30u, 0x1A5Cu, 0x114CCu,
     0xC9F810u, 0xCCC0E3u, 0xCCC396u,
     0x158u, 0x3218u, 0x9Cu, 0x88u,
+    false, 0x18u, 0x170u, 0xDCu,
+    0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27366926 = {
@@ -501,6 +572,8 @@ constexpr VehicleFrameworkBuildTable kBuild27366926 = {
     0xCD0910u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x11394u,
     0xC373A0u, 0xC638ACu, 0xC63F4Du,
     0x148u, 0x31D8u, 0xB4u, 0x80u,
+    false, 0x18u, 0x170u, 0xDCu,
+    0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27314317 = {
@@ -546,6 +619,8 @@ constexpr VehicleFrameworkBuildTable kBuild27314317 = {
     0xC749D0u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x11A14u,
     0xBDB860u, 0xC07D6Cu, 0xC0840Du,
     0x128u, 0x31D8u, 0xB4u, 0x80u,
+    false, 0x18u, 0x170u, 0xDCu,
+    0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27290801 = {
@@ -591,6 +666,8 @@ constexpr VehicleFrameworkBuildTable kBuild27290801 = {
     0xC68790u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119F4u,
     0xBC3A20u, 0xBEFF2Cu, 0xBF05CDu,
     0x120u, 0x31D8u, 0x9Cu, 0x80u,
+    false, 0x18u, 0x170u, 0xDCu,
+    0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27267753 = {
@@ -636,6 +713,8 @@ constexpr VehicleFrameworkBuildTable kBuild27267753 = {
     0xC2E650u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119D4u,
     0xB89AA0u, 0xBB5F6Cu, 0xBB660Du,
     0x118u, 0x31B8u, 0x9Cu, 0x80u,
+    false, 0x18u, 0x170u, 0xDCu,
+    0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27184849 = {
@@ -681,6 +760,8 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0xCAABD0u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11750u,
     0xC02D70u, 0xC2A0EBu, 0xC2F30Fu,
     0x118u, 0x3090u, 0x9Cu, 0x80u,
+    false, 0x18u, 0x170u, 0xDCu,
+    0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27140130 = {
@@ -726,10 +807,13 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0xC62430u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11574u,
     0xBBD230u, 0xBE376Au, 0xBE7819u,
     0x118u, 0x3090u, 0x9Cu, 0x80u,
+    false, 0x18u, 0x170u, 0xDCu,
+    0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
 
 const VehicleFrameworkBuildTable* select_vehicle_build(const char* exe_sha256) {
     if (!exe_sha256) return nullptr;
+    if (dt_vf::cstr_eq(exe_sha256, kBuild27601761Sha)) return &kBuild27601761;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27489676Sha)) return &kBuild27489676;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27427751Sha)) return &kBuild27427751;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27397682Sha)) return &kBuild27397682;
@@ -757,7 +841,7 @@ static_assert([] {
         return terrain_chunk_protected(build, metadata, 2u, 31u, 32u) == left_protected
             && terrain_chunk_protected(build, metadata, 2u, 32u, 32u) != left_protected;
     };
-    return check(kBuild27489676, true) && check(kBuild27427751, true) && check(kBuild27397682, true) && check(kBuild27366926, true)
+    return check(kBuild27601761, true) && check(kBuild27489676, true) && check(kBuild27427751, true) && check(kBuild27397682, true) && check(kBuild27366926, true)
         && check(kBuild27314317, true) && check(kBuild27290801, true) && check(kBuild27267753, true)
         && check(kBuild27184849, false) && check(kBuild27140130, false);
 }());
@@ -773,6 +857,30 @@ using UiVec2 = dt_vf::VfUiVec2;
 
 template <typename T>
 struct DtRawVec { T* begin; T* end; T* cap; };
+
+inline bool resolve_raw_vec_bytes(uintptr_t data, uintptr_t second, size_t elem_stride,
+                                  size_t max_elems, bool vec_size_abi,
+                                  const uint8_t*& out_data, size_t& out_count) {
+    out_data = nullptr;
+    out_count = 0u;
+    if (elem_stride == 0u) return false;
+    if (data == 0u && second == 0u) return true;
+    if (!dt_vf::is_canonical_user_ptr(data)) return false;
+    size_t count = 0u;
+    if (vec_size_abi) {
+        if (second > max_elems) return false;
+        count = static_cast<size_t>(second);
+    } else {
+        if (!dt_vf::is_canonical_user_ptr(second) || second < data) return false;
+        const size_t bytes = static_cast<size_t>(second - data);
+        if ((bytes % elem_stride) != 0u) return false;
+        count = bytes / elem_stride;
+        if (count > max_elems) return false;
+    }
+    out_data = reinterpret_cast<const uint8_t*>(data);
+    out_count = count;
+    return true;
+}
 
 struct alignas(32) DtPickCandidate {
     uint32_t jolt_body_id;
@@ -1400,12 +1508,18 @@ float live_water_cb(double x, double z, float ref_y, void* ctx) {
 void send_vf_net_packet(int32_t target_slot, int32_t exclude_slot, bool reliable,
                         const uint8_t* data, size_t len, void*) {
     if (!g_active_net || !data || len == 0u) return;
-    auto* const* beg = *reinterpret_cast<uint8_t* const* const*>(g_active_net + g_build->off_net_peers_begin);
-    auto* const* end = *reinterpret_cast<uint8_t* const* const*>(g_active_net + g_build->off_net_peers_end);
-    if (!beg || end <= beg) return;
+    const uintptr_t peers_ptr = *reinterpret_cast<const uintptr_t*>(g_active_net + g_build->off_net_peers_begin);
+    const uintptr_t peers_second = *reinterpret_cast<const uintptr_t*>(g_active_net + g_build->off_net_peers_end);
+    const uint8_t* peers_raw = nullptr;
+    size_t peer_count = 0u;
+    if (!resolve_raw_vec_bytes(peers_ptr, peers_second, sizeof(void*), 4096u, g_build->vec_size_abi,
+                               peers_raw, peer_count) || !peers_raw || peer_count == 0u) {
+        return;
+    }
+    auto* const* beg = reinterpret_cast<uint8_t* const*>(peers_raw);
     const uint8_t lane = reliable ? 0u : 1u;
-    for (auto* const* it = beg; it != end; ++it) {
-        uint8_t* peer = *it;
+    for (size_t i = 0u; i < peer_count; ++i) {
+        uint8_t* peer = beg[i];
         if (!peer) continue;
         const int32_t slot = *reinterpret_cast<const int32_t*>(peer + 0x08u);
         if (slot < 0) continue;
@@ -1870,7 +1984,9 @@ struct LiveTerrainCutScope {
             uintptr_t rows[3]{};
             if (terrain_memory_readable(field, sizeof(rows))) {
                 memcpy(rows, reinterpret_cast<const void*>(field), sizeof(rows));
-                cuts = dt_vf::read_terrain_material_cuts(rows, &terrain_memory_readable, material_count_limit());
+                cuts = dt_vf::read_terrain_material_cuts(
+                    rows, &terrain_memory_readable, material_count_limit(),
+                    g_build->vec_size_abi, g_build->material_row_stride, g_build->material_row_cut_offset);
             }
         }
         return cuts;
@@ -2489,6 +2605,26 @@ void copy_pick_cand(DtPickCandidate& dst, const DtPickCandidate& src) {
 
 bool vec_push_cand(DtRawVec<DtPickCandidate>* vec, const DtPickCandidate& cand) {
     if (!vec) return false;
+    if (g_build && g_build->vec_size_abi) {
+        const size_t old_n = reinterpret_cast<uintptr_t>(vec->end);
+        const size_t old_cap = reinterpret_cast<uintptr_t>(vec->cap);
+        if (vec->begin && old_n < old_cap) {
+            copy_pick_cand(vec->begin[old_n], cand);
+            vec->end = reinterpret_cast<DtPickCandidate*>(old_n + 1u);
+            return true;
+        }
+        if (!g_exe_aligned_alloc || !g_exe_aligned_free) return false;
+        const size_t new_cap = old_n > 0 ? old_n * 2u : 8u;
+        auto* nb = static_cast<DtPickCandidate*>(g_exe_aligned_alloc(new_cap * sizeof(DtPickCandidate), 32u));
+        if (!nb) return false;
+        for (size_t i = 0; i < old_n; ++i) copy_pick_cand(nb[i], vec->begin[i]);
+        copy_pick_cand(nb[old_n], cand);
+        if (vec->begin) g_exe_aligned_free(vec->begin, old_cap * sizeof(DtPickCandidate), 32u);
+        vec->begin = nb;
+        vec->end = reinterpret_cast<DtPickCandidate*>(old_n + 1u);
+        vec->cap = reinterpret_cast<DtPickCandidate*>(new_cap);
+        return true;
+    }
     if (vec->end < vec->cap) {
         copy_pick_cand(*vec->end, cand);
         ++vec->end;
@@ -2610,33 +2746,57 @@ void apply_live_chain_solver_forces(void* world) {
     if (!physics) return;
     const auto* solver = static_cast<const uint8_t*>(g_phys_get_chain_solver(physics));
     if (!solver) return;
-    const auto* chains = reinterpret_cast<const DtRawVec<const uint8_t>*>(
-        static_cast<const uint8_t*>(world) + g_build->off_world_chains);
-    if (!chains->begin || chains->end <= chains->begin) return;
-    const uint8_t* entries_begin = *reinterpret_cast<const uint8_t* const*>(solver + g_build->off_chain_solver_entries);
-    const uint8_t* entries_end = *reinterpret_cast<const uint8_t* const*>(solver + g_build->off_chain_solver_entries + 8u);
-    if (!entries_begin || entries_end <= entries_begin) return;
-    const size_t entry_stride = g_build->chain_solver_entry_stride;
-    const size_t num_entries = static_cast<size_t>(entries_end - entries_begin) / entry_stride;
+    const bool size_abi = g_build->vec_size_abi;
     const size_t chain_stride = g_build->world_chain_stride;
+    const auto* wbytes = static_cast<const uint8_t*>(world);
+    const uint8_t* chains_data = nullptr;
+    size_t num_chains = 0u;
+    if (!resolve_raw_vec_bytes(
+            *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_chains),
+            *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_chains + 8u),
+            chain_stride, 4096u, size_abi, chains_data, num_chains)
+        || !chains_data || num_chains == 0u) {
+        return;
+    }
+    const size_t entry_stride = g_build->chain_solver_entry_stride;
+    const uint8_t* entries_begin = nullptr;
+    size_t num_entries = 0u;
+    if (!resolve_raw_vec_bytes(
+            *reinterpret_cast<const uintptr_t*>(solver + g_build->off_chain_solver_entries),
+            *reinterpret_cast<const uintptr_t*>(solver + g_build->off_chain_solver_entries + 8u),
+            entry_stride, 4096u, size_abi, entries_begin, num_entries)
+        || !entries_begin || num_entries == 0u) {
+        return;
+    }
 
-    for (const uint8_t* ln = chains->begin; ln + chain_stride <= chains->end; ln += chain_stride) {
+    for (size_t ci = 0u; ci < num_chains; ++ci) {
+        const uint8_t* ln = chains_data + ci * chain_stride;
         const int32_t solver_id = *reinterpret_cast<const int32_t*>(ln + 0xCC);
         if (solver_id < 0 || static_cast<size_t>(solver_id) >= num_entries) continue;
         const uint8_t* se = entries_begin + static_cast<size_t>(solver_id) * entry_stride;
         const float rest_len = *reinterpret_cast<const float*>(se + 0x04);
-        const auto* seg_begin = *reinterpret_cast<const double* const*>(se + g_build->off_chain_entry_seg_lens);
-        const auto* seg_end = *reinterpret_cast<const double* const*>(se + g_build->off_chain_entry_seg_lens + 8u);
+        const uint8_t* seg_data = nullptr;
+        size_t seg_count = 0u;
         double cur_len = 0.0;
-        if (seg_begin && seg_end > seg_begin) {
-            for (const double* p = seg_begin; p < seg_end; ++p) cur_len += *p;
+        if (resolve_raw_vec_bytes(
+                *reinterpret_cast<const uintptr_t*>(se + g_build->off_chain_entry_seg_lens),
+                *reinterpret_cast<const uintptr_t*>(se + g_build->off_chain_entry_seg_lens + 8u),
+                sizeof(double), 4096u, size_abi, seg_data, seg_count)
+            && seg_data && seg_count > 0u) {
+            const auto* seg_begin = reinterpret_cast<const double*>(seg_data);
+            for (size_t si = 0u; si < seg_count; ++si) cur_len += seg_begin[si];
         }
         const float stretch = static_cast<float>(cur_len - static_cast<double>(rest_len));
         if (stretch <= 0.002f) continue;
-        const auto* nodes = reinterpret_cast<const DtRawVec<const uint8_t>*>(se + 0x100);
-        if (!nodes->begin || nodes->end <= nodes->begin + 0x40u) continue;
-        const size_t node_count = static_cast<size_t>(nodes->end - nodes->begin) / 0x40u;
-        if (node_count < 2u) continue;
+        const uint8_t* nodes_begin = nullptr;
+        size_t node_count = 0u;
+        if (!resolve_raw_vec_bytes(
+                *reinterpret_cast<const uintptr_t*>(se + 0x100),
+                *reinterpret_cast<const uintptr_t*>(se + 0x108),
+                0x40u, 4096u, size_abi, nodes_begin, node_count)
+            || !nodes_begin || node_count < 2u) {
+            continue;
+        }
 
         for (int e = 0; e < 2; ++e) {
             const uint8_t* end = ln + static_cast<size_t>(e) * 0x60u;
@@ -2650,7 +2810,7 @@ void apply_live_chain_solver_forces(void* world) {
                 const dt_vf::Vec3 r_w = basis.mul({lp[0], lp[1], lp[2]});
                 const dt_vf::Vec3d anchor_w = v.pos + r_w;
                 const size_t adj_idx = (e == 0) ? 1u : (node_count - 2u);
-                const double* adj_p = reinterpret_cast<const double*>(nodes->begin + adj_idx * 0x40u);
+                const double* adj_p = reinterpret_cast<const double*>(nodes_begin + adj_idx * 0x40u);
                 const dt_vf::Vec3 seg{
                     static_cast<float>(adj_p[0] - anchor_w.x),
                     static_cast<float>(adj_p[1] - anchor_w.y),
@@ -2694,6 +2854,7 @@ void* find_local_avatar(void* world) {
         g_build->off_world_first_walker,
         g_build->off_world_local_slot,
         g_build->walker_stride,
+        g_build->vec_size_abi,
     };
     void* walker = dt_vf::safe_find_local_avatar(world, off);
     if (walker) g_current_local_avatar = walker;
@@ -2726,12 +2887,16 @@ bool is_local_avatar_on_foot(void* world) {
     if (mode != 2) return false;
     const int32_t active_idx = *reinterpret_cast<const int32_t*>(w + g_build->off_world_active_machine);
     if (active_idx < 0) return false;
-    const uintptr_t mbeg = *reinterpret_cast<const uintptr_t*>(w + g_build->off_world_machines);
-    const uintptr_t mend = *reinterpret_cast<const uintptr_t*>(w + g_build->off_world_machines + 8u);
-    if (!dt_vf::is_aligned_user_ptr(mbeg) || !dt_vf::is_aligned_user_ptr(mend) || mend <= mbeg) return false;
-    const size_t m_count = static_cast<size_t>(mend - mbeg) / sizeof(void*);
-    if (m_count == 0u || m_count > 4096u || static_cast<size_t>(active_idx) >= m_count) return false;
-    auto* const m_begin = reinterpret_cast<void* const*>(mbeg);
+    const uint8_t* m_raw = nullptr;
+    size_t m_count = 0u;
+    if (!resolve_raw_vec_bytes(
+            *reinterpret_cast<const uintptr_t*>(w + g_build->off_world_machines),
+            *reinterpret_cast<const uintptr_t*>(w + g_build->off_world_machines + 8u),
+            sizeof(void*), 4096u, g_build->vec_size_abi, m_raw, m_count)
+        || !m_raw || m_count == 0u || static_cast<size_t>(active_idx) >= m_count) {
+        return false;
+    }
+    auto* const m_begin = reinterpret_cast<void* const*>(m_raw);
     if (m_begin[active_idx] != avatar) return false;
     const int32_t riding = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(avatar) + g_build->off_avatar_riding);
     if (riding >= 0) return false;
@@ -2843,12 +3008,16 @@ uint32_t collect_seated_vf_crew(void* world, VfSeatedCrewEntry* out_list, uint32
         return 0u;
     }
     const auto* wbytes = static_cast<const uint8_t*>(world);
-    const uintptr_t mbeg = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines);
-    const uintptr_t mend = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines + 8u);
-    if (!dt_vf::is_aligned_user_ptr(mbeg) || !dt_vf::is_aligned_user_ptr(mend) || mend <= mbeg) return 0u;
-    const size_t m_count = static_cast<size_t>(mend - mbeg) / sizeof(void*);
-    if (m_count == 0u || m_count > 4096u) return 0u;
-    auto* const m_begin = reinterpret_cast<void* const*>(mbeg);
+    const uint8_t* m_raw = nullptr;
+    size_t m_count = 0u;
+    if (!resolve_raw_vec_bytes(
+            *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines),
+            *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines + 8u),
+            sizeof(void*), 4096u, g_build->vec_size_abi, m_raw, m_count)
+        || !m_raw || m_count == 0u) {
+        return 0u;
+    }
+    auto* const m_begin = reinterpret_cast<void* const*>(m_raw);
 
     const dt_vf::AvatarLookupOffsets off{
         g_build->off_world_walker_pool,
@@ -2856,6 +3025,7 @@ uint32_t collect_seated_vf_crew(void* world, VfSeatedCrewEntry* out_list, uint32
         g_build->off_world_first_walker,
         g_build->off_world_local_slot,
         g_build->walker_stride,
+        g_build->vec_size_abi,
     };
     const int32_t local_slot = g_vf.local_player_slot;
     uint32_t count = 0u;
@@ -2971,14 +3141,15 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
     uint8_t* active_beg = nullptr;
     size_t active_cnt = 0u;
     if (g_build->off_world_machine_active != 0u) {
-        const uintptr_t abeg = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machine_active);
-        const uintptr_t aend = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machine_active + 8u);
-        if (dt_vf::is_canonical_user_ptr(abeg) && dt_vf::is_canonical_user_ptr(aend) && aend > abeg) {
-            const size_t n = static_cast<size_t>(aend - abeg);
-            if (n <= 4096u) {
-                active_beg = reinterpret_cast<uint8_t*>(abeg);
-                active_cnt = n;
-            }
+        const uint8_t* a_raw = nullptr;
+        size_t a_count = 0u;
+        if (resolve_raw_vec_bytes(
+                *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machine_active),
+                *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machine_active + 8u),
+                sizeof(uint8_t), 4096u, g_build->vec_size_abi, a_raw, a_count)
+            && a_raw && a_count > 0u) {
+            active_beg = const_cast<uint8_t*>(a_raw);
+            active_cnt = a_count;
         }
     }
 
@@ -3112,15 +3283,21 @@ void WIN_ABI hook_grain_set_tools(void* gs, DtRawVec<dt_vf::DtGrainTool>* tools_
         return;
     }
 
+    const bool size_abi = g_build->vec_size_abi;
+
     // 1. Read previous tick's GPU grain reaction forces from World::tool_forces_out
     if (g_build->off_world_tool_forces != 0u) {
-        const auto* forces_vec = reinterpret_cast<const DtRawVec<dt_vf::DtGrainToolForce>*>(
-            static_cast<const uint8_t*>(world) + g_build->off_world_tool_forces);
-        if (forces_vec && forces_vec->begin && forces_vec->end >= forces_vec->begin) {
-            const size_t fcount = static_cast<size_t>(forces_vec->end - forces_vec->begin);
-            if (fcount <= dt_vf::kMaxGrainTools) {
-                g_vf.consume_all_grain_forces(forces_vec->begin, static_cast<uint32_t>(fcount), read_engine_fixed_dt());
-            }
+        const auto* f_base = static_cast<const uint8_t*>(world) + g_build->off_world_tool_forces;
+        const uint8_t* f_raw = nullptr;
+        size_t fcount = 0u;
+        if (resolve_raw_vec_bytes(
+                *reinterpret_cast<const uintptr_t*>(f_base),
+                *reinterpret_cast<const uintptr_t*>(f_base + 8u),
+                sizeof(dt_vf::DtGrainToolForce), dt_vf::kMaxGrainTools, size_abi, f_raw, fcount)
+            && f_raw) {
+            g_vf.consume_all_grain_forces(
+                reinterpret_cast<const dt_vf::DtGrainToolForce*>(f_raw),
+                static_cast<uint32_t>(fcount), read_engine_fixed_dt());
         }
     }
 
@@ -3141,29 +3318,44 @@ void WIN_ABI hook_grain_set_tools(void* gs, DtRawVec<dt_vf::DtGrainTool>* tools_
     const uint32_t max_stock = (vf_reserve < dt_vf::kMaxGrainTools) ? (dt_vf::kMaxGrainTools - vf_reserve) : 0u;
 
     uint32_t stock_n = 0u;
-    if (tools_vec->begin && tools_vec->end > tools_vec->begin) {
-        const size_t raw_n = static_cast<size_t>(tools_vec->end - tools_vec->begin);
+    const uint8_t* t_raw = nullptr;
+    size_t raw_n = 0u;
+    if (resolve_raw_vec_bytes(
+            reinterpret_cast<uintptr_t>(tools_vec->begin),
+            reinterpret_cast<uintptr_t>(tools_vec->end),
+            sizeof(dt_vf::DtGrainTool), 65536u, size_abi, t_raw, raw_n)
+        && t_raw && raw_n > 0u) {
         stock_n = (raw_n < max_stock) ? static_cast<uint32_t>(raw_n) : max_stock;
         if (stock_n > 0u) {
-            memcpy(g_grain_tools_scratch, tools_vec->begin, static_cast<size_t>(stock_n) * sizeof(dt_vf::DtGrainTool));
+            memcpy(g_grain_tools_scratch, t_raw, static_cast<size_t>(stock_n) * sizeof(dt_vf::DtGrainTool));
         }
         if (raw_n > max_stock && g_build->off_world_tool_owners != 0u) {
-            struct DtToolOwnerPod { uint8_t bytes[0x18]; };
-            auto* owners_vec = reinterpret_cast<DtRawVec<DtToolOwnerPod>*>(
-                static_cast<uint8_t*>(world) + g_build->off_world_tool_owners);
-            if (owners_vec && owners_vec->begin && owners_vec->end > owners_vec->begin) {
-                const size_t own_n = static_cast<size_t>(owners_vec->end - owners_vec->begin);
-                if (own_n > max_stock) {
-                    owners_vec->end = owners_vec->begin + max_stock;
-                }
+            auto* o_base = static_cast<uint8_t*>(world) + g_build->off_world_tool_owners;
+            const uint32_t o_stride = g_build->tool_owner_stride ? g_build->tool_owner_stride : 0x18u;
+            const uint8_t* o_raw = nullptr;
+            size_t own_n = 0u;
+            if (resolve_raw_vec_bytes(
+                    *reinterpret_cast<const uintptr_t*>(o_base),
+                    *reinterpret_cast<const uintptr_t*>(o_base + 8u),
+                    o_stride, 65536u, size_abi, o_raw, own_n)
+                && o_raw && own_n > max_stock) {
+                const uintptr_t new_second = size_abi
+                    ? static_cast<uintptr_t>(max_stock)
+                    : (reinterpret_cast<uintptr_t>(o_raw) + static_cast<size_t>(max_stock) * o_stride);
+                *reinterpret_cast<uintptr_t*>(o_base + 8u) = new_second;
             }
         }
     }
     uint32_t stock_fn = 0u;
-    if (flags_vec->begin && flags_vec->end > flags_vec->begin) {
-        const size_t raw_fn = static_cast<size_t>(flags_vec->end - flags_vec->begin);
+    const uint8_t* fl_raw = nullptr;
+    size_t raw_fn = 0u;
+    if (resolve_raw_vec_bytes(
+            reinterpret_cast<uintptr_t>(flags_vec->begin),
+            reinterpret_cast<uintptr_t>(flags_vec->end),
+            sizeof(uint8_t), 65536u, size_abi, fl_raw, raw_fn)
+        && fl_raw && raw_fn > 0u) {
         stock_fn = (raw_fn < stock_n) ? static_cast<uint32_t>(raw_fn) : stock_n;
-        if (stock_fn > 0u) memcpy(g_grain_flags_scratch, flags_vec->begin, stock_fn);
+        if (stock_fn > 0u) memcpy(g_grain_flags_scratch, fl_raw, stock_fn);
     }
     for (uint32_t k = stock_fn; k < stock_n; ++k) g_grain_flags_scratch[k] = 0u;
 
@@ -3171,10 +3363,18 @@ void WIN_ABI hook_grain_set_tools(void* gs, DtRawVec<dt_vf::DtGrainTool>* tools_
         g_grain_tools_scratch, g_grain_flags_scratch, stock_n, dt_vf::kMaxGrainTools);
 
     DtRawVec<dt_vf::DtGrainTool> combined_tools{
-        g_grain_tools_scratch, g_grain_tools_scratch + total_n, g_grain_tools_scratch + dt_vf::kMaxGrainTools
+        g_grain_tools_scratch,
+        size_abi ? reinterpret_cast<dt_vf::DtGrainTool*>(static_cast<uintptr_t>(total_n))
+                 : (g_grain_tools_scratch + total_n),
+        size_abi ? reinterpret_cast<dt_vf::DtGrainTool*>(static_cast<uintptr_t>(dt_vf::kMaxGrainTools))
+                 : (g_grain_tools_scratch + dt_vf::kMaxGrainTools)
     };
     DtRawVec<uint8_t> combined_flags{
-        g_grain_flags_scratch, g_grain_flags_scratch + total_n, g_grain_flags_scratch + dt_vf::kMaxGrainTools
+        g_grain_flags_scratch,
+        size_abi ? reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(total_n))
+                 : (g_grain_flags_scratch + total_n),
+        size_abi ? reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dt_vf::kMaxGrainTools))
+                 : (g_grain_flags_scratch + dt_vf::kMaxGrainTools)
     };
     orig(gs, &combined_tools, &combined_flags);
 }
@@ -3229,6 +3429,19 @@ void step_live_vehicle_tree_interactions(void* world, float fixed_dt) {
     ctx.layout.off_world_species = g_build->off_world_species;
     ctx.layout.off_world_mp_is_client = g_build->off_world_terrain_lock;
     ctx.layout.off_world_terrain_lock = g_build->off_world_terrain_lock;
+    ctx.layout.vec_size_abi = g_build->vec_size_abi;
+    ctx.layout.tree_stride = g_build->tree_stride;
+    ctx.layout.off_root_world_pos = g_build->tree_off_root_pos;
+    ctx.layout.off_standing = g_build->tree_off_standing;
+    ctx.layout.off_is_log = g_build->tree_off_is_log;
+    ctx.layout.off_log_t0 = g_build->tree_off_log_t0;
+    ctx.layout.off_log_t1 = g_build->tree_off_log_t1;
+    ctx.layout.off_crush_progress = g_build->tree_off_crush;
+    ctx.layout.off_torn = g_build->tree_off_torn;
+    ctx.layout.off_awake_on_roots = g_build->tree_off_awake;
+    ctx.layout.off_local_pushed = g_build->tree_off_pushed;
+    ctx.layout.off_root_owner_slot = g_build->tree_off_owner;
+    ctx.layout.off_jolt_body_id = g_build->tree_off_body_id;
 
     bool mp_is_client = true;
     bool terrain_locked = true;
@@ -3757,6 +3970,7 @@ dt_vf::GradeLookupOffsets make_grade_lookup_offsets() {
     off.off_world_grade_revision = g_build->off_world_grade_revision;
     off.off_world_grade_cfg      = g_build->off_world_grade_cfg;
     off.off_world_on_grade_tol   = g_build->off_world_on_grade_tol;
+    off.vec_size_abi             = g_build->vec_size_abi;
     return off;
 }
 
@@ -5940,30 +6154,24 @@ void WIN_ABI hook_build_light_clusters(void* renderer, const float* arg2, const 
     auto* lights0 = reinterpret_cast<dt_vf::DtLights0Cbuf*>(r_bytes + g_build->off_lights0_cbuf);
     dt_vf::DtClusterLamp* orig_begin = lamps_vec->begin;
     dt_vf::DtClusterLamp* orig_end = lamps_vec->end;
+    const bool size_abi = g_build->vec_size_abi;
 
     uint32_t stock_n = 0u;
-    bool vec_ok = false;
-    if (orig_begin == nullptr && orig_end == nullptr) {
-        vec_ok = true;
-    } else if (dt_vf::is_canonical_user_ptr(reinterpret_cast<uintptr_t>(orig_begin))
-               && dt_vf::is_canonical_user_ptr(reinterpret_cast<uintptr_t>(orig_end))
-               && orig_end >= orig_begin) {
-        const size_t bytes = static_cast<size_t>(
-            reinterpret_cast<const uint8_t*>(orig_end) - reinterpret_cast<const uint8_t*>(orig_begin));
-        if ((bytes % sizeof(dt_vf::DtClusterLamp)) == 0u) {
-            const size_t raw_cnt = bytes / sizeof(dt_vf::DtClusterLamp);
-            stock_n = (raw_cnt < dt_vf::kDtMaxClusterLamps)
-                ? static_cast<uint32_t>(raw_cnt)
-                : dt_vf::kDtMaxClusterLamps;
-            if (stock_n > 0u) {
-                memcpy(g_merged_cluster_lamps, orig_begin, static_cast<size_t>(stock_n) * sizeof(dt_vf::DtClusterLamp));
-            }
-            vec_ok = true;
-        }
-    }
+    const uint8_t* lamps_raw = nullptr;
+    size_t raw_cnt = 0u;
+    const bool vec_ok = resolve_raw_vec_bytes(
+        reinterpret_cast<uintptr_t>(orig_begin),
+        reinterpret_cast<uintptr_t>(orig_end),
+        sizeof(dt_vf::DtClusterLamp), 65536u, size_abi, lamps_raw, raw_cnt);
     if (!vec_ok) {
         orig(renderer, arg2, arg3);
         return;
+    }
+    stock_n = (raw_cnt < dt_vf::kDtMaxClusterLamps)
+        ? static_cast<uint32_t>(raw_cnt)
+        : dt_vf::kDtMaxClusterLamps;
+    if (stock_n > 0u && lamps_raw) {
+        memcpy(g_merged_cluster_lamps, lamps_raw, static_cast<size_t>(stock_n) * sizeof(dt_vf::DtClusterLamp));
     }
 
     g_light_collector.begin_frame(g_last_cam_pos);
@@ -5985,7 +6193,9 @@ void WIN_ABI hook_build_light_clusters(void* renderer, const float* arg2, const 
     const uint32_t total_n = g_light_collector.merge_into_lights0(lights0, g_merged_cluster_lamps, stock_n);
     if (total_n > stock_n) {
         lamps_vec->begin = g_merged_cluster_lamps;
-        lamps_vec->end = g_merged_cluster_lamps + total_n;
+        lamps_vec->end = size_abi
+            ? reinterpret_cast<dt_vf::DtClusterLamp*>(static_cast<uintptr_t>(total_n))
+            : (g_merged_cluster_lamps + total_n);
         orig(renderer, arg2, arg3);
         lamps_vec->begin = orig_begin;
         lamps_vec->end = orig_end;
@@ -6288,12 +6498,19 @@ void WIN_ABI hook_shop_end_child() {
 template <size_t Site>
 void WIN_ABI hook_net_recv_dispatch_call(uint8_t* net, uint8_t* world, uint8_t* peer, const StdVecU8* pkt) {
     g_active_net = net;
-    if (peer && pkt && pkt->begin && pkt->end > pkt->begin) {
-        const size_t len = static_cast<size_t>(pkt->end - pkt->begin);
-        const int32_t slot = *reinterpret_cast<const int32_t*>(peer + 0x08u);
-        if (g_vf.handle_net_packet(slot, pkt->begin, len)) {
-            preload_active_vehicles_assets();
-            return; // Consumed 0xF3..0xF7 cleanly; never touches stock or 16p mod!
+    if (peer && pkt) {
+        const uint8_t* pkt_raw = nullptr;
+        size_t len = 0u;
+        if (resolve_raw_vec_bytes(
+                reinterpret_cast<uintptr_t>(pkt->begin),
+                reinterpret_cast<uintptr_t>(pkt->end),
+                1u, 1024u * 1024u, g_build->vec_size_abi, pkt_raw, len)
+            && pkt_raw && len > 0u) {
+            const int32_t slot = *reinterpret_cast<const int32_t*>(peer + 0x08u);
+            if (g_vf.handle_net_packet(slot, pkt_raw, len)) {
+                preload_active_vehicles_assets();
+                return; // Consumed 0xF3..0xF7 cleanly; never touches stock or 16p mod!
+            }
         }
     }
     auto orig = reinterpret_cast<NetRecvDispatchFn>(g_orig_net_recv[Site]);
@@ -8166,8 +8383,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
     g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27489676 || g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
-        g_build == &kBuild27314317 || g_build == &kBuild27290801 || g_build == &kBuild27267753);
+        g_build == &kBuild27601761 || g_build == &kBuild27489676 || g_build == &kBuild27427751 ||
+        g_build == &kBuild27397682 || g_build == &kBuild27366926 || g_build == &kBuild27314317 ||
+        g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(g_build->ui_same_line));
     g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(g_build->ui_cursor));
     g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(g_build->ui_set_cursor));
@@ -8442,7 +8660,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     if (api->log) {
         api->log(DT_LOG_INFO, kLogTag,
-                 "Dirt Town Vehicle Framework v0.2.7 initialized (Jolt Dynamic Chassis, Embedded 48 kHz Engine+SFX Mixer, Multi-Roller Tracks, 16p MP)");
+                 "Dirt Town Vehicle Framework v0.2.8 initialized (Jolt Dynamic Chassis, Embedded 48 kHz Engine+SFX Mixer, Multi-Roller Tracks, 16p MP)");
     }
     return DT_MOD_OK;
 }

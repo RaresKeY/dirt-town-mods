@@ -1090,6 +1090,37 @@ void test_config_env_status_and_utf() {
     assert(!utf8_to_utf16("\xFF\xFE", wbad, 16));
 }
 
+void test_vec_abi_draw_count_adapter() {
+    // Two synthetic mesh DrawRec entries with distinct group_ids.
+    std::vector<uint8_t> draws(kDrawRecStride * 3u, 0u);
+    auto write_rec = [&](size_t idx, uint32_t type, uint16_t group_id) {
+        uint8_t* r = draws.data() + idx * kDrawRecStride;
+        memcpy(r + kDrawRecTypeOff, &type, sizeof(type));
+        memcpy(r + kDrawRecGroupIdOff, &group_id, sizeof(group_id));
+    };
+    write_rec(0u, kDrawTypeMesh, 11u);
+    write_rec(1u, kDrawTypeMesh, 11u);
+    write_rec(2u, kDrawTypeMesh, 22u);
+
+    // Legacy {begin, end, cap} ABI (<= 27535554).
+    const uint8_t* legacy_end = resolve_vec_end_bytes(
+        draws.data(), reinterpret_cast<uintptr_t>(draws.data() + draws.size()),
+        kDrawRecStride, kMaxDrawRecordsScan, false);
+    assert(legacy_end == draws.data() + draws.size());
+    assert(count_active_vehicles_in_draws(draws.data(), legacy_end) == 2u);
+
+    // Staging 4 {data, size, cap} ABI (27601761).
+    const uint8_t* size_end = resolve_vec_end_bytes(
+        draws.data(), 3u, kDrawRecStride, kMaxDrawRecordsScan, true);
+    assert(size_end == draws.data() + draws.size());
+    assert(count_active_vehicles_in_draws(draws.data(), size_end) == 2u);
+
+    // Fail-closed bounds: oversized count, zero data, empty vector.
+    assert(resolve_vec_end_bytes(draws.data(), kMaxDrawRecordsScan + 1u, kDrawRecStride, kMaxDrawRecordsScan, true) == draws.data());
+    assert(resolve_vec_end_bytes(nullptr, 3u, kDrawRecStride, kMaxDrawRecordsScan, true) == nullptr);
+    assert(resolve_vec_end_bytes(draws.data(), 0u, kDrawRecStride, kMaxDrawRecordsScan, true) == draws.data());
+}
+
 } // namespace
 
 int main() {
@@ -1097,6 +1128,7 @@ int main() {
     test_dtbak_v1_rgba8_and_v2_bc7();
     test_dummy_vb_grow_and_paths();
     test_draw_count_and_adaptive_lod_controller();
+    test_vec_abi_draw_count_adapter();
     test_dxbc_vs_and_psv0_parsers();
     test_vertex_input_extension();
     test_pass_binding_and_handle_map();

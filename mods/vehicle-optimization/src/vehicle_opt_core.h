@@ -69,6 +69,23 @@ inline constexpr uint32_t kDrawRecGroupIdOff = 0x98u;
 inline constexpr uint32_t kDrawTypeMesh = 3u;
 inline constexpr uint32_t kMaxDrawRecordsScan = 16384u;
 
+// Resolve [data, end) across legacy {begin, end, cap} and Staging 4 {data, size, cap} vector ABIs.
+inline const uint8_t* resolve_vec_end_bytes(
+    const uint8_t* data,
+    uintptr_t second_word,
+    size_t elem_stride,
+    size_t max_elems,
+    bool vec_size_abi
+) {
+    if (!data)
+        return nullptr;
+    if (!vec_size_abi)
+        return reinterpret_cast<const uint8_t*>(second_word);
+    if (elem_stride == 0u || second_word > max_elems)
+        return data;
+    return data + static_cast<size_t>(second_word) * elem_stride;
+}
+
 // Adaptive LOD hysteresis & safeguard constants.
 inline constexpr uint32_t kLodMinHoldFrames = 30u;
 inline constexpr float kStockForceLod0NearM = 10000.0f;
