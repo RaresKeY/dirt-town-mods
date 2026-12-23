@@ -2,7 +2,7 @@
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
  *
  * Clean-room freestanding Win64 C++20 DLL (kernel32.dll-only imports, dt_mod_init-only export):
- *   - Known builds (27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130): hooks Dirt Town's 6 central data.pack reader/query
+ *   - Known builds (27601761, 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130): hooks Dirt Town's 6 central data.pack reader/query
  *     call sites (readEntry, findEntry x2, isDir x2, listDir) with full in-memory loose-file
  *     overrides, ordered overlay roots (dt_overlays/order.toml), full-.toml key-level merging
  *     (including multiline arrays/strings, subtables, and explicit deletions), in-memory
@@ -181,8 +181,10 @@ struct AssetOverlayProfile {
     uint32_t ui_cursor;
     uint32_t ui_set_cursor;
     uint32_t ui_font_size;
+    bool vec_size_abi;
 };
 
+constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27535554Sha[] = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
@@ -190,6 +192,17 @@ constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be7
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
+
+constexpr AssetOverlayProfile kOverlay27601761 = {
+    0x1336DB9u, 0x1332730u,
+    0x1333F16u, 0x13340CEu, 0x1332250u,
+    0x1333D76u, 0x13341CBu, 0x1332370u,
+    0x1335B7Au, 0x1334250u,
+    0x1C73E10u, 0x1C73DB0u,
+    0x12C3500u, 0x12FE2B0u, 0x17D6740u,
+    0x17D6810u, 0x17D6830u, 0x17D1430u,
+    true,
+};
 
 constexpr AssetOverlayProfile kOverlay27535554 = {
     0x13B2DD9u, 0x13AE570u,
@@ -199,6 +212,7 @@ constexpr AssetOverlayProfile kOverlay27535554 = {
     0x1CFA9F0u, 0x1CFA990u,
     0x133C440u, 0x137AAF0u, 0x18493C0u,
     0x1849490u, 0x18494B0u, 0x18440B0u,
+    false,
 };
 
 constexpr AssetOverlayProfile kOverlay27489676 = {
@@ -209,6 +223,7 @@ constexpr AssetOverlayProfile kOverlay27489676 = {
     0x1CFCE40u, 0x1CFCDE0u,
     0x139AE40u, 0x13DB330u, 0x18A9240u,
     0x18A9310u, 0x18A9330u, 0x18A3F30u,
+    false,
 };
 
 constexpr AssetOverlayProfile kOverlay27427751 = {
@@ -219,6 +234,7 @@ constexpr AssetOverlayProfile kOverlay27427751 = {
     0x1CE5A00u, 0x1CE59A0u,
     0x1385200u, 0x13C56F0u, 0x1892E80u,
     0x1892F50u, 0x1892F70u, 0x188DB70u,
+    false,
 };
 
 constexpr AssetOverlayProfile kOverlay27397682 = {
@@ -229,6 +245,7 @@ constexpr AssetOverlayProfile kOverlay27397682 = {
     0x1CC2B00u, 0x1CC2AA0u,
     0x136B780u, 0x13A40F0u, 0x1871580u,
     0x1871650u, 0x1871670u, 0x186C270u,
+    false,
 };
 
 constexpr AssetOverlayProfile kOverlay27366926 = {
@@ -239,6 +256,7 @@ constexpr AssetOverlayProfile kOverlay27366926 = {
     0x1C0E800u, 0x1C0E7A0u,
     0x12DE280u, 0x1303770u, 0x17D0140u,
     0x17D0210u, 0x17D0230u, 0x17CAE30u,
+    false,
 };
 
 constexpr AssetOverlayProfile kOverlay27314317 = {
@@ -249,6 +267,7 @@ constexpr AssetOverlayProfile kOverlay27314317 = {
     0x1BA5B40u, 0x1BA5AE0u,
     0x1276800u, 0x129C030u, 0x1768F00u,
     0x1768FD0u, 0x1768FF0u, 0x1763BF0u,
+    false,
 };
 
 constexpr AssetOverlayProfile kOverlay27290801 = {
@@ -259,6 +278,7 @@ constexpr AssetOverlayProfile kOverlay27290801 = {
     0x1B95D40u, 0x1B95CE0u,
     0x1267F00u, 0x128D730u, 0x175A600u,
     0x175A6D0u, 0x175A6F0u, 0x17552F0u,
+    false,
 };
 
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
@@ -271,6 +291,7 @@ constexpr AssetOverlayProfile kOverlay27267753 = {
     0x1B55180u, 0x1B55120u,
     0x1225B40u, 0x124CF30u, 0x171B080u,
     0x171B150u, 0x171B170u, 0x1715D70u,
+    false,
 };
 
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
@@ -283,6 +304,7 @@ constexpr AssetOverlayProfile kOverlay27184849 = {
     0x1B43C40u, 0x1B43BE0u,
     0x12DDBA0u, 0x1308B90u, 0x17E1D00u,
     0x17E1DD0u, 0x17E1DF0u, 0x17DC9F0u,
+    false,
 };
 
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
@@ -295,6 +317,7 @@ constexpr AssetOverlayProfile kOverlay27140130 = {
     0x1ACC5C0u, 0x1ACC540u,
     0x126B6E0u, 0x1296150u, 0x176E9C0u,
     0x176EA90u, 0x176EAB0u, 0x17696B0u,
+    false,
 };
 
 // Unique 30-byte ReadPackOrFile prologue signature for unknown-build fail-closed AOB survival mode:
@@ -1608,7 +1631,8 @@ GccStringVec* hook_list_dir(GccStringVec* sret_out, void* pack, const GccString*
         uint32_t cur = d->first_child;
         while (cur != kEmptySlot) {
             const auto& child = g_index.dir_children[cur];
-            gcc_string_vec_append_unique(res, child.name, child.name_len, g_game_new, g_game_delete);
+            gcc_string_vec_append_unique(res, child.name, child.name_len, g_game_new, g_game_delete,
+                g_profile && g_profile->vec_size_abi);
             cur = child.next;
         }
     }
@@ -2276,11 +2300,13 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_api = api;
 
     const bool has_sha = api->exe_sha256 && *api->exe_sha256;
-    if (has_sha && str_eq(api->exe_sha256, kBuild27535554Sha))
+    if (has_sha && str_eq(api->exe_sha256, kBuild27601761Sha))
+        g_profile = &kOverlay27601761;
+    else if (has_sha && str_eq(api->exe_sha256, kBuild27535554Sha))
         g_profile = &kOverlay27535554;
     else if (has_sha && str_eq(api->exe_sha256, kBuild27489676Sha))
         g_profile = &kOverlay27489676;
-    else if (str_eq(api->build_id, "27535554") || str_eq(api->build_id, "27489676"))
+    else if (str_eq(api->build_id, "27601761") || str_eq(api->build_id, "27535554") || str_eq(api->build_id, "27489676"))
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     else if (has_sha && str_eq(api->exe_sha256, kBuild27427751Sha))
         g_profile = &kOverlay27427751;
@@ -2344,7 +2370,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         g_game_delete = reinterpret_cast<GameOpDeleteFn>(api->resolve_rva(p.op_delete));
         g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(p.ui_draw_label));
         g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(p.ui_paper_button),
-            g_profile == &kOverlay27535554 || g_profile == &kOverlay27489676 || g_profile == &kOverlay27427751 || g_profile == &kOverlay27397682 || g_profile == &kOverlay27366926 || g_profile == &kOverlay27314317 || g_profile == &kOverlay27290801 || g_profile == &kOverlay27267753);
+            g_profile == &kOverlay27601761 || g_profile == &kOverlay27535554 || g_profile == &kOverlay27489676 || g_profile == &kOverlay27427751 || g_profile == &kOverlay27397682 || g_profile == &kOverlay27366926 || g_profile == &kOverlay27314317 || g_profile == &kOverlay27290801 || g_profile == &kOverlay27267753);
         g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(p.ui_same_line));
         g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(p.ui_cursor));
         g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(p.ui_set_cursor));

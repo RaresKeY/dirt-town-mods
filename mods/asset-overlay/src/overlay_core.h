@@ -3173,6 +3173,13 @@ struct GccStringVec {
 };
 static_assert(sizeof(GccStringVec) == 24);
 
+struct GccStringVecSize {
+    GccString* data;
+    size_t size;
+    size_t cap;
+};
+static_assert(sizeof(GccStringVecSize) == 24);
+
 using GameOpNewFn = void* (*)(size_t);
 using GameOpDeleteFn = void (*)(void*, size_t);
 
@@ -3250,10 +3257,38 @@ inline bool gcc_string_vec_append_unique(
     const char* name,
     size_t len,
     GameOpNewFn op_new,
-    GameOpDeleteFn op_delete
+    GameOpDeleteFn op_delete,
+    bool vec_size_abi = false
 ) {
     if (!vec || !name || !op_new || !op_delete)
         return false;
+    if (vec_size_abi) {
+        auto* svec = reinterpret_cast<GccStringVecSize*>(vec);
+        for (size_t i = 0; i < svec->size; ++i) {
+            if (svec->data[i].size == len && mem_eq(svec->data[i].ptr, name, len))
+                return true;
+        }
+        const size_t count = svec->size;
+        const size_t cap = svec->cap;
+        if (count >= cap) {
+            const size_t new_cap = cap ? (cap * 2u) : 8u;
+            auto* fresh = static_cast<GccString*>(op_new(new_cap * sizeof(GccString)));
+            if (!fresh)
+                return false;
+            for (size_t i = 0; i < count; ++i)
+                gcc_string_move_construct(&fresh[i], &svec->data[i]);
+            if (svec->data)
+                op_delete(svec->data, cap * sizeof(GccString));
+            svec->data = fresh;
+            svec->cap = new_cap;
+        }
+        GccString* slot = svec->data + count;
+        gcc_string_init_empty(slot);
+        if (!gcc_string_assign(slot, name, len, op_new, op_delete))
+            return false;
+        svec->size = count + 1u;
+        return true;
+    }
     for (GccString* it = vec->begin; it < vec->end; ++it) {
         if (it->size == len && mem_eq(it->ptr, name, len))
             return true;

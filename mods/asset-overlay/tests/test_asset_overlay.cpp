@@ -604,6 +604,36 @@ static void test_gcc_string_sso_and_vec_growth() {
     }
     mock_op_delete(vec.begin, static_cast<size_t>(vec.cap_end - vec.begin) * sizeof(GccString));
     assert(g_alloc_count == g_free_count);
+
+    // GccStringVecSize ({data, size, cap}) path for Staging 4 build 27601761+.
+    GccStringVecSize svec{nullptr, 0u, 0u};
+    for (int i = 0; i < 20; ++i) {
+        char name[32];
+        if (i % 2 == 0)
+            std::snprintf(name, sizeof(name), "s%d.toml", i);
+        else
+            std::snprintf(name, sizeof(name), "long_custom_vehicle_%02d.toml", i);
+        assert(gcc_string_vec_append_unique(reinterpret_cast<GccStringVec*>(&svec), name, std::strlen(name), mock_op_new, mock_op_delete, true));
+        assert(gcc_string_vec_append_unique(reinterpret_cast<GccStringVec*>(&svec), name, std::strlen(name), mock_op_new, mock_op_delete, true));
+    }
+    assert(svec.size == 20u);
+    assert(svec.cap >= 20u);
+    for (size_t i = 0; i < svec.size; ++i) {
+        char expected[32];
+        if (i % 2 == 0)
+            std::snprintf(expected, sizeof(expected), "s%zu.toml", i);
+        else
+            std::snprintf(expected, sizeof(expected), "long_custom_vehicle_%02zu.toml", i);
+        assert(str_eq(svec.data[i].ptr, expected));
+        if (std::strlen(expected) <= 15u)
+            assert(gcc_string_is_sso(&svec.data[i]));
+    }
+    for (size_t i = 0; i < svec.size; ++i) {
+        if (!gcc_string_is_sso(&svec.data[i]))
+            mock_op_delete(svec.data[i].ptr, svec.data[i].capacity + 1u);
+    }
+    mock_op_delete(svec.data, svec.cap * sizeof(GccString));
+    assert(g_alloc_count == g_free_count);
     std::printf("[PASS] test_gcc_string_sso_and_vec_growth\n");
 }
 
