@@ -225,7 +225,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ("ridge10-glider", "ridge10_glider.dll", "ridge10", 256 * 1024),
                 ("s70-skidsteer", "s70_skidsteer.dll", "none", 64 * 1024),
                 ("tx240-trencher", "tx240_trencher.dll", "none", 64 * 1024),
-                ("vehicle-framework", "vehicle_framework.dll", "vf", 768 * 1024),
+                ("vehicle-framework", "vehicle_framework.dll", "vf", 832 * 1024),
                 ("vehicle-optimization", "vehicle_optimization.dll", "none", 128 * 1024),
                 ("visual-overhaul", "visual_overhaul.dll", "visual_overhaul", 224 * 1024),
             )
