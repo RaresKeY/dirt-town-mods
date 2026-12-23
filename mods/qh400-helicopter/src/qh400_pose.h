@@ -24,21 +24,27 @@ struct HandCoilLoops {
     uintptr_t end;
     uintptr_t capacity;
 
-    bool drawable() const {
+    bool drawable(bool vec_size_abi = false) const {
+        if (vec_size_abi) return begin != 0u && end > 0u && end <= capacity;
         return begin && end > begin && end <= capacity && (end - begin) % 0x30u == 0;
     }
 };
 
 template <typename Prepare>
-inline void prepare_crew_pose(HandCoilLoops* cab_loops, Prepare prepare) {
-    if (!cab_loops || !cab_loops->drawable()) {
+inline void prepare_crew_pose(HandCoilLoops* cab_loops, bool vec_size_abi, Prepare prepare) {
+    if (!cab_loops || !cab_loops->drawable(vec_size_abi)) {
         prepare();
         return;
     }
     const uintptr_t saved_end = cab_loops->end;
-    cab_loops->end = cab_loops->begin;
+    cab_loops->end = vec_size_abi ? 0u : cab_loops->begin;
     prepare();
     cab_loops->end = saved_end;
+}
+
+template <typename Prepare>
+inline void prepare_crew_pose(HandCoilLoops* cab_loops, Prepare prepare) {
+    prepare_crew_pose(cab_loops, false, prepare);
 }
 
 // Exact 0xE0-byte Dirt Town DtIkTarget struct consumed by PoseSeatedAvatar (seat-local floats).

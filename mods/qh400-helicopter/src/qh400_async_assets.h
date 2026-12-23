@@ -292,6 +292,7 @@ struct AvatarLookupOffsets {
     uint32_t off_world_first_walker;
     uint32_t off_world_local_slot;
     uint32_t walker_stride;
+    bool vec_size_abi = false;
 };
 
 struct WalkerSlotMatch {
@@ -299,7 +300,7 @@ struct WalkerSlotMatch {
     uint32_t machine_idx = 0xFFFFFFFFu;
 };
 
-// Bounds-checked libstdc++ std::deque<Walker> + slot_table [begin, end) lookup for any player slot (8p and 16p).
+// Bounds-checked libstdc++ std::deque<Walker> + slot_table lookup for any player slot (8p and 16p).
 inline WalkerSlotMatch safe_find_avatar_for_slot(const void* world, const AvatarLookupOffsets& off, int32_t target_slot) {
     WalkerSlotMatch none{};
     if (!is_aligned_user_ptr(world, 8u) || off.off_world_walker_pool == 0u || off.walker_stride < 64u) {
@@ -311,16 +312,22 @@ inline WalkerSlotMatch safe_find_avatar_for_slot(const void* world, const Avatar
     const auto* w = static_cast<const uint8_t*>(world);
     const auto* dq = *reinterpret_cast<const uint8_t* const*>(w + off.off_world_walker_pool);
     const auto* slot_beg = *reinterpret_cast<const int32_t* const*>(w + off.off_world_slot_table);
-    const auto* slot_end = *reinterpret_cast<const int32_t* const*>(w + off.off_world_slot_table + 8u);
+    const uintptr_t slot_second = *reinterpret_cast<const uintptr_t*>(w + off.off_world_slot_table + 8u);
     const size_t first_walker = *reinterpret_cast<const size_t*>(w + off.off_world_first_walker);
 
-    if (!is_aligned_user_ptr(dq, 8u) || !is_aligned_user_ptr(slot_beg, 4u) || !is_aligned_user_ptr(slot_end, 4u)) {
+    if (!is_aligned_user_ptr(dq, 8u) || !is_aligned_user_ptr(slot_beg, 4u)) {
         return none;
     }
-    if (slot_end <= slot_beg) {
-        return none;
+    size_t slot_count = 0u;
+    if (off.vec_size_abi) {
+        slot_count = static_cast<size_t>(slot_second);
+    } else {
+        const auto* slot_end = reinterpret_cast<const int32_t*>(slot_second);
+        if (!is_aligned_user_ptr(slot_end, 4u) || slot_end <= slot_beg) {
+            return none;
+        }
+        slot_count = static_cast<size_t>(slot_end - slot_beg);
     }
-    const size_t slot_count = static_cast<size_t>(slot_end - slot_beg);
     if (slot_count == 0u || slot_count > 4096u || first_walker >= slot_count) {
         return none;
     }

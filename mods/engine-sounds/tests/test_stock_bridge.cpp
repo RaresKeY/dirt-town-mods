@@ -51,7 +51,7 @@ int32_t DisableThreadLibraryCalls(void*) { std::abort(); }
 
 namespace {
 alignas(16) uint8_t manager[0xF000]{};
-alignas(16) uint8_t voices[44 * 0x1B20]{};
+alignas(16) uint8_t voices[44 * 0x1B60]{};
 uint8_t* matched;
 uint8_t* matched2;
 float stock2;
@@ -127,7 +127,10 @@ void tick() {
 
 void exercise_stock_bridge(int build, const char* machine) {
     // Keep these fixture layouts independent of the DLL's build table.
-    if (build >= 27290801)
+    const bool size_abi = build >= 27601761;
+    if (build >= 27601761)
+        layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B60, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A7C};
+    else if (build >= 27290801)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B20, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A3C};
     else if (build == 27267753)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B00, 0xEFCC, 0x54, 0x60, 0x68, 0x6C, 0x74, 0xE4, 0x298, 0x1A1C};
@@ -136,7 +139,8 @@ void exercise_stock_bridge(int build, const char* machine) {
     matched = voices + layout.stride;
     matched2 = nullptr;
     field<uint8_t*>(manager, layout.vector) = voices;
-    field<uint8_t*>(manager, layout.vector + 8) = voices + 2 * layout.stride;
+    if (size_abi) field<size_t>(manager, layout.vector + 8) = 2u;
+    else field<uint8_t*>(manager, layout.vector + 8) = voices + 2 * layout.stride;
     field<int32_t>(manager, layout.cab + 4) = 1;
     field<void*>(matched, 0) = matched;
     field<void*>(matched, 0x30) = matched;
@@ -317,7 +321,10 @@ void exercise_stock_trucks_crowded_world(int build) {
     std::memset(manager, 0, sizeof(manager));
     std::memset(voices, 0, sizeof(voices));
 
-    if (build >= 27290801)
+    const bool size_abi = build >= 27601761;
+    if (build >= 27601761)
+        layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B60, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A7C};
+    else if (build >= 27290801)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B20, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A3C};
     else if (build == 27267753)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B00, 0xEFCC, 0x54, 0x60, 0x68, 0x6C, 0x74, 0xE4, 0x298, 0x1A1C};
@@ -362,7 +369,8 @@ void exercise_stock_trucks_crowded_world(int build) {
     field<float>(matched2, layout.left) = field<float>(matched2, layout.right) = 0.55f;
 
     field<uint8_t*>(manager, layout.vector) = voices;
-    field<uint8_t*>(manager, layout.vector + 8) = voices + kTotal * layout.stride;
+    if (size_abi) field<size_t>(manager, layout.vector + 8) = kTotal;
+    else field<uint8_t*>(manager, layout.vector + 8) = voices + kTotal * layout.stride;
     manager[layout.cab] = 1;
     field<int32_t>(manager, layout.cab + 4) = static_cast<int32_t>(kTruckIdx);
 
@@ -454,6 +462,7 @@ int main(int argc, char** argv) {
     assert(dt_mod_init(&api) == DT_MOD_OK && calls == 7 && thunks == 2);
     assert(g_pool.settings.stock_mode == DT_ENG_STOCK_REPLACE);
     const auto build = std::atoi(argv[1]);
+    if (build == 27601761) assert(g_build == &kBuild27601761);
     if (build == 27489676) assert(g_build == &kBuild27489676);
     if (build == 27427751) assert(g_build == &kBuild27427751);
     if (build == 27397682) assert(g_build == &kBuild27397682);

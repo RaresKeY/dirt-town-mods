@@ -74,9 +74,14 @@ void test_native_walker_input_layouts() {
         uint32_t move_z;
         uint32_t speed;
         uint32_t jump;
-    } layouts[] = {{0x68u, 0x5cu, 0x60u, 0x65u, 0x66u}, {0xe4u, 0xd8u, 0xdcu, 0xe0u, 0xe2u}};
+        bool vec_size_abi;
+    } layouts[] = {
+        {0x68u, 0x5cu, 0x60u, 0x65u, 0x66u, false},
+        {0xe4u, 0xd8u, 0xdcu, 0xe0u, 0xe2u, false},
+        {0xe8u, 0xdcu, 0xe0u, 0xe5u, 0xe6u, true},
+    };
     for (const auto& layout : layouts) {
-        alignas(8) uint8_t records[2u * 0xe4u]{};
+        alignas(8) uint8_t records[2u * 0xe8u]{};
         records[layout.jump] = 1u;
         auto* local = records + layout.stride;
         const float x = 0.4f, z = -0.75f;
@@ -84,24 +89,28 @@ void test_native_walker_input_layouts() {
         std::memcpy(local + layout.move_z, &z, sizeof(z));
         local[layout.speed] = 1u;
         const auto begin = reinterpret_cast<uintptr_t>(records);
-        const auto end = begin + 2u * layout.stride;
+        const auto end_or_count = layout.vec_size_abi ? 2u : (begin + 2u * layout.stride);
         bool previous = false;
 
-        const auto neutral = r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous);
+        const auto neutral = r10::read_walker_input(begin, end_or_count, 1, layout.stride, 0.0f, previous, layout.vec_size_abi);
         EXPECT_NEAR(neutral.pitch_axis, 0.75f, 1e-4f);
         EXPECT_NEAR(neutral.roll_axis, 0.4f, 1e-4f);
         EXPECT_TRUE(neutral.valid_record && neutral.speed_tuck && !neutral.jump_held && !neutral.jump_pressed);
 
         local[layout.jump] = 1u;
-        EXPECT_TRUE(!r10::read_walker_input(begin, end - 4u, 1, layout.stride, 0.0f, previous).valid_record);
-        EXPECT_TRUE(!r10::read_walker_input(begin, end, 2, layout.stride, 0.0f, previous).valid_record);
-        EXPECT_TRUE(r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous).jump_pressed);
-        const auto held = r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous);
+        if (!layout.vec_size_abi) {
+            EXPECT_TRUE(!r10::read_walker_input(begin, end_or_count - 4u, 1, layout.stride, 0.0f, previous, false).valid_record);
+        } else {
+            EXPECT_TRUE(!r10::read_walker_input(begin, 1u, 1, layout.stride, 0.0f, previous, true).valid_record);
+        }
+        EXPECT_TRUE(!r10::read_walker_input(begin, end_or_count, 2, layout.stride, 0.0f, previous, layout.vec_size_abi).valid_record);
+        EXPECT_TRUE(r10::read_walker_input(begin, end_or_count, 1, layout.stride, 0.0f, previous, layout.vec_size_abi).jump_pressed);
+        const auto held = r10::read_walker_input(begin, end_or_count, 1, layout.stride, 0.0f, previous, layout.vec_size_abi);
         EXPECT_TRUE(held.jump_held && !held.jump_pressed);
         local[layout.jump] = 0u;
-        EXPECT_TRUE(!r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous).jump_held);
+        EXPECT_TRUE(!r10::read_walker_input(begin, end_or_count, 1, layout.stride, 0.0f, previous, layout.vec_size_abi).jump_held);
         local[layout.jump] = 1u;
-        EXPECT_TRUE(r10::read_walker_input(begin, end, 1, layout.stride, 0.0f, previous).jump_pressed);
+        EXPECT_TRUE(r10::read_walker_input(begin, end_or_count, 1, layout.stride, 0.0f, previous, layout.vec_size_abi).jump_pressed);
     }
 }
 
@@ -962,6 +971,25 @@ void test_hardened_16p_avatar_lookup() {
     // Corrupt map_size = 999999 -> rejected
     *reinterpret_cast<size_t*>(fake_dq + 0x08u) = 999999u;
     EXPECT_TRUE(!r10_mp::safe_find_avatar_for_slot(fake_world, off, 0, bad));
+
+    // Also verify vec_size_abi {data, size, cap} layout (build 27601761+)
+    *reinterpret_cast<size_t*>(fake_dq + 0x08u) = kNumWalkers + 2u;
+    *reinterpret_cast<size_t*>(fake_world + 0x28u) = kFirstWalker + kNumWalkers;
+    *reinterpret_cast<size_t*>(fake_world + 0x48u) = kFirstWalker + kNumWalkers;
+    r10_mp::AvatarLookupOffsets off_sz = off;
+    off_sz.vec_size_abi = true;
+    for (int32_t s = 0; s < 16; ++s) {
+        r10_mp::ResolvedAvatar res{};
+        EXPECT_TRUE(r10_mp::safe_find_avatar_for_slot(fake_world, off_sz, s, res));
+        EXPECT_TRUE(res.walker == walker_chunks[s]);
+        EXPECT_TRUE(res.machine == fake_machines[kFirstWalker + s]);
+        EXPECT_TRUE(res.walker_idx == static_cast<size_t>(s));
+        EXPECT_TRUE(res.machine_idx == kFirstWalker + static_cast<size_t>(s));
+    }
+    EXPECT_TRUE(!r10_mp::safe_find_avatar_for_slot(fake_world, off_sz, -1, bad));
+    EXPECT_TRUE(!r10_mp::safe_find_avatar_for_slot(fake_world, off_sz, 16, bad));
+    *reinterpret_cast<size_t*>(fake_world + 0x28u) = 0u;
+    EXPECT_TRUE(!r10_mp::safe_find_avatar_for_slot(fake_world, off_sz, 0, bad));
     std::printf("  [avatar16] hardened 16-player deque + slot_table + machines lookup & fuzz safety verified\n");
 }
 

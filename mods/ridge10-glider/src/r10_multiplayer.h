@@ -560,6 +560,7 @@ struct AvatarLookupOffsets {
     uint32_t off_world_first_walker;
     uint32_t off_world_machines;
     uint32_t walker_stride;
+    bool vec_size_abi = false;
 };
 
 struct ResolvedAvatar {
@@ -587,14 +588,21 @@ inline bool safe_find_avatar_for_slot(
     const auto* w = static_cast<const uint8_t*>(world);
     const uintptr_t dq_addr  = *reinterpret_cast<const uintptr_t*>(w + off.off_world_walker_pool);
     const uintptr_t slot_beg = *reinterpret_cast<const uintptr_t*>(w + off.off_world_slot_table);
-    const uintptr_t slot_end = *reinterpret_cast<const uintptr_t*>(w + off.off_world_slot_table + 8u);
+    const uintptr_t slot_second = *reinterpret_cast<const uintptr_t*>(w + off.off_world_slot_table + 8u);
     const size_t first_walker = *reinterpret_cast<const size_t*>(w + off.off_world_first_walker);
 
-    if (!r10::is_aligned_user_ptr(dq_addr) || !r10::is_aligned_user_ptr(slot_beg, 4u)
-        || !r10::is_aligned_user_ptr(slot_end, 4u) || slot_end <= slot_beg) {
+    if (!r10::is_aligned_user_ptr(dq_addr) || !r10::is_aligned_user_ptr(slot_beg, 4u)) {
         return false;
     }
-    const size_t slot_count = static_cast<size_t>(slot_end - slot_beg) / sizeof(int32_t);
+    size_t slot_count = 0u;
+    if (off.vec_size_abi) {
+        slot_count = static_cast<size_t>(slot_second);
+    } else {
+        if (!r10::is_aligned_user_ptr(slot_second, 4u) || slot_second <= slot_beg) {
+            return false;
+        }
+        slot_count = static_cast<size_t>(slot_second - slot_beg) / sizeof(int32_t);
+    }
     if (slot_count == 0u || slot_count > 4096u || first_walker >= slot_count) return false;
 
     const auto* dq = reinterpret_cast<const uint8_t*>(dq_addr);
@@ -645,8 +653,12 @@ inline bool safe_find_avatar_for_slot(
     if (off.off_world_machines != 0u) {
         mbeg = *reinterpret_cast<const uintptr_t*>(w + off.off_world_machines);
         mend = *reinterpret_cast<const uintptr_t*>(w + off.off_world_machines + 8u);
-        if (r10::is_aligned_user_ptr(mbeg) && r10::is_aligned_user_ptr(mend) && mend > mbeg) {
-            mcount = static_cast<size_t>(mend - mbeg) / sizeof(void*);
+        if (r10::is_aligned_user_ptr(mbeg)) {
+            if (off.vec_size_abi) {
+                mcount = static_cast<size_t>(mend);
+            } else if (r10::is_aligned_user_ptr(mend) && mend > mbeg) {
+                mcount = static_cast<size_t>(mend - mbeg) / sizeof(void*);
+            }
             if (mcount > 4096u) mcount = 0u;
         }
     }

@@ -1,7 +1,7 @@
 /* Dirt Town Engine Sounds Mod — Standalone Native Runtime Plugin (engine_sounds.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Supports Steam App 5275590 Builds 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Loads 12 original clean-room 48 kHz mono PCM16 engine WAV banks (204 WAVs + 5 shared
@@ -102,6 +102,7 @@ using dt_eng_mod::SettingsField;
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
@@ -162,6 +163,25 @@ struct EngineSoundsBuildTable {
     uint32_t off_voice_idle_rpm;
     uint32_t off_voice_cab_res_a;
     uint32_t off_voice_cab_res_b;
+    bool vec_size_abi;
+};
+
+constexpr EngineSoundsBuildTable kBuild27601761 = {
+    0x952F17u, 0x9237E0u,
+    0xC61948u, 0xC4A070u,
+    0xB78E17u, 0x13C6120u,
+    0xB59183u, 0xB54E00u,
+    0xB43020u, {0xB56570u, 0xB567E7u, 0xB56B82u},
+    0x195EDB0u, 0x195EFE0u,
+    0x7E0120u, 0xB27680u, 0x14u, 0x1CA2330u,
+    0x67360, 0x1ADB60u,
+    0x12C3500u, 0x12FE2B0u, 0x17D6740u,
+    0x17D6810u, 0x17D6830u, 0x17D1430u,
+    0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B60u,
+    0xEFCCu, 0xEFD0u,
+    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
+    0x1A7Cu, 0x1A80u,
+    true,
 };
 
 constexpr EngineSoundsBuildTable kBuild27489676 = {
@@ -179,6 +199,7 @@ constexpr EngineSoundsBuildTable kBuild27489676 = {
     0xEFCCu, 0xEFD0u,
     0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
     0x1A3Cu, 0x1A40u,
+    false,
 };
 
 constexpr EngineSoundsBuildTable kBuild27427751 = {
@@ -196,6 +217,7 @@ constexpr EngineSoundsBuildTable kBuild27427751 = {
     0xEFCCu, 0xEFD0u,
     0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
     0x1A3Cu, 0x1A40u,
+    false,
 };
 
 constexpr EngineSoundsBuildTable kBuild27397682 = {
@@ -213,6 +235,7 @@ constexpr EngineSoundsBuildTable kBuild27397682 = {
     0xEFCCu, 0xEFD0u,
     0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
     0x1A3Cu, 0x1A40u,
+    false,
 };
 
 constexpr EngineSoundsBuildTable kBuild27366926 = {
@@ -230,6 +253,7 @@ constexpr EngineSoundsBuildTable kBuild27366926 = {
     0xEFCCu, 0xEFD0u,
     0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
     0x1A3Cu, 0x1A40u,
+    false,
 };
 
 constexpr EngineSoundsBuildTable kBuild27314317 = {
@@ -247,6 +271,7 @@ constexpr EngineSoundsBuildTable kBuild27314317 = {
     0xEFCCu, 0xEFD0u,
     0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
     0x1A3Cu, 0x1A40u,
+    false,
 };
 
 constexpr EngineSoundsBuildTable kBuild27290801 = {
@@ -264,6 +289,7 @@ constexpr EngineSoundsBuildTable kBuild27290801 = {
     0xEFCCu, 0xEFD0u,
     0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
     0x1A3Cu, 0x1A40u,
+    false,
 };
 
 constexpr EngineSoundsBuildTable kBuild27267753 = {
@@ -281,6 +307,7 @@ constexpr EngineSoundsBuildTable kBuild27267753 = {
     0xEFCCu, 0xEFD0u,
     0x54u, 0x60u, 0x68u, 0x74u, 0xE4u, 0x6Cu, 0x298u,
     0x1A1Cu, 0x1A20u,
+    false,
 };
 
 constexpr EngineSoundsBuildTable kBuild27184849 = {
@@ -298,6 +325,7 @@ constexpr EngineSoundsBuildTable kBuild27184849 = {
     0xEF0Cu, 0xEF10u,
     0x40u, 0x4Cu, 0x54u, 0x60u, 0xD0u, 0x58u, 0x270u,
     0x19FCu, 0x1A00u,
+    false,
 };
 
 constexpr EngineSoundsBuildTable kBuild27140130 = {
@@ -315,6 +343,7 @@ constexpr EngineSoundsBuildTable kBuild27140130 = {
     0xEF0Cu, 0xEF10u,
     0x40u, 0x4Cu, 0x54u, 0x60u, 0xD0u, 0x58u, 0x270u,
     0x19FCu, 0x1A00u,
+    false,
 };
 
 struct DtCamera {
@@ -1144,9 +1173,13 @@ float WIN_ABI hook_audio_mix_block(void* audio_obj, int frames) {
 
     auto* base = static_cast<uint8_t*>(audio_obj);
     v_beg = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices);
-    auto* v_end = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices + 8u);
-    if (v_beg && v_end > v_beg) {
-        scan_count = static_cast<size_t>(v_end - v_beg) / g_build->voice_stride;
+    const uintptr_t v_second = *reinterpret_cast<const uintptr_t*>(base + g_build->off_audio_voices + 8u);
+    if (v_beg) {
+        if (g_build->vec_size_abi) {
+            scan_count = static_cast<size_t>(v_second);
+        } else if (v_second > reinterpret_cast<uintptr_t>(v_beg)) {
+            scan_count = static_cast<size_t>(v_second - reinterpret_cast<uintptr_t>(v_beg)) / g_build->voice_stride;
+        }
         if (scan_count > kMaxScannedStockVoices) scan_count = kMaxScannedStockVoices;
         for (size_t i = 0; i < scan_count; ++i) {
             g_mix_voice_to_slot[i] = 0xFFu;
@@ -1239,9 +1272,16 @@ void sync_stock_mirror_voices(float dt) {
         const int32_t cab_voice_idx = *reinterpret_cast<const int32_t*>(base + g_build->off_audio_cab_voice_idx);
 
         auto* v_beg = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices);
-        auto* v_end = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices + 8u);
-        if (v_beg && v_end > v_beg) {
-            size_t count = static_cast<size_t>(v_end - v_beg) / g_build->voice_stride;
+        const uintptr_t v_second = *reinterpret_cast<const uintptr_t*>(base + g_build->off_audio_voices + 8u);
+        size_t count = 0u;
+        if (v_beg) {
+            if (g_build->vec_size_abi) {
+                count = static_cast<size_t>(v_second);
+            } else if (v_second > reinterpret_cast<uintptr_t>(v_beg)) {
+                count = static_cast<size_t>(v_second - reinterpret_cast<uintptr_t>(v_beg)) / g_build->voice_stride;
+            }
+        }
+        if (count > 0u) {
             if (count > kMaxScannedStockVoices) count = kMaxScannedStockVoices;
             g_stock_snapshot.stock_voices = static_cast<uint32_t>(count);
             for (size_t i = 0; i < count && snap_n < kMaxStockMirrors; ++i) {
@@ -1806,7 +1846,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
     g_api = api;
 
-    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27489676Sha)) {
+    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27601761Sha)) {
+        g_build = &kBuild27601761;
+    } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27489676Sha)) {
         g_build = &kBuild27489676;
     } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27427751Sha)) {
         g_build = &kBuild27427751;

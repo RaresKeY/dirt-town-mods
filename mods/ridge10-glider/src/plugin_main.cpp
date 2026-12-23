@@ -1,7 +1,7 @@
 /* Dirt Town RIDGE 10 Hang Glider — Standalone 16-Player Co-op Non-Vehicle Ability Plugin (ridge10_glider.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590, Builds 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
+ * Targets Steam App 5275590, Builds 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  *
  * Design:
  *   - Reads Dirt Town's resolved native WalkerInput (player.jump, player.walk_fwd, player.walk_side,
@@ -110,6 +110,7 @@ namespace {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
@@ -206,6 +207,27 @@ struct GliderBuildTable {
     uint32_t renderer_tail_delta;
     uint32_t off_vtable_get_seat_pose;
     uint32_t off_vtable_get_seat_count;
+    bool vec_size_abi;
+};
+
+constexpr GliderBuildTable kBuild27601761 = {
+    0xC417B4u, 0xCA8C20u, 0xCAA890u, true, 0x4BA3F0u, 0x4BA7C0u, 0x1687460u, 0x5EF910u, 0x4BE2C0u,
+    0x1C918C0u, 0x1CA2390u,
+    0x7E0120u, 0xB27680u, 0x14u, 0x1CA2330u,
+    0x67360, 0x1ADB60u, 0x67D80, 0x12C3500u, 0x12FE2B0u, 0x12FF9F0u,
+    0x952F17u, 0x9237E0u, 0xC61948u, 0xC4A070u,
+    {0x9222DEu, 0x954066u, 0x99FD6Eu, 0x9B8310u}, 0x1809D30u,
+    0x11443F2u, 0xD5E860u, 0x11443FAu, 0xD60870u,
+    0x1144D9Fu, 0xE37B30u, 0x11445F6u, 0xCD7820u,
+    0xCD799Bu, 0x5F0CCFu, 0x5F2606u, 0x5EF910u, 0xCD79EDu,
+    {0xBD02E7u, 0xBD0351u, 0u}, 0xBC42B0u,
+    {0xBBCD20u, 0xBBE424u, 0xBC47CFu, 0xBC675Bu}, 0x11F8CF0u,
+    0x1460u, 0x1468u,
+    0x4260u, 0x10D10u, 0x134E0u, 0x135B0u, 0x137A8u, 0x139ACu, 0x139B0u, 0x139C0u, 0x13A74u, 0x13A78u, 0x13BC8u,
+    0xE8u, 0x7260u, 0x448u, 0x1060u, 0x1140u, 0x1160u, 0x1190u, 0x1200u, 0x17D8u, 0x18A0u, 0x18C4u, 0x6F2Du,
+    0x68u,
+    0x160u, 0x188u,
+    true,
 };
 
 constexpr GliderBuildTable kBuild27489676 = {
@@ -225,6 +247,7 @@ constexpr GliderBuildTable kBuild27489676 = {
     0xE4u, 0x7240u, 0x448u, 0x1028u, 0x1120u, 0x1140u, 0x1170u, 0x11E0u, 0x17B8u, 0x1880u, 0x18A4u, 0x6F0Du,
     0x68u,
     0x158u, 0x180u,
+    false,
 };
 
 constexpr GliderBuildTable kBuild27427751 = {
@@ -244,6 +267,7 @@ constexpr GliderBuildTable kBuild27427751 = {
     0xE4u, 0x7200u, 0x418u, 0xFE8u, 0x10E0u, 0x1100u, 0x1130u, 0x11A0u, 0x1778u, 0x1840u, 0x1864u, 0x6ECDu,
     0x60u,
     0x158u, 0x180u,
+    false,
 };
 
 constexpr GliderBuildTable kBuild27397682 = {
@@ -263,6 +287,7 @@ constexpr GliderBuildTable kBuild27397682 = {
     0xE4u, 0x7200u, 0x418u, 0xFE8u, 0x10E0u, 0x1100u, 0x1130u, 0x11A0u, 0x1778u, 0x1840u, 0x1864u, 0x6ECDu,
     0x60u,
     0x158u, 0x180u,
+    false,
 };
 
 constexpr GliderBuildTable kBuild27366926 = {
@@ -282,6 +307,7 @@ constexpr GliderBuildTable kBuild27366926 = {
     0xE4u, 0x71E0u, 0x418u, 0xFE0u, 0x10C0u, 0x10E0u, 0x1110u, 0x1180u, 0x1758u, 0x1820u, 0x1844u, 0x6EADu,
     0x60u,
     0x148u, 0x170u,
+    false,
 };
 
 constexpr GliderBuildTable kBuild27314317 = {
@@ -301,6 +327,7 @@ constexpr GliderBuildTable kBuild27314317 = {
     0xE4u, 0x71E0u, 0x418u, 0xFE0u, 0x10C0u, 0x10E0u, 0x1110u, 0x1180u, 0x1758u, 0x1820u, 0x1840u, 0x6EADu,
     0x60u,
     0x128u, 0x150u,
+    false,
 };
 
 constexpr GliderBuildTable kBuild27290801 = {
@@ -320,6 +347,7 @@ constexpr GliderBuildTable kBuild27290801 = {
     0xE4u, 0x71C0u, 0x418u, 0xFC0u, 0x10A0u, 0x10C0u, 0x10F0u, 0x1160u, 0x1738u, 0x1800u, 0x1820u, 0x6E8Du,
     0x60u,
     0x120u, 0x148u,
+    false,
 };
 
 constexpr GliderBuildTable kBuild27267753 = {
@@ -339,6 +367,7 @@ constexpr GliderBuildTable kBuild27267753 = {
     0xE4u, 0x71C0u, 0x418u, 0xFC0u, 0x10A0u, 0x10C0u, 0x10F0u, 0x1160u, 0x1738u, 0x1800u, 0x1820u, 0x6E8Du,
     0x60u,
     0x118u, 0x140u,
+    false,
 };
 
 constexpr GliderBuildTable kBuild27184849 = {
@@ -358,6 +387,7 @@ constexpr GliderBuildTable kBuild27184849 = {
     0x68u, 0x6F80u, 0x418u, 0xDA0u, 0xE80u, 0xEA0u, 0xED0u, 0xF40u, 0x1518u, 0x15E0u, 0x1600u, 0x6C4Du,
     0x48u,
     0x118u, 0x140u,
+    false,
 };
 
 constexpr GliderBuildTable kBuild27140130 = {
@@ -377,6 +407,7 @@ constexpr GliderBuildTable kBuild27140130 = {
     0x68u, 0x6F60u, 0x418u, 0xD80u, 0xE60u, 0xE80u, 0xEB0u, 0xF20u, 0x14F8u, 0x15C0u, 0x15E0u, 0x6C2Du,
     0x0u,
     0x118u, 0x140u,
+    false,
 };
 
 const GliderBuildTable* g_build = &kBuild27184849;
@@ -757,9 +788,16 @@ void send_r10_net_packet(int32_t target_slot, int32_t exclude_slot, bool reliabl
                          const uint8_t* data, size_t len, void*) {
     if (!r10::is_aligned_user_ptr(g_active_net) || !data || len == 0u) return;
     auto* const* beg = *reinterpret_cast<uint8_t* const* const*>(g_active_net + g_build->off_net_peers_begin);
-    auto* const* end = *reinterpret_cast<uint8_t* const* const*>(g_active_net + g_build->off_net_peers_end);
-    if (!r10::is_aligned_user_ptr(beg) || !r10::is_aligned_user_ptr(end) || end <= beg) return;
-    const size_t n_peers = static_cast<size_t>(end - beg);
+    const uintptr_t second = *reinterpret_cast<const uintptr_t*>(g_active_net + g_build->off_net_peers_end);
+    if (!r10::is_aligned_user_ptr(beg)) return;
+    size_t n_peers = 0u;
+    if (g_build->vec_size_abi) {
+        n_peers = static_cast<size_t>(second);
+    } else {
+        auto* const* end = reinterpret_cast<uint8_t* const*>(second);
+        if (!r10::is_aligned_user_ptr(end) || end <= beg) return;
+        n_peers = static_cast<size_t>(end - beg);
+    }
     if (n_peers == 0u || n_peers > 64u) return;
 
     const uint8_t lane = reliable ? 0u : 1u;
@@ -790,6 +828,7 @@ r10_mp::AvatarLookupOffsets make_avatar_offsets() {
         g_build->off_world_first_walker,
         g_build->off_world_machines,
         g_build->walker_stride,
+        g_build->vec_size_abi,
     };
 }
 
@@ -944,7 +983,7 @@ r10::GliderInput read_native_walker_input(void* world, float ref_cam_yaw) {
     const uintptr_t beg = *reinterpret_cast<const uintptr_t*>(w + g_build->off_world_inputs);
     const uintptr_t end = *reinterpret_cast<const uintptr_t*>(w + g_build->off_world_inputs + 8u);
     const int32_t active_idx = *reinterpret_cast<const int32_t*>(w + g_build->off_world_active_machine);
-    return r10::read_walker_input(beg, end, active_idx, g_build->walker_input_stride, ref_cam_yaw, g_prev_native_jump);
+    return r10::read_walker_input(beg, end, active_idx, g_build->walker_input_stride, ref_cam_yaw, g_prev_native_jump, g_build->vec_size_abi);
 }
 
 void poll_gamepad_camera(float dt, bool invert_stick_y, float& out_dx_rad, float& out_dy_rad) {
@@ -1039,9 +1078,16 @@ uint32_t gather_active_gliding_avatars(
     const r10_mp::AvatarLookupOffsets off = make_avatar_offsets();
 
     const uintptr_t act_beg = *reinterpret_cast<const uintptr_t*>(wb + g_build->off_world_machine_active);
-    const uintptr_t act_end = *reinterpret_cast<const uintptr_t*>(wb + g_build->off_world_machine_active + 8u);
-    const size_t act_count = (r10::is_aligned_user_ptr(act_beg, 1u) && r10::is_aligned_user_ptr(act_end, 1u) && act_end > act_beg)
-        ? static_cast<size_t>(act_end - act_beg) : 0u;
+    const uintptr_t act_second = *reinterpret_cast<const uintptr_t*>(wb + g_build->off_world_machine_active + 8u);
+    size_t act_count = 0u;
+    if (r10::is_aligned_user_ptr(act_beg, 1u)) {
+        if (g_build->vec_size_abi) {
+            act_count = static_cast<size_t>(act_second);
+            if (act_count > 4096u) act_count = 0u;
+        } else if (r10::is_aligned_user_ptr(act_second, 1u) && act_second > act_beg) {
+            act_count = static_cast<size_t>(act_second - act_beg);
+        }
+    }
 
     uint32_t n = 0u;
     auto try_add = [&](int32_t slot, const r10::GliderState* gs, bool is_local) {
@@ -2003,7 +2049,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
     }
 
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27601761Sha)) {
+        g_build = &kBuild27601761;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
         g_build = &kBuild27489676;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
         g_build = &kBuild27427751;
@@ -2022,7 +2070,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         g_build = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping RIDGE 10");
+        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping RIDGE 10");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
@@ -2121,7 +2169,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_ui.same_line         = reinterpret_cast<decltype(g_ui.same_line)>(api->resolve_rva(0x176E9C0u + id));
     g_ui.font_size         = reinterpret_cast<decltype(g_ui.font_size)>(api->resolve_rva(0x17696B0u + id));
     g_ui.paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27489676 || g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
+        g_build == &kBuild27601761 || g_build == &kBuild27489676 || g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
         g_build == &kBuild27314317 || g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui.calc_text_size    = reinterpret_cast<decltype(g_ui.calc_text_size)>(api->resolve_rva(0x1765F80u + id));
     g_ui.get_win_drawlist  = reinterpret_cast<decltype(g_ui.get_win_drawlist)>(api->resolve_rva(0x1769650u + id));

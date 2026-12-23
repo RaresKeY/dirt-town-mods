@@ -83,16 +83,24 @@ struct DeployTrace {
 
 enum class DeployGate : uint8_t { Ineligible, TakeoffGrace, Cooldown, Clearance, Ready };
 
-inline GliderInput read_walker_input(uintptr_t begin, uintptr_t end, int32_t index, uint32_t stride,
-                                     float ref_cam_yaw, bool& previous_jump) {
+inline GliderInput read_walker_input(uintptr_t begin, uintptr_t end_or_count, int32_t index, uint32_t stride,
+                                     float ref_cam_yaw, bool& previous_jump, bool vec_size_abi = false) {
     constexpr uint32_t kActionTailSize = 0x0Cu;
     GliderInput out{};
     if (stride < kActionTailSize || stride % alignof(float) != 0 || !is_aligned_user_ptr(begin, alignof(float))
-        || !is_aligned_user_ptr(end, alignof(float)) || end <= begin || index < 0) {
+        || index < 0) {
         return out;
     }
-    const uintptr_t bytes = end - begin;
-    if (bytes % stride != 0 || static_cast<uintptr_t>(index) >= bytes / stride) return out;
+    uintptr_t count = 0u;
+    if (vec_size_abi) {
+        count = end_or_count;
+    } else {
+        if (!is_aligned_user_ptr(end_or_count, alignof(float)) || end_or_count <= begin) return out;
+        const uintptr_t bytes = end_or_count - begin;
+        if (bytes % stride != 0) return out;
+        count = bytes / stride;
+    }
+    if (static_cast<uintptr_t>(index) >= count) return out;
 
     // Staging expanded the fields before the trailing movement and action values.
     const auto* actions = reinterpret_cast<const uint8_t*>(

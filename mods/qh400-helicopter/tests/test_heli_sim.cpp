@@ -117,7 +117,23 @@ static void test_cab_tow_preview() {
             check(loops.end == end, "empty or invalid coil list untouched");
         });
     }
-    check(calls == 10, "stock pose preparation runs once per frame");
+    qh_pose::HandCoilLoops size_loops{0x1000, 3u, 4u};
+    for (bool cab : {false, true, true, false}) {
+        qh_pose::prepare_crew_pose(cab ? &size_loops : nullptr, true, [&] {
+            ++calls;
+            check(size_loops.end == (cab ? 0u : 3u), "vec_size_abi cab clears coil count to 0");
+            check(size_loops.begin == 0x1000 && size_loops.capacity == 4u, "vec_size_abi storage stays owned by game");
+        });
+        check(size_loops.end == 3u, "vec_size_abi restores coil count after pose");
+    }
+    for (uintptr_t sz : {0u, 5u}) {
+        size_loops.end = sz;
+        qh_pose::prepare_crew_pose(&size_loops, true, [&] {
+            ++calls;
+            check(size_loops.end == sz, "vec_size_abi invalid coil count untouched");
+        });
+    }
+    check(calls == 16, "stock pose preparation runs once per frame");
 }
 
 int main() {
@@ -1795,6 +1811,23 @@ int main() {
         check(qh_assets::safe_find_avatar_for_slot(&fw, off, -1).walker == nullptr &&
               qh_assets::safe_find_avatar_for_slot(&fw, off, 30).walker == nullptr,
               "Invalid player slots rejected cleanly");
+
+        // A2) vec_size_abi {data, size, cap} slot table lookup (build 27601761+)
+        qh_assets::AvatarLookupOffsets off_sz = off;
+        off_sz.vec_size_abi = true;
+        FakeWorld fw_sz = fw;
+        fw_sz.slot_end = reinterpret_cast<int32_t*>(slot_tbl.size());
+        for (int32_t p : {0, 4, 11, 15}) {
+            const auto m = qh_assets::safe_find_avatar_for_slot(&fw_sz, off_sz, p);
+            check(m.walker == nodes[static_cast<size_t>(p)].data() && m.machine_idx == static_cast<uint32_t>(6 + p),
+                  "vec_size_abi 16p lookup returns exact remote/local Walker* and machine_idx");
+        }
+        check(qh_assets::safe_find_avatar_for_slot(&fw_sz, off_sz, -1).walker == nullptr &&
+              qh_assets::safe_find_avatar_for_slot(&fw_sz, off_sz, 30).walker == nullptr,
+              "vec_size_abi invalid player slots rejected cleanly");
+        fw_sz.slot_end = reinterpret_cast<int32_t*>(0u);
+        check(qh_assets::safe_find_avatar_for_slot(&fw_sz, off_sz, 0).walker == nullptr,
+              "vec_size_abi empty slot_table rejected cleanly");
 
         // B) New default gamepad bindings, LB+ chords & TOML round-trip
         qh::HeliBindings gb{};

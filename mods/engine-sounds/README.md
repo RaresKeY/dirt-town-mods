@@ -1,6 +1,6 @@
 # Dirt Town Engine Sounds Mod (`engine-sounds`)
 
-Standalone `client_only` 48 kHz stereo 3D polyphonic stock-vehicle engine audio overhaul & clean-room WAV bank library for Dirt Town (Staging builds `27489676`, `27427751`, `27397682`, `27314317`, `27290801` and `27267753`, Public `27366926` and `27184849`, and Legacy `27140130`). Safe to run alone in vanilla or modded multiplayer lobbies without installing `vehicle-framework`. *(Custom Vehicle Framework vehicles such as S70 Skid-Steer, Baja Buggy, and STRATA TX240 now run 48 kHz engine synthesis natively inside `vehicle-framework` with zero dependency on this mod.)*
+Standalone `client_only` 48 kHz stereo 3D polyphonic stock-vehicle engine audio overhaul & clean-room WAV bank library for Dirt Town (Staging builds `27601761`, `27489676`, `27427751`, `27397682`, `27314317`, `27290801` and `27267753`, Public `27366926` and `27184849`, and Legacy `27140130`). Safe to run alone in vanilla or modded multiplayer lobbies without installing `vehicle-framework`. *(Custom Vehicle Framework vehicles such as S70 Skid-Steer, Baja Buggy, and STRATA TX240 now run 48 kHz engine synthesis natively inside `vehicle-framework` with zero dependency on this mod.)*
 
 **Direct Download (Latest Release ZIP):** <https://github.com/RaresKeY/dirt-town-mods/releases/latest>
 

@@ -1,7 +1,7 @@
 /* Dirt Town Quartz QH-400 Utility Helicopter — Standalone Runtime Plugin (qh400_heli.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590, Builds 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
+ * Targets Steam App 5275590, Builds 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  */
 
 #include "dt_avatar_tools.h"
@@ -108,6 +108,7 @@ namespace {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
@@ -221,6 +222,35 @@ struct Qh400BuildTable {
     uint32_t mesh_draw_cab_shadow_site;
     uint32_t mesh_draw_target;
     uint32_t off_vtable_get_seat_pose;
+    bool vec_size_abi;
+};
+
+constexpr Qh400BuildTable kBuild27601761 = {
+    0xC417B4u, 0xCA8C20u, 0xCAA890u, true, 0x4BA3F0u, 0x5EF910u, 0x7E0120u, 0xB27680u, 0x14u, 0x1CA2330u,
+    0x67360, 0x1ADB60u, 0x67D80, 0x12C3500u, 0x13470C0u, 0x12FE2B0u, 0x12C36B0u,
+    0x952F17u, 0x9237E0u, 0xC61948u, 0xC4A070u,
+    {0x9222DEu, 0x954066u, 0x99FD6Eu, 0x9B8310u}, 0x1809D30u,
+    0x51E2AEu, 0x51ADC0u, 0x1062440u, 0x5548u,
+    0x11443F2u, 0xD5E860u, 0x11443FAu, 0xD60870u, 0x1144D9Fu, 0xE37B30u, 0x11445F6u, 0xCD7820u,
+    0xCD799Bu, 0x5F0CCFu, 0x5F2606u, 0x5EF910u, 0xCD79EDu,
+    0x12373BEu, 0x1227730u, 0x1227C76u, 0x1227D52u, 0x12280E9u,
+    0x1242AAEu, 0x130C350u, 0x122DF97u, 0x12C4220u,
+    0x1237AD0u, 0x21FE0u,
+    0x4260u, 0x10D10u, 0x134E0u, 0x135B0u, 0x139ACu, 0x139B0u, 0x139C0u, 0x13BC8u, 0x13A74u, 0x13A78u, 0x7260u,
+    0x1060u, 0x1140u, 0x1200u, 0x68u,
+    0xF738u, 0xF6B0u, 0x5E0u, 0xB8u, 0x1C0u, 0x420u,
+    0x4B43B0u, 0x4B6010u, 0x4B6080u, 0x4BC7F0u, 0x4C1D90u, 0x4BE2C0u,
+    0x16FCEA0u, 0x1A74B90u, 0x1A4AA90u,
+    0x1E448B0u, 0x1E447E0u, 0x1E43D10u,
+    0x1C73EA0u, 0x1C73DC0u,
+    0xDCB33Du, 0xDC5190u,
+    0xDA9F20u, 4u, {0xDB9EDEu, 0xDBA05Fu, 0xDBA14Du, 0xDBB48Eu},
+    0xDB64D0u, {0xDB701Cu, 0xDB74BCu, 0xDB76C9u, 0xDB76DFu, 0xDC9B76u, 0xDDC6C3u, 0xDDC6DAu, 0xDDDEF3u, 0xDE547Bu, 0xDE54F2u},
+    0x1C918C0u, 0x1CA2390u, 0x17D8u,
+    0x4BA7C0u, 0x1687460u,
+    0xC6392Eu, 0xC63D5Bu, 0xC39810u,
+    0x160u,
+    true,
 };
 
 constexpr Qh400BuildTable kBuild27489676 = {
@@ -248,6 +278,7 @@ constexpr Qh400BuildTable kBuild27489676 = {
     0x48A8C0u, 0x1759F60u,
     0xCE5D97u, 0xCE634Du, 0xCB9810u,
     0x158u,
+    false,
 };
 
 constexpr Qh400BuildTable kBuild27427751 = {
@@ -275,6 +306,7 @@ constexpr Qh400BuildTable kBuild27427751 = {
     0x480500u, 0x1743BA0u,
     0xCDBA23u, 0xCDBCD6u, 0xCAF150u,
     0x158u,
+    false,
 };
 
 constexpr Qh400BuildTable kBuild27397682 = {
@@ -302,6 +334,7 @@ constexpr Qh400BuildTable kBuild27397682 = {
     0x474960u, 0x17222A0u,
     0xCCC0E3u, 0xCCC396u, 0xC9F810u,
     0x158u,
+    false,
 };
 
 constexpr Qh400BuildTable kBuild27366926 = {
@@ -329,6 +362,7 @@ constexpr Qh400BuildTable kBuild27366926 = {
     0x43D3E0u, 0x1680F60u,
     0xC638ACu, 0xC63F4Du, 0xC373A0u,
     0x148u,
+    false,
 };
 
 constexpr Qh400BuildTable kBuild27314317 = {
@@ -356,6 +390,7 @@ constexpr Qh400BuildTable kBuild27314317 = {
     0x403C20u, 0x1619D20u,
     0xC07D6Cu, 0xC0840Du, 0xBDB860u,
     0x128u,
+    false,
 };
 
 constexpr Qh400BuildTable kBuild27290801 = {
@@ -383,6 +418,7 @@ constexpr Qh400BuildTable kBuild27290801 = {
     0x3F5120u, 0x160B420u,
     0xBEFF2Cu, 0xBF05CDu, 0xBC3A20u,
     0x120u,
+    false,
 };
 
 constexpr Qh400BuildTable kBuild27267753 = {
@@ -410,6 +446,7 @@ constexpr Qh400BuildTable kBuild27267753 = {
     0x3BDE20u, 0x15CBEA0u,
     0xBB5F6Cu, 0xBB660Du, 0xB89AA0u,
     0x118u,
+    false,
 };
 
 constexpr Qh400BuildTable kBuild27184849 = {
@@ -437,6 +474,7 @@ constexpr Qh400BuildTable kBuild27184849 = {
     0x3005C0u, 0x1692B20u,
     0xC2A0EBu, 0xC2F30Fu, 0xC02D70u,
     0x118u,
+    false,
 };
 
 constexpr Qh400BuildTable kBuild27140130 = {
@@ -464,6 +502,7 @@ constexpr Qh400BuildTable kBuild27140130 = {
     0x2E3040u, 0x161F7E0u,
     0xBE376Au, 0xBE7819u, 0xBBD230u,
     0x118u,
+    false,
 };
 
 const Qh400BuildTable* g_build = &kBuild27184849;
@@ -1007,7 +1046,14 @@ uint32_t compute_world_site_hash(void* world) {
     if (g_build->off_world_site_dir == 0u) return qh_pool::kDefaultSiteHash;
     const auto* w = static_cast<const uint8_t*>(world);
     const char* name_ptr = *reinterpret_cast<const char* const*>(w + g_build->off_world_site_dir);
-    const size_t name_len = *reinterpret_cast<const size_t*>(w + g_build->off_world_site_dir + 8u);
+    size_t name_len = 0u;
+    if (g_build->vec_size_abi) {
+        if (name_ptr) {
+            while (name_len < 4096u && name_ptr[name_len] != '\0') ++name_len;
+        }
+    } else {
+        name_len = *reinterpret_cast<const size_t*>(w + g_build->off_world_site_dir + 8u);
+    }
     const uint64_t site_uid = g_world_compute_site_sig ? g_world_compute_site_sig(world) : 0ull;
     return qh_pool::hash_site_identity(name_ptr, name_len, site_uid);
 }
@@ -1805,11 +1851,18 @@ uint32_t collect_seated_pose_crew(void* world, SeatedPoseBinding* out_list, uint
 
     const auto* wbytes = static_cast<const uint8_t*>(world);
     auto* const m_begin = *reinterpret_cast<void* const* const*>(wbytes + g_build->off_world_machines);
-    auto* const m_end = *reinterpret_cast<void* const* const*>(wbytes + g_build->off_world_machines + 8u);
-    if (!qh_assets::is_aligned_user_ptr(m_begin, 8u) || !qh_assets::is_aligned_user_ptr(m_end, 8u) || m_end <= m_begin) {
+    const uintptr_t m_second = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines + 8u);
+    if (!qh_assets::is_aligned_user_ptr(m_begin, 8u)) {
         return 0u;
     }
-    const size_t machine_count = static_cast<size_t>(m_end - m_begin);
+    size_t machine_count = 0u;
+    if (g_build->vec_size_abi) {
+        machine_count = static_cast<size_t>(m_second);
+    } else {
+        auto* const m_end = reinterpret_cast<void* const*>(m_second);
+        if (!qh_assets::is_aligned_user_ptr(m_end, 8u) || m_end <= m_begin) return 0u;
+        machine_count = static_cast<size_t>(m_end - m_begin);
+    }
     if (machine_count == 0u || machine_count > 4096u) return 0u;
 
     const int32_t local_slot = read_local_player_slot(world);
@@ -1819,6 +1872,7 @@ uint32_t collect_seated_pose_crew(void* world, SeatedPoseBinding* out_list, uint
         g_build->off_world_first_walker,
         g_build->off_world_local_slot,
         g_build->walker_stride,
+        g_build->vec_size_abi,
     };
 
     uint32_t count = 0u;
@@ -1962,14 +2016,14 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
     auto prepare = [&] {
         if (g_trace_cab) {
             static int previous = -1;
-            const int state = !cab_loops ? 0 : cab_loops->drawable() ? 2 : 1;
+            const int state = !cab_loops ? 0 : cab_loops->drawable(g_build->vec_size_abi) ? 2 : 1;
             if (state != previous) {
                 previous = state;
                 host_log(DT_LOG_INFO, state == 2 ? "Cab pose: local hand coil hidden" :
                          state == 1 ? "Cab pose: no local hand coil" : "Pose outside local cab");
             }
         }
-        if (orig) qh_pose::prepare_crew_pose(cab_loops, [&] { orig(world); });
+        if (orig) qh_pose::prepare_crew_pose(cab_loops, g_build->vec_size_abi, [&] { orig(world); });
     };
     if (crew_n == 0u) {
         prepare();
@@ -1977,12 +2031,19 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
     }
 
     auto* active_beg = *reinterpret_cast<uint8_t**>(wbytes + g_build->off_world_machine_active);
-    auto* active_end = *reinterpret_cast<uint8_t**>(wbytes + g_build->off_world_machine_active + 8u);
-    const size_t active_cnt = (qh_assets::is_canonical_user_ptr(active_beg)
-                               && qh_assets::is_canonical_user_ptr(active_end)
-                               && active_end > active_beg)
-        ? static_cast<size_t>(active_end - active_beg)
-        : 0u;
+    const uintptr_t active_second = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machine_active + 8u);
+    size_t active_cnt = 0u;
+    if (qh_assets::is_canonical_user_ptr(active_beg)) {
+        if (g_build->vec_size_abi) {
+            active_cnt = static_cast<size_t>(active_second);
+            if (active_cnt > 4096u) active_cnt = 0u;
+        } else {
+            auto* active_end = reinterpret_cast<uint8_t*>(active_second);
+            if (qh_assets::is_canonical_user_ptr(active_end) && active_end > active_beg) {
+                active_cnt = static_cast<size_t>(active_end - active_beg);
+            }
+        }
+    }
 
     int32_t* mode_ptr = reinterpret_cast<int32_t*>(wbytes + g_build->off_world_control_mode);
     int32_t* fp_ptr = reinterpret_cast<int32_t*>(wbytes + g_build->off_world_fp_machine);
@@ -2504,6 +2565,30 @@ void copy_pick_candidate(DtPickCandidate& dst, const DtPickCandidate& src) {
 
 bool vec_push_back_cand(DtRawVec<DtPickCandidate>* vec, const DtPickCandidate& cand) {
     if (!vec) return false;
+    if (g_build && g_build->vec_size_abi) {
+        size_t old_count = reinterpret_cast<uintptr_t>(vec->end);
+        size_t old_cap = reinterpret_cast<uintptr_t>(vec->cap);
+        if (old_count < old_cap && vec->begin) {
+            copy_pick_candidate(vec->begin[old_count], cand);
+            vec->end = reinterpret_cast<DtPickCandidate*>(old_count + 1u);
+            return true;
+        }
+        if (!g_exe_aligned_alloc || !g_exe_aligned_free) return false;
+        size_t new_cap = old_count > 0 ? old_count * 2u : 8u;
+        auto* new_buf = static_cast<DtPickCandidate*>(g_exe_aligned_alloc(new_cap * sizeof(DtPickCandidate), 32u));
+        if (!new_buf) return false;
+        for (size_t i = 0; i < old_count; ++i) {
+            copy_pick_candidate(new_buf[i], vec->begin[i]);
+        }
+        copy_pick_candidate(new_buf[old_count], cand);
+        if (vec->begin) {
+            g_exe_aligned_free(vec->begin, old_cap * sizeof(DtPickCandidate), 32u);
+        }
+        vec->begin = new_buf;
+        vec->end = reinterpret_cast<DtPickCandidate*>(old_count + 1u);
+        vec->cap = reinterpret_cast<DtPickCandidate*>(new_cap);
+        return true;
+    }
     if (vec->end < vec->cap) {
         copy_pick_candidate(*vec->end, cand);
         ++vec->end;
@@ -2737,36 +2822,46 @@ void apply_sling_load_physics_all(void* world, float /*dt*/) {
     const auto* solver = static_cast<const uint8_t*>(g_phys_get_chain_solver(physics));
     if (!solver) return;
 
+    const bool size_abi = g_build->vec_size_abi;
     const auto* chains = reinterpret_cast<const DtRawVec<const uint8_t>*>(
         static_cast<const uint8_t*>(world) + g_build->off_world_chains);
-    if (!chains->begin || chains->end <= chains->begin) return;
+    const size_t chain_stride = g_build->world_chain_stride;
+    const size_t chain_count = (!chains->begin) ? 0u
+        : size_abi ? reinterpret_cast<uintptr_t>(chains->end)
+        : (chains->end > chains->begin ? static_cast<size_t>(chains->end - chains->begin) / chain_stride : 0u);
+    if (chain_count == 0u) return;
 
     const uint8_t* entries_begin = *reinterpret_cast<const uint8_t* const*>(solver + g_build->off_chain_solver_entries);
-    const uint8_t* entries_end = *reinterpret_cast<const uint8_t* const*>(solver + g_build->off_chain_solver_entries + 8u);
-    if (!entries_begin || entries_end <= entries_begin) return;
-
+    const uintptr_t entries_second = *reinterpret_cast<const uintptr_t*>(solver + g_build->off_chain_solver_entries + 8u);
     const size_t entry_stride = g_build->chain_solver_entry_stride;
-    const size_t num_entries = static_cast<size_t>(entries_end - entries_begin) / entry_stride;
-    const size_t chain_stride = g_build->world_chain_stride;
+    const size_t num_entries = (!entries_begin) ? 0u
+        : size_abi ? static_cast<size_t>(entries_second)
+        : (entries_second > reinterpret_cast<uintptr_t>(entries_begin)
+            ? static_cast<size_t>(entries_second - reinterpret_cast<uintptr_t>(entries_begin)) / entry_stride : 0u);
+    if (num_entries == 0u) return;
 
-    for (const uint8_t* ln = chains->begin; ln + chain_stride <= chains->end; ln += chain_stride) {
+    for (size_t ci = 0u; ci < chain_count; ++ci) {
+        const uint8_t* ln = chains->begin + ci * chain_stride;
         int32_t solver_id = *reinterpret_cast<const int32_t*>(ln + 0xCC);
         if (solver_id < 0 || static_cast<size_t>(solver_id) >= num_entries) continue;
 
         const uint8_t* se = entries_begin + static_cast<size_t>(solver_id) * entry_stride;
         float rest_len = *reinterpret_cast<const float*>(se + 0x04);
         const auto* seg_begin = *reinterpret_cast<const double* const*>(se + g_build->off_chain_entry_seg_lens);
-        const auto* seg_end = *reinterpret_cast<const double* const*>(se + g_build->off_chain_entry_seg_lens + 8u);
+        const uintptr_t seg_second = *reinterpret_cast<const uintptr_t*>(se + g_build->off_chain_entry_seg_lens + 8u);
+        const size_t seg_count = (!seg_begin) ? 0u
+            : size_abi ? static_cast<size_t>(seg_second)
+            : (seg_second > reinterpret_cast<uintptr_t>(seg_begin)
+                ? static_cast<size_t>(seg_second - reinterpret_cast<uintptr_t>(seg_begin)) / sizeof(double) : 0u);
         double cur_len = 0.0;
-        if (seg_begin && seg_end > seg_begin) {
-            for (const double* p = seg_begin; p < seg_end; ++p) cur_len += *p;
-        }
+        for (size_t si = 0u; si < seg_count; ++si) cur_len += seg_begin[si];
         float stretch = static_cast<float>(cur_len - static_cast<double>(rest_len));
         if (stretch <= 0.002f) continue;
 
         const auto* nodes = reinterpret_cast<const DtRawVec<const uint8_t>*>(se + 0x100);
-        if (!nodes->begin || nodes->end <= nodes->begin + 0x40u) continue;
-        size_t node_count = static_cast<size_t>(nodes->end - nodes->begin) / 0x40u;
+        const size_t node_count = (!nodes->begin) ? 0u
+            : size_abi ? reinterpret_cast<uintptr_t>(nodes->end)
+            : (nodes->end > nodes->begin ? static_cast<size_t>(nodes->end - nodes->begin) / 0x40u : 0u);
         if (node_count < 2u) continue;
 
         for (int e = 0; e < 2; ++e) {
@@ -3686,7 +3781,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || !DT_HOST_HAS_FIELD(api, find_rdata_string_xref))
         return DT_MOD_ERR_INVALID_ARG;
 
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27601761Sha)) {
+        g_build = &kBuild27601761;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
         g_build = &kBuild27489676;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
         g_build = &kBuild27427751;
@@ -3705,7 +3802,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         g_build = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping QH-400");
+        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping QH-400");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
@@ -3834,7 +3931,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_ui.pop_id              = reinterpret_cast<decltype(g_ui.pop_id)>(api->resolve_rva(0x1799CB0u + id));
     g_ui.dummy               = reinterpret_cast<decltype(g_ui.dummy)>(api->resolve_rva(0x17FED90u + id));
     g_ui.paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27489676 || g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
+        g_build == &kBuild27601761 || g_build == &kBuild27489676 || g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
         g_build == &kBuild27314317 || g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui.header              = reinterpret_cast<decltype(g_ui.header)>(api->resolve_rva(g_build->ui_header));
     g_ui.checkbox            = reinterpret_cast<decltype(g_ui.checkbox)>(api->resolve_rva(0x180F220u + id));
