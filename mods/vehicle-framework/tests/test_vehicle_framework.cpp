@@ -7069,6 +7069,104 @@ int main() {
         std::printf("[PASS] 27601761 raw C-string World::site_dir hashing & legacy parity\n");
     }
 
+    // 47. Dead-world teardown (destroy_live_jolt=false) must NOT call ext_despawn on external plugins (QH-400 UAF guard),
+    //     and SP/Host sidecar reload must deliver saved ext_saved_flags on the first local_auth ext_sync!
+    {
+        struct ExtSidecarSpy {
+            int spawn_calls = 0;
+            int despawn_calls = 0;
+            int sync_calls = 0;
+            float first_sync_ext_load = -1.0f;
+            uint8_t live_flags = 0x05u; // doors_open (1) | wipers_on (4)
+        };
+        ExtSidecarSpy spy{};
+        auto w = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+        w->init_defaults();
+        w->local_player_slot = 0;
+        DtVfExternalRegistration reg{};
+        reg.struct_size = sizeof(reg);
+        reg.blueprint_id = "qh400_helicopter";
+        reg.display_name = "Quartz QH-400 Utility Helicopter";
+        reg.category = DT_VF_CAT_AVIATION;
+        reg.starts_unlocked = 1u;
+        reg.seat_count = 2u;
+        reg.paint_area_count = 5u;
+        reg.hook_count = 5u;
+        reg.user_data = &spy;
+        reg.on_spawn = +[](uint32_t, const double[3], float, void* ud) -> uint8_t {
+            ++static_cast<ExtSidecarSpy*>(ud)->spawn_calls;
+            return 1u;
+        };
+        reg.on_despawn = +[](uint32_t, void* ud) {
+            ++static_cast<ExtSidecarSpy*>(ud)->despawn_calls;
+        };
+        reg.on_sync = +[](uint32_t, DtVfExternalSimState* io, void* ud) {
+            auto* s = static_cast<ExtSidecarSpy*>(ud);
+            if (s->sync_calls == 0) s->first_sync_ext_load = io->external_load;
+            ++s->sync_calls;
+            io->external_load = 2.0f + static_cast<float>(s->live_flags);
+            io->spawned = 1u;
+        };
+        assert(w->register_external(reg));
+
+        MockTerrain flat{};
+        flat.base_y = 10.0f;
+        const uint32_t uid = w->spawn_vehicle(0, "qh400_helicopter", {12.0, 10.5, -4.0}, 0.5f, false, false);
+        assert(uid != 0u && spy.spawn_calls == 1);
+        w->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        const int32_t slot = w->find_vehicle_slot_by_uid(uid);
+        assert(slot >= 0 && w->vehicles[slot].ext_state_valid == 1u && w->vehicles[slot].ext_saved_flags == 0x05u);
+
+        // Export VFSV v3 snapshot, then tear down as a dead world (Main Menu / GPU device teardown)
+        auto snap = std::make_unique<dt_vf::VfSaveSnapshot>();
+        w->export_save_snapshot(0xCAFEBABEu, *snap);
+        std::vector<uint8_t> raw(dt_vf::kVfSaveIoBufCap, 0u);
+        const size_t nbytes = dt_vf::serialize_vf_save(*snap, raw.data(), raw.size());
+        assert(nbytes > sizeof(dt_vf::VfSaveHeader));
+
+        w->on_player_disconnected_or_reset(-1, /*destroy_live_jolt=*/false);
+        assert(spy.despawn_calls == 0); // Dead-world reset MUST NOT call ext_despawn!
+        assert(w->count_active_vehicles() == 0u);
+
+        // Reload sidecar on SP/Host (local_auth == true): first ext_sync MUST receive saved flags (2.0 + 5.0)!
+        auto snap2 = std::make_unique<dt_vf::VfSaveSnapshot>();
+        assert(dt_vf::deserialize_vf_save(raw.data(), nbytes, 0xCAFEBABEu, *snap2));
+        spy.sync_calls = 0;
+        spy.first_sync_ext_load = -1.0f;
+        assert(w->import_save_snapshot(*snap2, mock_terrain_fn, &flat) == 1u);
+        w->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        assert(spy.sync_calls == 1);
+        assert(std::fabs(spy.first_sync_ext_load - 7.0f) < 1e-4f);
+
+        // Live-world reset (destroy_live_jolt=true) MUST still invoke ext_despawn cleanly.
+        w->on_player_disconnected_or_reset(-1, /*destroy_live_jolt=*/true);
+        assert(spy.despawn_calls == 1);
+        std::printf("[PASS] External plugin dead-world ext_despawn guard & SP/Host VFSV v3 ext_saved_flags restore\n");
+    }
+
+    // 48. Decode every shipped vehicle pack media/card.png (TX240, S70, Baja, QH-400) via freestanding vf_png.h
+    {
+        dt_vf::PngDecoderScratch scratch{};
+        for (const char* rel : {
+            "../tx240-trencher/media/card.png",
+            "../s70-skidsteer/media/card.png",
+            "../baja-buggy/media/card.png",
+            "../qh400-helicopter/media/card.png",
+        }) {
+            const std::string p = resolve_vf_test_path(rel);
+            std::ifstream f(p, std::ios::binary);
+            assert(f.is_open());
+            const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), {});
+            dt_vf::PngImageInfo info{};
+            assert(dt_vf::parse_png_header(bytes.data(), bytes.size(), info));
+            assert(info.width == 480u && info.height == 200u);
+            std::vector<uint8_t> rgba(dt_vf::png_decode_required_bytes(info), 0u);
+            assert(dt_vf::decode_png_rgba8(bytes.data(), bytes.size(), rgba.data(), rgba.size(), scratch, info));
+            assert(rgba[3] == 255u && rgba[(480u * 200u - 1u) * 4u + 3u] == 255u);
+        }
+        std::printf("[PASS] All 4 Forward Station media/card.png thumbnails decode cleanly under ASan/UBSan\n");
+    }
+
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");
     return 0;
 }

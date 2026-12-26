@@ -83,12 +83,28 @@ static void check(const VehicleFrameworkBuildTable& build, TerrainLayout layout)
     g_active_world = nullptr;
 }
 
-static void check_station(const VehicleFrameworkBuildTable& build, uint32_t shop, uint32_t paint) {
-    uint8_t state[0xD9]{};
+static void check_station(const VehicleFrameworkBuildTable& build, uint32_t shop, uint32_t paint,
+                          bool has_on_site = false) {
+    uint8_t state[0x291]{};
     state[paint == 0xD8 ? 0xD0 : 0xD8] = 1; // Poison the other layout.
     assert(station_section(build, state) == StationSection::Vehicles);
     state[4] = 1;
     assert(station_section(build, state) == StationSection::OwnedAttachments);
+    if (has_on_site) {
+        state[0x290] = 1;
+        state[4] = 0;
+        assert(station_section(build, state) == StationSection::None);
+        state[4] = 1;
+        assert(station_section(build, state) == StationSection::None);
+        state[paint] = 1;
+        assert(station_section(build, state) == StationSection::Paint);
+        state[paint] = 0;
+        state[0x290] = 0;
+    } else {
+        state[0x290] = 1; // Earlier builds have no ON SITE flag at +0x290.
+        assert(station_section(build, state) == StationSection::OwnedAttachments);
+        state[0x290] = 0;
+    }
     state[4] = 2;
     assert(station_section(build, state) == StationSection::None);
     state[shop] = 1;
@@ -248,6 +264,88 @@ static void check_27601761_size_abi() {
     assert(sid == 2u);
 }
 
+static uint32_t g_jolt_order_log[8]{};
+static uint32_t g_jolt_order_n = 0u;
+static void* g_expected_jolt_phys = nullptr;
+static void WIN_ABI mock_jolt_set_active_order(void* phys, uint32_t body_id, uint8_t active) {
+    assert(phys == g_expected_jolt_phys);
+    assert(g_jolt_order_n < 8u);
+    g_jolt_order_log[g_jolt_order_n++] = (active ? 0x2000u : 0x1000u) | (body_id & 0x0FFFu);
+}
+static void WIN_ABI mock_phys_destroy_order(void* phys, uint32_t body_id) {
+    assert(phys == g_expected_jolt_phys);
+    assert(g_jolt_order_n < 8u);
+    g_jolt_order_log[g_jolt_order_n++] = 0x3000u | (body_id & 0x0FFFu);
+}
+
+static uint32_t g_saved_sidecar_calls = 0u;
+static uint32_t g_saved_sidecar_vehicles = 0u;
+static const StockPath kMockProfileDir{"/tmp/dt_vf_test", 15u};
+static const StockPath* WIN_ABI mock_settings_dir() { return &kMockProfileDir; }
+static bool WIN_ABI mock_sdl_save_file(const char*, const void* data, size_t size) {
+    ++g_saved_sidecar_calls;
+    dt_vf::VfSaveSnapshot snap{};
+    if (dt_vf::deserialize_vf_save(static_cast<const uint8_t*>(data), size, 0x12345678u, snap)) {
+        g_saved_sidecar_vehicles = snap.vehicle_count;
+    }
+    return true;
+}
+static bool WIN_ABI mock_sdl_rename_path(const char*, const char*) { return true; }
+static SdlSaveFileFn g_mock_save_slot = &mock_sdl_save_file;
+static SdlRenamePathFn g_mock_rename_slot = &mock_sdl_rename_path;
+
+static void check_jolt_destroy_and_clear_hold_pairs() {
+    alignas(16) uint8_t world[0x6000]{}, impl[0x40]{};
+    void* phys = world + kBuild27601761.off_world_physics;
+    *reinterpret_cast<void**>(static_cast<uint8_t*>(phys) + 0x28u) = impl;
+    *reinterpret_cast<void**>(impl + 0x38u) = impl;
+
+    // 1) destroy_live_jolt_body must deactivate (broadphase remove) BEFORE Physics::destroyBody.
+    g_expected_jolt_phys = phys;
+    g_jolt_order_n = 0u;
+    g_jolt_set_active = &mock_jolt_set_active_order;
+    g_phys_destroy_body = &mock_phys_destroy_order;
+    destroy_live_jolt_body(phys, 0x42u);
+    destroy_live_jolt_body(phys, 0xFFFFFFFFu);
+    assert(g_jolt_order_n == 2u);
+    assert(g_jolt_order_log[0] == 0x1042u);
+    assert(g_jolt_order_log[1] == 0x3042u);
+
+    // 2) hook_clear_hold_pairs(world, -1) must save sidecar BEFORE wiping vehicles, clear
+    //    g_active_site_hash so Main Menu never writes an empty sidecar, and restore avatar Jolt.
+    g_build = &kBuild27601761;
+    g_vf.init_defaults();
+    g_vf.local_player_slot = 0;
+    g_active_world = world;
+    g_active_site_hash = 0x12345678u;
+    g_settings_dir = &mock_settings_dir;
+    g_sdl_save_file_slot = &g_mock_save_slot;
+    g_sdl_rename_path_slot = &g_mock_rename_slot;
+    g_saved_sidecar_calls = 0u;
+    g_saved_sidecar_vehicles = 0u;
+    const uint32_t uid = g_vf.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 2.0, 0.0}, 0.0f);
+    assert(uid != 0u && g_vf.count_active_vehicles() == 1u);
+    g_local_driving_vf_builtin = true;
+    g_local_avatar_jolt_id = 0x77u;
+    g_jolt_order_n = 0u;
+
+    hook_clear_hold_pairs<0>(world, -1);
+    assert(g_saved_sidecar_calls == 1u);
+    assert(g_saved_sidecar_vehicles == 1u);
+    assert(g_active_site_hash == 0u);
+    assert(!g_local_driving_vf_builtin);
+    assert(g_vf.count_active_vehicles() == 0u);
+    assert(g_jolt_order_n == 1u && g_jolt_order_log[0] == 0x2077u);
+
+    // Clear g_active_world like Main Menu teardown; g_active_site_hash == 0 prevents empty overwrite.
+    g_active_world = nullptr;
+    g_jolt_set_active = nullptr;
+    g_phys_destroy_body = nullptr;
+    g_settings_dir = nullptr;
+    g_sdl_save_file_slot = nullptr;
+    g_sdl_rename_path_slot = nullptr;
+}
+
 int main() {
     assert(select_vehicle_build(nullptr) == nullptr);
     assert(select_vehicle_build("unknown") == nullptr);
@@ -261,12 +359,13 @@ int main() {
     assert(select_vehicle_build(kBuild27267753Sha) == &kBuild27267753);
     assert(select_vehicle_build(kBuild27184849Sha) == &kBuild27184849);
     assert(select_vehicle_build(kBuild27140130Sha) == &kBuild27140130);
-    check_station(kBuild27601761, 0x88, 0xD8);
+    check_station(kBuild27601761, 0x88, 0xD8, true);
     check_station(kBuild27489676, 0x88, 0xD8);
     check_station(kBuild27427751, 0x88, 0xD8);
     check_station(kBuild27397682, 0x88, 0xD8);
     check_station(kBuild27366926, 0x80, 0xD0);
     check_station(kBuild27314317, 0x80, 0xD0);
+    check_jolt_destroy_and_clear_hold_pairs();
 
     check_chain(kBuild27601761, 0x4260, 0xF6B0, 0x5E0);
     check_chain(kBuild27489676, 0x4AB0, 0x10CB0, 0x5E0);

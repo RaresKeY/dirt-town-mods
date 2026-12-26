@@ -2278,6 +2278,71 @@ int main() {
               "Legacy pointer-end ABI does not pass vec_size_abi bounds check");
     }
 
+    // I) 27601761 vec_size_abi safe_find_local_avatar lookup (prevents broken F-boarding on 27601761)
+    {
+        constexpr size_t kStride = 0x100u;
+        alignas(16) uint8_t world[0x120]{};
+        alignas(16) uint8_t dq[0x50]{};
+        alignas(16) uint8_t walker_chunk[4 * kStride]{};
+        void* map_nodes[1] = {walker_chunk};
+        int32_t slots[4] = {-1, -1, 0, 1};
+
+        auto wr_u64 = [](uint8_t* base, uint32_t off, uintptr_t v) { std::memcpy(base + off, &v, sizeof(v)); };
+        auto wr_i32 = [](uint8_t* base, uint32_t off, int32_t v) { std::memcpy(base + off, &v, sizeof(v)); };
+        // Populate libstdc++ std::deque<Walker> (2 elements in 1 chunk)
+        wr_u64(dq, 0x00u, reinterpret_cast<uintptr_t>(map_nodes));
+        wr_u64(dq, 0x08u, 1u);
+        wr_u64(dq, 0x10u, reinterpret_cast<uintptr_t>(walker_chunk));
+        wr_u64(dq, 0x18u, reinterpret_cast<uintptr_t>(walker_chunk));
+        wr_u64(dq, 0x20u, reinterpret_cast<uintptr_t>(walker_chunk + 4 * kStride));
+        wr_u64(dq, 0x28u, reinterpret_cast<uintptr_t>(map_nodes));
+        wr_u64(dq, 0x30u, reinterpret_cast<uintptr_t>(walker_chunk + 2 * kStride));
+        wr_u64(dq, 0x38u, reinterpret_cast<uintptr_t>(walker_chunk));
+        wr_u64(dq, 0x40u, reinterpret_cast<uintptr_t>(walker_chunk + 4 * kStride));
+        wr_u64(dq, 0x48u, reinterpret_cast<uintptr_t>(map_nodes));
+
+        // Wire World with 27601761 {data, size, cap} slot_table
+        constexpr uint32_t kOffPool = 0x10u, kOffSlots = 0x20u, kOffFirst = 0x38u, kOffLocal = 0x40u;
+        wr_u64(world, kOffPool, reinterpret_cast<uintptr_t>(dq));
+        wr_u64(world, kOffSlots, reinterpret_cast<uintptr_t>(slots));
+        wr_u64(world, kOffSlots + 8u, 4u); // size == 4 (NOT end pointer!)
+        wr_u64(world, kOffFirst, 2u);
+        wr_i32(world, kOffLocal, 0);
+
+        const qh_assets::AvatarLookupOffsets off_v2{kOffPool, kOffSlots, kOffFirst, kOffLocal, kStride, true};
+        const qh_assets::AvatarLookupOffsets off_legacy{kOffPool, kOffSlots, kOffFirst, kOffLocal, kStride, false};
+        check(qh_assets::safe_find_local_avatar(world, off_v2) == walker_chunk,
+              "27601761 vec_size_abi safe_find_local_avatar resolves local slot 0 walker");
+        check(qh_assets::safe_find_local_avatar(world, off_legacy) == nullptr,
+              "Omitting vec_size_abi fails lookup on 27601761 {data, size, cap} slot_table");
+
+        wr_i32(world, kOffLocal, 1);
+        check(qh_assets::safe_find_local_avatar(world, off_v2) == walker_chunk + kStride,
+              "27601761 vec_size_abi safe_find_local_avatar resolves co-op slot 1 walker");
+    }
+
+    // J) QH-400 VF sidecar restore adopts saved flags & snaps render pose on first local_auth sync
+    {
+        qh_pool::HeliPool pool{};
+        pool.reset_all(qh::ControlLayout::DualHand);
+        const double sp[3] = {4.0, 10.0, -8.0};
+        check(pool.on_vf_spawn(0x1001u, sp, 0.25f, qh::ControlLayout::DualHand, flat_terrain, nullptr) == 1u,
+              "QH-400 pool spawns via VF sidecar restore");
+        DtVfExternalSimState st{};
+        st.pos[0] = 4.0; st.pos[1] = 24.0; st.pos[2] = -8.0;
+        const qh::Mat3 b = qh::Mat3::rot_y(0.25f);
+        qh_pool::basis_to_vf_row_major(b, st.basis);
+        st.external_load = 2.0f + 7.0f; // doors_open | landing_lights | wipers_on
+        st.spawned = 1u;
+        st.is_remote_proxy = 0u;
+        pool.on_vf_sync(0x1001u, &st, qh::ControlLayout::DualHand);
+        const auto& h = pool.slots[0].heli;
+        check(h.doors_open && h.door_frac > 0.99f && h.landing_lights && h.wipers_on && !h.crashed,
+              "QH-400 restores doors/lights/wipers on first local_auth VF sync");
+        check(std::fabs(h.pos.y - 24.0) < 1e-4 && std::fabs(h.prev_pos.y - 24.0) < 1e-4,
+              "QH-400 adopts elevated height and snaps prev_pos on first VF restore sync");
+    }
+
     std::printf("ALL QH-400 BINDINGS TESTS PASSED!\n");
     std::printf("ALL QH-400 SIM, CONTROLS & AUDIO UNIT TESTS PASSED! (audio peak=%d)\n", peak);
     return 0;

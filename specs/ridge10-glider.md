@@ -5,7 +5,7 @@ Committed specification for the standalone 16-player co-op non-vehicle player ha
 ## Scope & Architecture
 
 - **Non-vehicle ability**: Standalone native plugin (`ridge10_glider.dll`, `priority: 32`, `abi_version: 1`, `version: 0.2.6`) with zero dependency on `vehicle-framework`. No shop entry, trailer dispatch, or `F`-to-enter seat flow.
-- **Supported builds**: Steam App `5275590`, Staging builds `27489676`, `27427751`, `27397682`, `27314317`, `27290801` and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`. The glider selects a profile by executable hash. Public `27366926` and Staging 3 `27489676` / `27427751` / `27397682` use different Walker strides, climb fields and seat dispatch slots. Hook sites are checked by `scripts/verify_plugin_offsets.py`.
+- **Supported builds**: Steam App `5275590`, Staging builds `27601761`, `27489676`, `27427751`, `27397682`, `27314317`, `27290801` and `27267753`, Public builds `27366926` and `27184849`, and Legacy build `27140130`. The glider selects a profile by executable hash (unknown builds including `27535554` stay disabled). Public `27366926`, Staging 3 `27489676`/`27427751`/`27397682`, and Staging 4 `27601761` use different Walker strides, climb fields, input strides (`0xE8` on `27601761`), and seat dispatch slots. Hook sites are checked by `scripts/verify_plugin_offsets.py`.
 - **Coexistence**: Every hook (`update_camera`, `scene_post`, `imgui_render`, `avatar_pose_prep`, `avatar_draw_prep`, `avatar_tool_draw_prep`, `avatar_world_step`, `walker_step`, `avatar_jolt_active`, `net_recv`, `clear_hold`, `sdl_poll_event`) is a zero-cost pass-through when no local or remote glider is active. Queries live Jolt `BodyInterface::IsActive` (`jolt_get_body_interface(physics) + 0xF8`) + `Walker::step` heartbeats so glider deploy never fires while seated in stock vehicles, `vehicle-framework` vehicles, or `qh400-helicopter`. Proxies each gliding player's own `Walker` machine vtable during `avatar_pose_prep` (never touching `World::machines[0]`), ensuring zero conflict with custom vehicles in mixed 16-player sessions.
 - **Stock Fixed-Tick Lockstep & Live Engine Interpolation**: All deploy/stow transitions, terrain/water/obstacle probing, flight physics stepping (`snapshot_prev()` + `step(..., fixed_dt)`), remote glider dead-reckoning/smoothing, and seated avatar movement (`avatar_seat_sync` + `anim_timer += fixed_dt`) run strictly inside `hook_avatar_world_step` (`World::step` at exact `*g_fixed_dt = 1/60 s`). `hook_avatar_pose_prep` returns tick-`T` pose so Dirt Town's native `World::interpolate_for_render` SLERP/LERPs every gliding pilot cleanly at `*g_render_interp_alpha`, while `hook_update_camera` and `hook_scene_post` evaluate pure read-only `eval_render_pose(engine_alpha)` (`mat3_slerp` + `lerp_vec3d` + stock `d2 > 9.0` snap guard) — keeping pilot-to-harness drift `< 0.02 mm` at arbitrary frame rates.
 
@@ -25,10 +25,11 @@ Committed specification for the standalone 16-player co-op non-vehicle player ha
 ## Control-Scheme-Independent Input & Live Look Settings
 
 - Reads the active machine's resolved `WalkerInput` from the world input vector.
-  The stock record is `0xE4` bytes on the supported Staging builds and Public
-  `27366926`. It is `0x68` bytes on Public `27184849` and Legacy `27140130`. The corresponding offsets are `+0xD8/+0xDC` or
-  `+0x5C/+0x60` for world-XZ movement, `+0xE0/+0xE1` or `+0x64/+0x65` for
-  speed trim, and `+0xE2` or `+0x66` for Jump. Movement projects onto the live
+  The stock record is `0xE8` bytes on Staging 4 `27601761`, `0xE4` bytes on earlier
+  supported Staging builds and Public `27366926`, and `0x68` bytes on Public `27184849`
+  and Legacy `27140130`. The corresponding offsets relative to `stride - 0x0C` are
+  `+0xDC/+0xE0` (`+0xD8/+0xDC`, `+0x5C/+0x60`) for world-XZ movement, `+0xE4/+0xE5`
+  (`+0xE0/+0xE1`, `+0x64/+0x65`) for speed trim, and `+0xE6` (`+0xE2`, `+0x66`) for Jump. Movement projects onto the live
   camera axes. A fresh `player.jump` edge deploys after takeoff grace and
   sufficient terrain clearance, or stows after the in-flight grace period.
   A second Jump pressed after the first airborne tick can wait up to 100 ms

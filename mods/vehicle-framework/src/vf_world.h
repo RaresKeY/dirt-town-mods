@@ -1855,7 +1855,8 @@ struct VehicleFrameworkWorld {
             active_dig_max_cut_m = 0.026f;
             for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) {
                 if (vehicles[i].active) {
-                    if (vehicles[i].blueprint_idx < blueprint_count && blueprints[vehicles[i].blueprint_idx].ext_despawn) {
+                    if (destroy_live_jolt && vehicles[i].blueprint_idx < blueprint_count
+                        && blueprints[vehicles[i].blueprint_idx].ext_despawn) {
                         blueprints[vehicles[i].blueprint_idx].ext_despawn(
                             vehicles[i].instance_uid, blueprints[vehicles[i].blueprint_idx].ext_user_data);
                     }
@@ -3113,7 +3114,7 @@ struct VehicleFrameworkWorld {
                     ext.ang_vel[0] = v.ang_vel.x; ext.ang_vel[1] = v.ang_vel.y; ext.ang_vel[2] = v.ang_vel.z;
                     ext.rpm = v.current_rpm;
                     ext.throttle = v.controls.throttle;
-                    if (!local_auth && v.ext_state_valid != 0u) {
+                    if (v.ext_state_valid != 0u) {
                         ext.external_load = 2.0f + static_cast<float>(v.ext_saved_flags & 0x0Fu);
                     }
                     ext.ext_force_in[0] = v.chain.ext_force_world.x;

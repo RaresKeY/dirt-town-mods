@@ -322,6 +322,7 @@ struct VehicleFrameworkBuildTable {
     uint32_t off_world_material_rows;
     uint32_t off_ground_width;
     uint32_t off_shop_mode;
+    uint32_t off_shop_on_site;
     /* Engine vector & struct layout selectors (defaults match <= 27535554). */
     bool vec_size_abi;                     /* true for {data, size, cap} engine vectors (27601761+) */
     uint32_t tool_owner_stride;            /* sizeof(ToolOwner): 0x18 legacy, 0x1C on 27601761 */
@@ -354,7 +355,7 @@ constexpr VehicleFrameworkBuildTable kBuild27601761 = {
     0xDCB33Du, 0xDC5190u,
     0xDA9F20u, 4u, {0xDB9EDEu, 0xDBA05Fu, 0xDBA14Du, 0xDBB48Eu},
     0xDB64D0u, {0xDB701Cu, 0xDB74BCu, 0xDB76C9u, 0xDB76DFu, 0xDC9B76u, 0xDDC6C3u, 0xDDC6DAu, 0xDDDEF3u, 0xDE547Bu, 0xDE54F2u},
-    0x4B43B0u, 0x4B6010u, 0x4B6080u, 0x4BC7F0u, 0x4C1D90u,
+    0x4B43B0u, 0x4D0D60u, 0x4B6080u, 0x4BC7F0u, 0x4C1D90u,
     0x16FCEA0u, 0x1A74B90u, 0x1A4AA90u,
     0x1E448B0u, 0x1E447E0u, 0x1E43D10u,
     0x1C73EA0u, 0x1C73DC0u,
@@ -362,7 +363,7 @@ constexpr VehicleFrameworkBuildTable kBuild27601761 = {
     0x12C3500u, 0x12FE2B0u, 0x17D6740u, 0x17D6810u, 0x17D6830u, 0x17D7370u, 0x17D1430u,
     0x17F8190u, 0x1804AB0u, 0x1804F40u, 0x1866B10u, 0x12FC300u, 0x12FD1C0u, 0x12C36B0u, 0x17D1240u,
     0x17CD760u, 0x17D11D0u, 0x1CA2330u, 0x1062440u, 0x5548u,
-    0x4260u, 0xF6B0u, 0x13A74u, 0xFC50u,
+    0x4260u, 0xF6B0u, 0x13A74u, 0xFC10u,
     0x10D10u, 0x134E0u, 0x135B0u, 0x139ACu, 0x139B0u, 0x13A78u, 0x7260u, 0x1060u, 0x1140u, 0x1200u,
     0x1460u, 0x1468u, 0x5E0u, 0xB8u, 0x1C0u, 0x420u,
     0x4BA3F0u, 0x5E75F0u,
@@ -372,7 +373,7 @@ constexpr VehicleFrameworkBuildTable kBuild27601761 = {
     0x3198u, 0x14172u, 0x14250u, 0x48u, 0x30u,
     0x8D5B70u, 0x8F01E0u, 0x11E3CB0u, 0x1A81A80u, 0xD24940u,
     0x1C918C0u, 0x1CA2390u, 0x17D8u,
-    0x114496Du, 0x13668E0u, 0x135C3B0u, 0x135BFA0u, 0x4308u, 0x14500u, 0x241C0u, 0x139C0u,
+    0x114A2F3u, 0x13618C0u, 0x135C640u, 0x135BFA0u, 0x4308u, 0x14500u, 0x241C0u, 0x139C0u,
     0x4BA7C0u, 0x1687460u,
     0x1687AA0u, 0x16890A0u, 0x168B210u, 0x168BC50u,
     0x168C720u, 0x168CAE0u, 0x168F7F0u, 0x168FD40u, 0x16E1390u,
@@ -383,7 +384,7 @@ constexpr VehicleFrameworkBuildTable kBuild27601761 = {
     0x122DF97u, 0x12C4220u, 0x1242AAEu, 0x130C350u, 0x1237AD0u, 0x21FE0u,
     0xCBDE20u, 0xF08u, 0x1008u, 0x1308u, 0x1334u, 0x100B4u,
     0xC39810u, 0xC6392Eu, 0xC63D5Bu,
-    0x160u, 0x29D8u, 0x9Cu, 0x88u,
+    0x160u, 0x29D8u, 0x9Cu, 0x88u, 0x290u,
     true, 0x1Cu, 0x178u, 0xE0u,
     0x300u, 0xE0u, 0x100u, 0x101u, 0x104u, 0x108u, 0x110u, 0x114u, 0x164u, 0x165u, 0x168u, 0x2E4u,
 };
@@ -430,7 +431,7 @@ constexpr VehicleFrameworkBuildTable kBuild27489676 = {
     0x130D431u, 0x139B980u, 0x13220F6u, 0x13E7740u, 0x1317260u, 0x1FB50u,
     0xD54C80u, 0x1650u, 0x1750u, 0x1A50u, 0x1A7Cu, 0x11674u,
     0xCB9810u, 0xCE5D97u, 0xCE634Du,
-    0x158u, 0x3238u, 0x9Cu, 0x88u,
+    0x158u, 0x3238u, 0x9Cu, 0x88u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
@@ -477,7 +478,7 @@ constexpr VehicleFrameworkBuildTable kBuild27427751 = {
     0x12F7722u, 0x1385D40u, 0x130C4F6u, 0x13D1B00u, 0x1301490u, 0x1D880u,
     0xD48EC0u, 0x1630u, 0x1730u, 0x1A30u, 0x1A5Cu, 0x11634u,
     0xCAF150u, 0xCDBA23u, 0xCDBCD6u,
-    0x158u, 0x3218u, 0x9Cu, 0x88u,
+    0x158u, 0x3218u, 0x9Cu, 0x88u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
@@ -524,7 +525,7 @@ constexpr VehicleFrameworkBuildTable kBuild27397682 = {
     0x12DDEB3u, 0x136C2C0u, 0x12F2C36u, 0x13B01F0u, 0x12E7BB0u, 0x1DB00u,
     0xD39300u, 0x1630u, 0x1730u, 0x1A30u, 0x1A5Cu, 0x114CCu,
     0xC9F810u, 0xCCC0E3u, 0xCCC396u,
-    0x158u, 0x3218u, 0x9Cu, 0x88u,
+    0x158u, 0x3218u, 0x9Cu, 0x88u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
@@ -571,7 +572,7 @@ constexpr VehicleFrameworkBuildTable kBuild27366926 = {
     0x12538FCu, 0x12DEDC0u, 0x1269E56u, 0x130F940u, 0x125DC00u, 0x1D980u,
     0xCD0910u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x11394u,
     0xC373A0u, 0xC638ACu, 0xC63F4Du,
-    0x148u, 0x31D8u, 0xB4u, 0x80u,
+    0x148u, 0x31D8u, 0xB4u, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
@@ -618,7 +619,7 @@ constexpr VehicleFrameworkBuildTable kBuild27314317 = {
     0x11F558Du, 0x1277340u, 0x120BAD6u, 0x12A8150u, 0x11FF630u, 0x1EC80u,
     0xC749D0u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x11A14u,
     0xBDB860u, 0xC07D6Cu, 0xC0840Du,
-    0x128u, 0x31D8u, 0xB4u, 0x80u,
+    0x128u, 0x31D8u, 0xB4u, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
@@ -636,7 +637,7 @@ constexpr VehicleFrameworkBuildTable kBuild27290801 = {
     0xD7AC3Cu, 0xD7A270u,
     0xD4E590u, 4u, {0xD6240Eu, 0xD6258Fu, 0xD6267Du, 0xD63CB4u},
     0xD7E0C0u, {0xD7EBBCu, 0xD7F05Cu, 0xD80E69u, 0xD80E7Fu, 0xD81EC7u, 0xD81EDEu, 0xD8799Au, 0xD88347u, 0xD8C010u, 0u},
-    0x3EF760u, 0x3F1040u, 0x3F1B30u, 0x3F70E0u, 0x3FCEC0u,
+    0x3EF760u, 0x409E00u, 0x3F1B30u, 0x3F70E0u, 0x3FCEC0u,
     0x1680E60u, 0x1971910u, 0x1947810u,
     0x1D9F110u, 0x1D9F040u, 0x1D9E580u,
     0x1B95DD0u, 0x1B95CF0u,
@@ -665,7 +666,7 @@ constexpr VehicleFrameworkBuildTable kBuild27290801 = {
     0x11E6FCDu, 0x1268A40u, 0x11FD316u, 0x1299850u, 0x11F10A0u, 0x1EC40u,
     0xC68790u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119F4u,
     0xBC3A20u, 0xBEFF2Cu, 0xBF05CDu,
-    0x120u, 0x31D8u, 0x9Cu, 0x80u,
+    0x120u, 0x31D8u, 0x9Cu, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
@@ -712,7 +713,7 @@ constexpr VehicleFrameworkBuildTable kBuild27267753 = {
     0x11AAD0Du, 0x1226680u, 0x11C1156u, 0x125CD40u, 0x11B4CD0u, 0x1EE80u,
     0xC2E650u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119D4u,
     0xB89AA0u, 0xBB5F6Cu, 0xBB660Du,
-    0x118u, 0x31B8u, 0x9Cu, 0x80u,
+    0x118u, 0x31B8u, 0x9Cu, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
@@ -759,7 +760,7 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0x124C556u, 0x12DE6D0u, 0x1260416u, 0x131EEB0u, 0x1251740u, 0x19550u,
     0xCAABD0u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11750u,
     0xC02D70u, 0xC2A0EBu, 0xC2F30Fu,
-    0x118u, 0x3090u, 0x9Cu, 0x80u,
+    0x118u, 0x3090u, 0x9Cu, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
@@ -777,7 +778,7 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0xD7319Cu, 0xD727D0u,
     0xD3EE50u, 3u, {0xD578BFu, 0xD579ADu, 0xD5A01Du, 0u},
     0xD4E870u, {0xD4F48Cu, 0xD4F632u, 0xD4F649u, 0xD528CCu, 0xD584E8u, 0xD5C7A4u, 0xD5C7BBu, 0xD5E1F1u, 0xD61713u, 0xD617A1u},
-    0x2DD580u, 0x2DEE40u, 0x2DF9F0u, 0x2E5000u, 0x2EB640u,
+    0x2DD580u, 0x2F89C0u, 0x2DF9F0u, 0x2E5000u, 0x2EB640u,
     0x1695220u, 0x18E9350u, 0x18BF250u,
     0x1CDC5C0u, 0x1CDC4F0u, 0x1CDBAC0u,
     0x1ACC650u, 0x1ACC570u,
@@ -806,7 +807,7 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0x11E1E7Au, 0x126C210u, 0x11F3C13u, 0x12AC810u, 0x11E7028u, 0x19520u,
     0xC62430u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11574u,
     0xBBD230u, 0xBE376Au, 0xBE7819u,
-    0x118u, 0x3090u, 0x9Cu, 0x80u,
+    0x118u, 0x3090u, 0x9Cu, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
 };
@@ -2113,12 +2114,20 @@ bool live_host_economy_charge_cb(int32_t /*player_slot*/, double cost_credits, v
     return true;
 }
 
+inline void destroy_live_jolt_body(void* physics, uint32_t body_id) {
+    if (!physics || body_id == 0xFFFFFFFFu) return;
+    // Remove from the Jolt broadphase on every build before Physics::destroyBody frees tracking
+    // entries so stowed or rebuilt vehicles never leave ghost colliders behind.
+    if (g_jolt_set_active) g_jolt_set_active(physics, body_id, 0u);
+    if (g_phys_destroy_body) g_phys_destroy_body(physics, body_id);
+}
+
 void destroy_jolt_bodies_cb(uint32_t solid_id, uint32_t walk_id, void* jolt_world_ptr, void*) {
-    if (!jolt_world_ptr || jolt_world_ptr != g_active_world || !g_phys_destroy_body) return;
+    if (!jolt_world_ptr || jolt_world_ptr != g_active_world) return;
     void* physics = world_physics(jolt_world_ptr);
     if (!physics) return;
-    if (solid_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, solid_id);
-    if (walk_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, walk_id);
+    destroy_live_jolt_body(physics, solid_id);
+    destroy_live_jolt_body(physics, walk_id);
 }
 
 void* create_jolt_compound_shape(const dt_vf::DtJoltChildShapeDesc* descs, uint32_t count) {
@@ -2354,9 +2363,9 @@ void prepare_jolt_bodies_pre_step(void* world, float fixed_dt) {
     for (uint32_t i = 0; i < dt_vf::kMaxActiveVehicles; ++i) {
         auto& v = g_vf.vehicles[i];
         if (!v.active || !physics || v.blueprint_idx >= g_vf.blueprint_count) {
-            if (physics && v.jolt_world_ptr == world && g_phys_destroy_body) {
-                if (v.jolt_solid_body_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, v.jolt_solid_body_id);
-                if (v.jolt_walk_body_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, v.jolt_walk_body_id);
+            if (physics && v.jolt_world_ptr == world) {
+                destroy_live_jolt_body(physics, v.jolt_solid_body_id);
+                destroy_live_jolt_body(physics, v.jolt_walk_body_id);
             }
             v.jolt_solid_body_id = 0xFFFFFFFFu;
             v.jolt_walk_body_id = 0xFFFFFFFFu;
@@ -2375,9 +2384,9 @@ void prepare_jolt_bodies_pre_step(void* world, float fixed_dt) {
 
         if (v.jolt_solid_body_id == 0xFFFFFFFFu || v.jolt_world_ptr != world
             || v.jolt_dynamic_active != want_dyn_u8) {
-            if (v.jolt_world_ptr == world && g_phys_destroy_body) {
-                if (v.jolt_solid_body_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, v.jolt_solid_body_id);
-                if (v.jolt_walk_body_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, v.jolt_walk_body_id);
+            if (v.jolt_world_ptr == world) {
+                destroy_live_jolt_body(physics, v.jolt_solid_body_id);
+                destroy_live_jolt_body(physics, v.jolt_walk_body_id);
             }
             v.jolt_solid_body_id = 0xFFFFFFFFu;
             v.jolt_walk_body_id = 0xFFFFFFFFu;
@@ -6426,10 +6435,26 @@ void* WIN_ABI hook_serialize_save(const uint8_t* save_data, void* out_vec) {
 template <size_t Site>
 void WIN_ABI hook_clear_hold_pairs(void* world, int32_t slot) {
     if (slot < 0) {
+        // Persist active Host/SP vehicles before session shutdown clears them, and clear
+        // g_active_site_hash so the subsequent Main Menu render does not overwrite the sidecar empty.
+        if (g_active_world != nullptr && g_vf.local_player_slot == 0 && g_active_site_hash != 0u) {
+            save_sidecar_to_disk(g_active_site_hash);
+            g_active_site_hash = 0u;
+        }
+        if (g_local_driving_vf_builtin) {
+            remove_seated_walker_step_guard(g_current_local_avatar);
+            if (world && world == g_active_world && g_jolt_set_active && g_local_avatar_jolt_id != 0xFFFFFFFFu) {
+                void* physics = world_physics(world);
+                if (physics) g_jolt_set_active(physics, g_local_avatar_jolt_id, 1u);
+            }
+            g_local_driving_vf_builtin = false;
+            g_in_local_vf_avatar_step = false;
+        }
         g_active_net = nullptr;
         g_mp_sync_requested = false;
     }
-    g_vf.on_player_disconnected_or_reset(slot);
+    const bool live_world = (world != nullptr && world == g_active_world);
+    g_vf.on_player_disconnected_or_reset(slot, live_world);
     auto orig = reinterpret_cast<ClearHoldFn>(g_orig_clear_hold[Site]);
     if (orig) orig(world, slot);
 }
@@ -6450,9 +6475,13 @@ enum class StationSection { None, Vehicles, OwnedAttachments, ShopAttachments, M
 
 StationSection station_section(const VehicleFrameworkBuildTable& build, const uint8_t* state) {
     // Staging 3 moves the shop and paint flags together, but leaves the dispatch tab at +4.
+    // Staging 4 (27601761) adds an "ON SITE" tab flag at +0x290 while leaving shop=0 and dispatch tab intact.
     const auto* mode = state + build.off_shop_mode;
     if (mode[0x50u]) return StationSection::Paint;
     if (!mode[0]) {
+        if (build.off_shop_on_site != 0u && state[build.off_shop_on_site] != 0u) {
+            return StationSection::None;
+        }
         if (state[4] == 0u) return StationSection::Vehicles;
         if (state[4] == 1u) return StationSection::OwnedAttachments;
     } else {

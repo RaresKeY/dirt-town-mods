@@ -24,11 +24,16 @@ def flight_profiles(slug):
 class FlightProfileTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.vf = flight_profiles("vehicle-framework")
         cls.heli = flight_profiles("qh400-helicopter")
         cls.glider = flight_profiles("ridge10-glider")
 
     def test_build_claims_match_compiled_profiles_and_stock_hashes(self):
-        for slug, profiles in (("qh400-helicopter", self.heli), ("ridge10-glider", self.glider)):
+        for slug, profiles in (
+            ("vehicle-framework", self.vf),
+            ("qh400-helicopter", self.heli),
+            ("ridge10-glider", self.glider),
+        ):
             with self.subTest(slug=slug):
                 self.assertEqual(supported_builds(slug), {b: offsets.BUILD_SHAS[b] for b in profiles})
 
@@ -38,6 +43,12 @@ class FlightProfileTests(unittest.TestCase):
                 heli, glider = self.heli[build], self.glider[build]
                 for field in sorted(heli.keys() & glider.keys()):
                     self.assertEqual(heli[field], glider[field], field)
+                if build in self.vf:
+                    vf = self.vf[build]
+                    for field in sorted(vf.keys() & heli.keys()):
+                        self.assertEqual(vf[field], heli[field], f"vf vs qh400 {field}")
+                    for field in sorted(vf.keys() & glider.keys()):
+                        self.assertEqual(vf[field], glider[field], f"vf vs ridge10 {field}")
 
     def test_walker_and_sling_layouts_are_independent(self):
         # The climb state moved on Public even though the Walker size stayed the same.
@@ -47,6 +58,7 @@ class FlightProfileTests(unittest.TestCase):
             ("27397682", 0x7200, 0x1864, 0x158, 0x180, 0x5E0),
             ("27427751", 0x7200, 0x1864, 0x158, 0x180, 0x5E0),
             ("27489676", 0x7240, 0x18A4, 0x158, 0x180, 0x5E0),
+            ("27601761", 0x7260, 0x18C4, 0x160, 0x188, 0x5E0),
         ):
             with self.subTest(build=build):
                 glider = self.glider[build]
@@ -60,5 +72,5 @@ class FlightProfileTests(unittest.TestCase):
         for slug in ("baja-buggy", "s70-skidsteer", "tx240-trencher", "qh400-helicopter", "ridge10-glider"):
             with self.subTest(slug=slug):
                 builds = supported_builds(slug)
-                for build in ("27366926", "27397682", "27427751", "27489676"):
+                for build in ("27366926", "27397682", "27427751", "27489676", "27601761"):
                     self.assertEqual(builds[build], offsets.BUILD_SHAS[build])

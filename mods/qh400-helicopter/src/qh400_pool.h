@@ -476,6 +476,7 @@ struct HeliPool {
                 h.wipers_on = (flags & 4u) != 0u;
                 h.crashed = (flags & 8u) != 0u;
             }
+            h.snap_render_pose();
         }
 
         // Stage VF chain/winch forces so per-slot sling physics adds them AFTER zeroing!

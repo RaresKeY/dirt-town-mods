@@ -226,7 +226,7 @@ struct Qh400BuildTable {
 };
 
 constexpr Qh400BuildTable kBuild27601761 = {
-    0xC417B4u, 0xCA8C20u, 0xCAA890u, true, 0x4BA3F0u, 0x5EF910u, 0x7E0120u, 0xB27680u, 0x14u, 0x1CA2330u,
+    0xC417B4u, 0xCA8C20u, 0xCAA890u, true, 0x4BA3F0u, 0x5E75F0u, 0x7E0120u, 0xB27680u, 0x14u, 0x1CA2330u,
     0x67360, 0x1ADB60u, 0x67D80, 0x12C3500u, 0x13470C0u, 0x12FE2B0u, 0x12C36B0u,
     0x952F17u, 0x9237E0u, 0xC61948u, 0xC4A070u,
     {0x9222DEu, 0x954066u, 0x99FD6Eu, 0x9B8310u}, 0x1809D30u,
@@ -234,12 +234,12 @@ constexpr Qh400BuildTable kBuild27601761 = {
     0x11443F2u, 0xD5E860u, 0x11443FAu, 0xD60870u, 0x1144D9Fu, 0xE37B30u, 0x11445F6u, 0xCD7820u,
     0xCD799Bu, 0x5F0CCFu, 0x5F2606u, 0x5EF910u, 0xCD79EDu,
     0x12373BEu, 0x1227730u, 0x1227C76u, 0x1227D52u, 0x12280E9u,
-    0x1242AAEu, 0x130C350u, 0x122DF97u, 0x12C4220u,
+    0x122DF97u, 0x12C4220u, 0x1242AAEu, 0x130C350u,
     0x1237AD0u, 0x21FE0u,
     0x4260u, 0x10D10u, 0x134E0u, 0x135B0u, 0x139ACu, 0x139B0u, 0x139C0u, 0x13BC8u, 0x13A74u, 0x13A78u, 0x7260u,
     0x1060u, 0x1140u, 0x1200u, 0x68u,
     0xF738u, 0xF6B0u, 0x5E0u, 0xB8u, 0x1C0u, 0x420u,
-    0x4B43B0u, 0x4B6010u, 0x4B6080u, 0x4BC7F0u, 0x4C1D90u, 0x4BE2C0u,
+    0x4B43B0u, 0x4D0D60u, 0x4B6080u, 0x4BC7F0u, 0x4C1D90u, 0x4BE2C0u,
     0x16FCEA0u, 0x1A74B90u, 0x1A4AA90u,
     0x1E448B0u, 0x1E447E0u, 0x1E43D10u,
     0x1C73EA0u, 0x1C73DC0u,
@@ -407,7 +407,7 @@ constexpr Qh400BuildTable kBuild27290801 = {
     0x4A00u, 0x12650u, 0x156A0u, 0x15770u, 0x15B5Cu, 0x15B60u, 0x15B70u, 0x15D68u, 0x15C14u, 0x15C18u, 0x71C0u,
     0xFC0u, 0x10A0u, 0x1160u, 0x60u,
     0x11178u, 0x110F0u, 0x5C0u, 0xB8u, 0x1C0u, 0x420u,
-    0x3EF760u, 0x3F1040u, 0x3F1B30u, 0x3F70E0u, 0x3FCEC0u, 0x3F8C30u,
+    0x3EF760u, 0x409E00u, 0x3F1B30u, 0x3F70E0u, 0x3FCEC0u, 0x3F8C30u,
     0x1680E60u, 0x1971910u, 0x1947810u,
     0x1D9F110u, 0x1D9F040u, 0x1D9E580u,
     0x1B95DD0u, 0x1B95CF0u,
@@ -491,7 +491,7 @@ constexpr Qh400BuildTable kBuild27140130 = {
     0x4890u, 0x11DD0u, 0x14B90u, 0x14C60u, 0x1506Cu, 0x15070u, 0x15080u, 0x15288u, 0x15134u, 0x15138u, 0x6F60u,
     0xD80u, 0xE60u, 0xF20u, 0x0u,
     0x10D58u, 0x10CD0u, 0xBC0u, 0xA0u, 0x178u, 0x3A0u,
-    0x2DD580u, 0x2DEE40u, 0x2DF9F0u, 0x2E5000u, 0x2EB640u, 0x2E6B50u,
+    0x2DD580u, 0x2F89C0u, 0x2DF9F0u, 0x2E5000u, 0x2EB640u, 0x2E6B50u,
     0x1695220u, 0x18E9350u, 0x18BF250u,
     0x1CDC5C0u, 0x1CDC4F0u, 0x1CDBAC0u,
     0x1ACC650u, 0x1ACC570u,
@@ -667,7 +667,7 @@ constexpr DtHeliAttachSpec kHeliAttach[5] = {
 };
 
 using PhysAddBodyFn = uint32_t (WIN_ABI *)(void*, const void*, uint8_t);
-using PhysDestroyBodyFn = uint8_t (WIN_ABI *)(void*, uint32_t);
+using PhysDestroyBodyFn = void (WIN_ABI *)(void*, uint32_t);
 using PhysSetBodyXformFn = void (WIN_ABI *)(void*, uint32_t, const double[4], const float[4]);
 using PhysGetChainSolverFn = void* (WIN_ABI *)(void*);
 using PhysAddCompoundChildFn = void (WIN_ABI *)(void*, const DtChildShapeDesc*);
@@ -1307,11 +1307,16 @@ inline void* world_physics(void* world) {
 
 void destroy_slot_jolt_bodies(qh_pool::HeliSlot& s, void* world_hint) {
     void* w = (s.jolt_world != nullptr) ? s.jolt_world : world_hint;
-    if (w && w == g_last_world && g_phys_destroy_body) {
+    if (w && w == g_last_world) {
         void* physics = world_physics(w);
         if (physics) {
-            if (s.jolt_solid_body != 0xFFFFFFFFu) g_phys_destroy_body(physics, s.jolt_solid_body);
-            if (s.jolt_walk_body != 0xFFFFFFFFu) g_phys_destroy_body(physics, s.jolt_walk_body);
+            auto release_body = [&](uint32_t body_id) {
+                if (body_id == 0xFFFFFFFFu) return;
+                if (g_jolt_set_active) g_jolt_set_active(physics, body_id, 0u);
+                if (g_phys_destroy_body) g_phys_destroy_body(physics, body_id);
+            };
+            release_body(s.jolt_solid_body);
+            release_body(s.jolt_walk_body);
         }
     }
     s.jolt_solid_body = 0xFFFFFFFFu;
@@ -1567,6 +1572,7 @@ void* find_local_avatar(void* world) {
         g_build->off_world_first_walker,
         g_build->off_world_local_slot,
         g_build->walker_stride,
+        g_build->vec_size_abi,
     };
     void* walker = qh_assets::safe_find_local_avatar(world, off);
     if (walker) {
