@@ -51,7 +51,7 @@ int32_t DisableThreadLibraryCalls(void*) { std::abort(); }
 
 namespace {
 alignas(16) uint8_t manager[0xF000]{};
-alignas(16) uint8_t voices[44 * 0x1B60]{};
+alignas(16) uint8_t voices[48 * 0x1B60]{};
 uint8_t* matched;
 uint8_t* matched2;
 float stock2;
@@ -59,15 +59,59 @@ struct StockLayout {
     size_t mute, lock, vector, stride, cab, left, right, rpm, target, load, starter, idle, resonance;
 };
 StockLayout layout;
-int queued, nonzero;
+int queued, nonzero, bytes_put;
 float stock;
 bool queue_error;
+bool open_error;
+bool resume_error;
+bool put_error;
+bool clear_error;
+bool stall_drain;
+unsigned destroy_count;
 unsigned loss_count;
+unsigned health_count;
+bool allow_health_logs;
 std::string last_loss;
+std::string last_health;
+
+struct FakeSdlEvent {
+    uint32_t type = 0u;
+    uint32_t reserved = 0u;
+    uint64_t timestamp = 0u;
+    uint32_t which = 0u;
+    uint8_t recording = 0u;
+    uint8_t pad[3]{};
+};
+FakeSdlEvent pending_event{};
+bool has_pending_event = false;
+
+bool WIN_ABI fake_poll_event(void* ev) {
+    if (!has_pending_event || !ev) return false;
+    std::memcpy(ev, &pending_event, sizeof(pending_event));
+    has_pending_event = false;
+    return true;
+}
+
+void push_sdl_event(uint32_t type, bool recording = false) {
+    pending_event = {};
+    pending_event.type = type;
+    pending_event.recording = recording ? 1u : 0u;
+    has_pending_event = true;
+    FakeSdlEvent out{};
+    assert(hook_sdl_poll_event(&out));
+}
 
 void capture(uint32_t level, const char* tag, const char* message) {
     std::string line(message);
-    assert(!line.starts_with("Audio health:"));
+    if (line.starts_with("Audio health:")) {
+        assert(allow_health_logs);
+        ++health_count;
+        last_health = line;
+        assert(line.find("0x") == std::string::npos);
+        assert(line.find("hauler") == std::string::npos && line.find("dozer") == std::string::npos
+               && line.find("truck") == std::string::npos && line.find("hooklift") == std::string::npos);
+        return;
+    }
     if (!line.starts_with("Replace readiness lost:")) return;
     assert(level == DT_LOG_INFO && std::strcmp(tag, kLogTag) == 0);
     ++loss_count;
@@ -87,15 +131,27 @@ int WIN_ABI checked_mutex(void* lock) {
 void WIN_ABI checked_unlock(void* lock) { checked_mutex(lock); }
 int WIN_ABI queue_size(void*) { return queue_error ? -1 : queued; }
 void* WIN_ABI reopen(uint32_t, const SdlAudioSpec*, void*, void*) {
+    if (open_error) return nullptr;
     queued = 0;
     return &queued;
 }
-bool WIN_ABI resume(void*) { return true; }
+bool WIN_ABI resume(void*) { return !resume_error; }
 bool WIN_ABI put(void*, const void* src, int bytes) {
+    if (put_error) return false;
     const auto* samples = static_cast<const int16_t*>(src);
     for (int i = 0; i < bytes / 2; ++i) nonzero += samples[i] != 0;
+    bytes_put += bytes;
     queued += bytes;
     return true;
+}
+bool WIN_ABI clear_stream(void*) {
+    if (clear_error) return false;
+    queued = 0;
+    return true;
+}
+void WIN_ABI destroy_stream(void*) {
+    ++destroy_count;
+    queued = 0;
 }
 float WIN_ABI sample_engine(void*, void* raw) {
     auto* v = static_cast<uint8_t*>(raw);
@@ -115,13 +171,14 @@ float WIN_ABI mix_block(void* audio, int frames) {
     return 0.75f;
 }
 
-void tick() {
+void tick(bool skip_scene_post = false) {
     dt_control_settings::now_ms += 21;
     nonzero = 0;
-    queued = queued >= 4096 ? queued - 4096 : 0;
+    bytes_put = 0;
+    if (!stall_drain) queued = queued >= 4096 ? queued - 4096 : 0;
     DtCamera camera{};
     hook_update_camera(manager, nullptr, &camera, nullptr, 1024.f / 48000.f, nullptr, 0);
-    hook_scene_post(nullptr, nullptr, nullptr);
+    if (!skip_scene_post) hook_scene_post(nullptr, nullptr, nullptr);
     for (int i = 0; i < 32; ++i) assert(hook_audio_mix_block(manager, 32) == 0.75f);
 }
 
@@ -158,11 +215,14 @@ void exercise_stock_bridge(int build, const char* machine) {
     g_audio_mutex_unlock = checked_unlock;
     g_orig_sample_engine = reinterpret_cast<void*>(&sample_engine);
     g_orig_audio_mix_block = reinterpret_cast<void*>(&mix_block);
+    g_orig_poll_event = reinterpret_cast<void*>(&fake_poll_event);
     g_audio_stream = &queued;
     g_sdl_open_audio = reopen;
     g_sdl_resume_audio = resume;
     g_sdl_get_queued = queue_size;
     g_sdl_put_audio = put;
+    g_sdl_clear_audio = clear_stream;
+    g_sdl_destroy_audio = destroy_stream;
     g_output_health.on_stream_opened();
     assert(!g_diagnostics_logging);
 
@@ -210,8 +270,11 @@ void exercise_stock_bridge(int build, const char* machine) {
 
     field<float>(matched, layout.load) = 0.f;
     field<float>(matched, layout.rpm) = field<float>(matched, layout.target) = idle;
+    const uint32_t idle_handle = g_stock_mirror_handles[0];
+    assert(idle_handle != 0u);
     for (int i = 0; i < 192; ++i) {
         tick();
+        assert(g_stock_mirror_handles[0] == idle_handle); // Never drop or recreate mirror voice during steady idle.
         assert(stock == 0.f && nonzero > 0 && loss_count == 0);
     }
 
@@ -264,7 +327,9 @@ void exercise_stock_bridge(int build, const char* machine) {
     dt_control_settings::now_ms += dt_eng_diag::HealthLogGate::kIntervalMs;
     manager[layout.mute] = 1;
     tick();
-    assert(stock == 1.f && nonzero == 0 && loss_count == 3);
+    assert(stock == 1.f && bytes_put <= 512 && loss_count == 3); // Clear + at most 128-frame (512 B) cosine fade-out.
+    tick();
+    assert(stock == 1.f && nonzero == 0 && bytes_put == 0 && loss_count == 3);
     manager[layout.mute] = 0;
     tick();
     assert(stock == 0.f && nonzero > 0);
@@ -442,11 +507,263 @@ void exercise_stock_trucks_crowded_world(int build) {
     clear_stock_mirror_slots();
     release_owned_allocs();
 }
+
+// End-to-end verification of window resize / fullscreen transitions, skipped scene_post frames,
+// audio device disconnect / add, open / resume / put / clear / stall / silent-PCM / failed-bank
+// audible fallback, Off/Blend/Replace transitions, crowded >32 low-gain overflow safety,
+// and opt-in Audio health telemetry.
+void exercise_window_fullscreen_and_output_fallback(int build) {
+    clear_stock_mirror_slots();
+    g_pool.init_builtin_profiles();
+    g_pool.settings.stock_mode = DT_ENG_STOCK_REPLACE;
+    g_pool.settings.master_gain = 1.f;
+    publish_stock_mode();
+    g_stock_readiness.clear_all();
+    g_mix_atten.reset();
+    g_output_health.reset();
+    g_output_log_gate.reset(1800u, 8u);
+    g_replace_loss = {};
+    g_stock_snapshot = {};
+    g_health_log_gate = {};
+    g_window_minimized = false;
+    g_pending_audio_pump = false;
+    g_audio_stream = &queued;
+    queued = 0;
+    queue_error = open_error = resume_error = put_error = clear_error = stall_drain = false;
+    destroy_count = 0u;
+    loss_count = 0u;
+    health_count = 0u;
+    allow_health_logs = false;
+    last_loss.clear();
+    last_health.clear();
+    std::memset(manager, 0, sizeof(manager));
+    std::memset(voices, 0, sizeof(voices));
+
+    const bool size_abi = build >= 27601761;
+    if (build >= 27601761)
+        layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B60, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A7C};
+    else if (build >= 27290801)
+        layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B20, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A3C};
+    else if (build == 27267753)
+        layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B00, 0xEFCC, 0x54, 0x60, 0x68, 0x6C, 0x74, 0xE4, 0x298, 0x1A1C};
+    else
+        layout = {0x1A98, 0x1AB8, 0x1B40, 0x1AE0, 0xEF0C, 0x40, 0x4C, 0x54, 0x58, 0x60, 0xD0, 0x270, 0x19FC};
+
+    matched = voices + layout.stride;
+    matched2 = nullptr;
+    field<uint8_t*>(manager, layout.vector) = voices;
+    if (size_abi) field<size_t>(manager, layout.vector + 8) = 2u;
+    else field<uint8_t*>(manager, layout.vector + 8) = voices + 2u * layout.stride;
+    manager[layout.cab] = 1u;
+    field<int32_t>(manager, layout.cab + 4) = 1;
+    field<void*>(matched, 0) = matched;
+    field<void*>(matched, 0x30) = matched;
+    field<const char*>(matched, 0x10) = "truck";
+    field<size_t>(matched, 0x18) = 5u;
+    field<float>(matched, layout.left) = field<float>(matched, layout.right) = 0.65f;
+    field<float>(matched, layout.idle) = 700.f;
+    field<float>(matched, layout.rpm) = field<float>(matched, layout.target) = 700.f;
+    g_output_health.on_stream_opened();
+
+    // 1) Failed WAV bank load -> Replace Stock MUST preserve stock audio continuously!
+    const int32_t truck_idx = g_pool.find_profile_index("truck_v8");
+    assert(truck_idx >= 0);
+    g_pool.request_profile_bank_load(static_cast<uint32_t>(truck_idx));
+    assert(g_pool.pop_next_bank_request() == truck_idx);
+    g_pool.publish_bank_load_result(static_cast<uint32_t>(truck_idx), false);
+    for (int i = 0; i < 8; ++i) {
+        tick();
+        assert(stock == 1.f && nonzero == 0);
+    }
+
+    // 2) Silent (all-zero) WAV bank -> open & draining stream MUST NOT suppress stock audio!
+    static int16_t silent_pcm[1024]{};
+    dt_audio::WavClip silent_clip{silent_pcm, 1024u};
+    g_pool.profiles[truck_idx].bank.idle_ext = silent_clip;
+    g_pool.profiles[truck_idx].bank.idle_cab = silent_clip;
+    g_pool.profiles[truck_idx].bank.mid_ext = silent_clip;
+    g_pool.profiles[truck_idx].bank.mid_cab = silent_clip;
+    g_pool.profiles[truck_idx].bank.high_ext = silent_clip;
+    g_pool.profiles[truck_idx].bank.high_cab = silent_clip;
+    g_pool.profiles[truck_idx].bank.loaded = true;
+    g_pool.publish_bank_load_result(static_cast<uint32_t>(truck_idx), true);
+    clear_stock_mirror_slots();
+    for (int i = 0; i < 8; ++i) {
+        tick();
+        assert(stock == 1.f && nonzero == 0 && !g_output_health.audible_pcm);
+    }
+
+    // 3) Real truck_v8 WAV bank -> Replace Stock engages cleanly at steady idle!
+    g_pool.init_builtin_profiles();
+    g_pool.settings.stock_mode = DT_ENG_STOCK_REPLACE;
+    g_pool.settings.master_gain = 1.f;
+    publish_stock_mode();
+    clear_stock_mirror_slots();
+    g_pool.request_profile_bank_load(static_cast<uint32_t>(truck_idx));
+    const int32_t job = g_pool.pop_next_bank_request();
+    assert(job == truck_idx);
+    process_single_bank_request(job);
+    for (int i = 0; i < 8; ++i) tick();
+    assert(stock == 0.f && nonzero > 0 && g_output_health.audible_pcm && g_output_health.last_peak_pcm > 0u);
+
+    // 4) Window resize, Alt+Enter fullscreen, focus loss/gain, skipped scene_post frames:
+    //    audio MUST NOT stall, mute, or falsely suppress stock audio.
+    for (uint32_t ev : {
+        dt_eng_fallback::kSdlEventWindowResized,
+        dt_eng_fallback::kSdlEventWindowPixelSizeChanged,
+        dt_eng_fallback::kSdlEventWindowFocusLost,
+        dt_eng_fallback::kSdlEventWindowEnterFullscreen,
+        dt_eng_fallback::kSdlEventWindowDisplayChanged,
+        dt_eng_fallback::kSdlEventWindowLeaveFullscreen,
+        dt_eng_fallback::kSdlEventWindowFocusGained,
+    }) {
+        push_sdl_event(ev);
+        tick();
+        assert(!g_window_minimized && stock == 0.f && nonzero > 0);
+    }
+    // Simulated swapchain recreate skipping scene_post for 2 frames -> fallback flush keeps audio alive!
+    tick(true);
+    tick(true);
+    tick(false);
+    assert(stock == 0.f && nonzero > 0);
+
+    // True minimize -> mutes replacement (at most 512 B cosine fade-out) & restores stock; direct ENTER_FULLSCREEN clears minimize!
+    push_sdl_event(dt_eng_fallback::kSdlEventWindowMinimized);
+    tick();
+    assert(g_window_minimized && stock == 1.f && bytes_put <= 512);
+    tick();
+    assert(g_window_minimized && stock == 1.f && nonzero == 0 && bytes_put == 0);
+    push_sdl_event(dt_eng_fallback::kSdlEventWindowEnterFullscreen);
+    tick();
+    assert(!g_window_minimized && stock == 0.f && nonzero > 0);
+
+    // 5) Audio device events:
+    //    a) Recording device removal -> zero disruption to playback!
+    push_sdl_event(dt_eng_fallback::kSdlEventAudioDeviceRemoved, true);
+    assert(g_output_health.is_producing_audio());
+    tick();
+    assert(stock == 0.f && nonzero > 0);
+
+    //    b) Playback device removal while stream stays healthy/migrated -> immediate stock fallback,
+    //       then recovers on the next frame once drain is observed!
+    push_sdl_event(dt_eng_fallback::kSdlEventAudioDeviceRemoved, false);
+    assert(!g_output_health.is_producing_audio());
+    for (int i = 0; i < 32; ++i) assert(hook_audio_mix_block(manager, 32) == 0.75f);
+    assert(stock == 1.f); // Immediate 0-ms fallback before even waiting for next main tick!
+    tick();
+    assert(stock == 0.f && nonzero > 0);
+
+    //    c) Playback device disconnect with stalled queue -> stays stock=1.0 through stall timeout,
+    //       destroys stream, then playback device ADDED clears retry cooldown for immediate reopen!
+    stall_drain = true;
+    push_sdl_event(dt_eng_fallback::kSdlEventAudioDeviceRemoved, false);
+    const unsigned prev_destroys = destroy_count;
+    for (int i = 0; i < 32; ++i) {
+        tick();
+        assert(stock == 1.f);
+    }
+    assert(destroy_count > prev_destroys && g_audio_stream == nullptr);
+    assert(g_output_health.last_fail_stage == dt_eng_fallback::kOutStalled);
+    stall_drain = false;
+    push_sdl_event(dt_eng_fallback::kSdlEventAudioDeviceAdded, false);
+    tick(); // Immediately reopens & pushes first chunk (no drain yet -> stock stays 1.0)
+    assert(g_audio_stream != nullptr && stock == 1.f && nonzero > 0);
+    tick(); // Drain observed -> Replace re-engages!
+    assert(stock == 0.f && nonzero > 0);
+
+    // 6) Explicit SDL open / resume / put / clear failures -> safe audible stock fallback & recovery!
+    put_error = true;
+    tick();
+    assert(stock == 1.f && g_audio_stream == nullptr && g_output_health.last_fail_stage == dt_eng_fallback::kOutPutFailed);
+    put_error = false;
+    open_error = true;
+    push_sdl_event(dt_eng_fallback::kSdlEventAudioDeviceAdded, false);
+    tick();
+    assert(stock == 1.f && g_audio_stream == nullptr && g_output_health.last_fail_stage == dt_eng_fallback::kOutOpenFailed);
+    open_error = false;
+    resume_error = true;
+    push_sdl_event(dt_eng_fallback::kSdlEventAudioDeviceAdded, false);
+    tick();
+    assert(stock == 1.f && g_audio_stream == nullptr && g_output_health.last_fail_stage == dt_eng_fallback::kOutResumeFailed);
+    resume_error = false;
+    push_sdl_event(dt_eng_fallback::kSdlEventAudioDeviceAdded, false);
+    tick();
+    tick();
+    assert(stock == 0.f && nonzero > 0);
+
+    clear_error = true;
+    push_sdl_event(dt_eng_fallback::kSdlEventWindowMinimized);
+    tick();
+    assert(stock == 1.f && g_audio_stream == nullptr && g_output_health.last_fail_stage == dt_eng_fallback::kOutClearFailed);
+    clear_error = false;
+    push_sdl_event(dt_eng_fallback::kSdlEventWindowRestored);
+    push_sdl_event(dt_eng_fallback::kSdlEventAudioDeviceAdded, false);
+    tick();
+    tick();
+    assert(stock == 0.f && nonzero > 0);
+
+    // 7) Off (stock_mode=0) / Blend (stock_mode=1) / Replace (stock_mode=2) + opt-in Audio health log
+    allow_health_logs = true;
+    g_diagnostics_logging = true;
+    dt_control_settings::now_ms += dt_eng_diag::HealthLogGate::kIntervalMs;
+    tick();
+    assert(health_count == 1u);
+    assert(last_health.find("mode=2") != std::string::npos);
+    assert(last_health.find("ready=1") != std::string::npos);
+    assert(last_health.find("stream_open=1 draining=1 pushed=1") != std::string::npos);
+    assert(last_health.find("audible=1 peak_pcm=") != std::string::npos);
+    assert(last_health.find("win_min=0") != std::string::npos);
+
+    svc_set_stock_mode(DT_ENG_STOCK_BLEND);
+    tick();
+    assert(stock == 0.55f && nonzero > 0);
+    svc_set_stock_mode(DT_ENG_STOCK_CUSTOM_ONLY);
+    tick();
+    assert(stock == 1.f && nonzero == 0);
+    svc_set_stock_mode(DT_ENG_STOCK_REPLACE);
+    tick();
+    assert(stock == 0.f && nonzero > 0);
+    g_diagnostics_logging = false;
+    allow_health_logs = false;
+
+    // 8) Crowded world: 40 distant low-gain running trucks + active player cab truck at slot 41.
+    //    Verifies low_gain_keys stack overflow fix under ASan AND cab priority past 32 voices!
+    constexpr size_t kCrowdTotal = 42u;
+    constexpr size_t kCabIdx = 41u;
+    for (size_t i = 1u; i < kCabIdx; ++i) {
+        uint8_t* v = voices + i * layout.stride;
+        field<void*>(v, 0) = v;
+        field<void*>(v, 0x30) = v;
+        field<const char*>(v, 0x10) = "truck";
+        field<size_t>(v, 0x18) = 5u;
+        field<float>(v, layout.idle) = 700.f;
+        field<float>(v, layout.rpm) = field<float>(v, layout.target) = 700.f;
+        field<float>(v, layout.left) = field<float>(v, layout.right) = 0.0001f; // Below 0.001f exterior floor!
+    }
+    matched = voices + kCabIdx * layout.stride;
+    field<void*>(matched, 0) = matched;
+    field<void*>(matched, 0x30) = matched;
+    field<const char*>(matched, 0x10) = "truck";
+    field<size_t>(matched, 0x18) = 5u;
+    field<float>(matched, layout.idle) = 700.f;
+    field<float>(matched, layout.rpm) = field<float>(matched, layout.target) = 700.f;
+    field<float>(matched, layout.left) = field<float>(matched, layout.right) = 0.65f;
+    if (size_abi) field<size_t>(manager, layout.vector + 8) = kCrowdTotal;
+    else field<uint8_t*>(manager, layout.vector + 8) = voices + kCrowdTotal * layout.stride;
+    manager[layout.cab] = 1u;
+    field<int32_t>(manager, layout.cab + 4) = static_cast<int32_t>(kCabIdx);
+    tick();
+    tick();
+    assert(stock == 0.f && nonzero > 0 && g_stock_snapshot.in_cab == 1u);
+
+    clear_stock_mirror_slots();
+    release_owned_allocs();
+}
 }
 
 int main(int argc, char** argv) {
     assert(argc == 4);
-    static int calls, thunks;
+    static int calls, thunks, services;
     DtHostApi api{};
     api.api_version = DT_HOST_API_VERSION;
     api.struct_size = sizeof(api);
@@ -457,9 +774,13 @@ int main(int argc, char** argv) {
     api.resolve_rva = [](uint32_t) -> void* { return nullptr; };
     api.hook_call = [](uint32_t, uint32_t, void*, void**) -> uint32_t { ++calls; return DT_MOD_OK; };
     api.hook_sdl_thunk = [](uint32_t, uint32_t, void*, void**) -> uint32_t { ++thunks; return DT_MOD_OK; };
-    assert(dt_mod_init(&api) == DT_MOD_ERR_UNSUPPORTED_BUILD && !calls && !thunks);
+    api.register_service = [](const char*, uint32_t, const void*) -> uint32_t { ++services; return DT_MOD_OK; };
+    assert(dt_mod_init(&api) == DT_MOD_ERR_UNSUPPORTED_BUILD && !calls && !thunks && !services);
+    // Explicitly verify unsupported Public build 27535554 remains safely gated/disabled!
+    api.exe_sha256 = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
+    assert(dt_mod_init(&api) == DT_MOD_ERR_UNSUPPORTED_BUILD && !calls && !thunks && !services);
     api.exe_sha256 = argv[2];
-    assert(dt_mod_init(&api) == DT_MOD_OK && calls == 7 && thunks == 2);
+    assert(dt_mod_init(&api) == DT_MOD_OK && calls == 7 && thunks == 2 && services == 1);
     assert(g_pool.settings.stock_mode == DT_ENG_STOCK_REPLACE);
     const auto build = std::atoi(argv[1]);
     if (build == 27601761) assert(g_build == &kBuild27601761);
@@ -475,5 +796,6 @@ int main(int argc, char** argv) {
     exercise_stock_bridge(build, argv[3]);
     if (std::strcmp(argv[3], "hauler") == 0) {
         exercise_stock_trucks_crowded_world(build);
+        exercise_window_fullscreen_and_output_fallback(build);
     }
 }

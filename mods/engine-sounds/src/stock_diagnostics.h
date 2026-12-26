@@ -101,10 +101,12 @@ struct ReplaceLossLog {
     void format(char (&out)[N], const StockSnapshot& stock, uint32_t ready,
                 bool active_output, const dt_eng_fallback::SdlOutputHealth& output) const {
         const auto lost = lost_mirrors(stock, ready, output.last_fail_stage != dt_eng_fallback::kOutOk);
+        const bool silent_pcm = output.stream_open && output.stream_draining && output.pushed_any && !output.audible_pcm;
         const char* cause = !stock.audio_present ? "no-manager"
                           : !stock.mutex_acquired ? "no-lock"
                           : !lost ? "low-gain"
                           : !active_output ? "mixer-inactive"
+                          : silent_pcm ? "silent-pcm"
                           : !output.is_producing_audio() ? "sdl-not-ready"
                           : "mirror-inactive";
         out[0] = '\0';
@@ -130,6 +132,8 @@ struct ReplaceLossLog {
         field(" draining=", output.stream_draining);
         field(" pushed=", output.pushed_any);
         field(" last_fail_stage=", static_cast<uint32_t>(output.last_fail_stage));
+        field(" audible=", output.audible_pcm ? 1u : 0u);
+        field(" peak_pcm=", output.last_peak_pcm);
     }
 };
 
@@ -138,7 +142,8 @@ void format_health(char (&out)[N], const StockSnapshot& stock,
                    const dt_eng_mod::EngineVoicePool& pool,
                    const dt_eng_fallback::SdlOutputHealth& output,
                    const dt_eng_fallback::StockReadinessTable& readiness,
-                   uint32_t mirror_count) {
+                   uint32_t mirror_count,
+                   bool win_minimized = false) {
     out[0] = '\0';
     dt_eng_mod::cstr_append(out, N, "Audio health:");
     auto field = [&](const char* key, uint32_t value) {
@@ -188,6 +193,9 @@ void format_health(char (&out)[N], const StockSnapshot& stock,
     field(" pushed=", output.pushed_any ? 1u : 0u);
     field(" queued=", output.prev_queued_after_push > 0 ? static_cast<uint32_t>(output.prev_queued_after_push) : 0u);
     field(" last_fail_stage=", static_cast<uint32_t>(output.last_fail_stage));
+    field(" audible=", output.audible_pcm ? 1u : 0u);
+    field(" peak_pcm=", output.last_peak_pcm);
+    field(" win_min=", win_minimized ? 1u : 0u);
 }
 
 } // namespace dt_eng_diag

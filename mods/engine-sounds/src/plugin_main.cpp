@@ -952,6 +952,18 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
     if (ev) {
         const uint32_t type = *reinterpret_cast<const uint32_t*>(ev);
         g_window_minimized = dt_eng_fallback::update_window_minimized_from_sdl_event(type, g_window_minimized);
+        if (type == dt_eng_fallback::kSdlEventAudioDeviceAdded
+            || type == dt_eng_fallback::kSdlEventAudioDeviceRemoved
+            || type == dt_eng_fallback::kSdlEventAudioDeviceFormatChanged) {
+            const bool is_recording = (static_cast<const uint8_t*>(ev)[0x14u] != 0u);
+            const auto action = dt_eng_fallback::classify_sdl_audio_device_event(type, is_recording);
+            if (action == dt_eng_fallback::AudioDeviceEventAction::PlaybackRemovedOrChanged) {
+                g_stock_readiness.clear_all();
+                g_output_health.on_device_changed();
+            } else if (action == dt_eng_fallback::AudioDeviceEventAction::PlaybackAdded) {
+                g_output_health.on_device_added();
+            }
+        }
     }
     return true;
 }
@@ -991,9 +1003,19 @@ void handle_sdl_output_failure(dt_eng_fallback::OutputFailStage stage, int queue
 void clear_audio_stream_buffer() {
     g_pool.smoothed_master_gain = 0.0f;
     if (g_audio_stream && g_sdl_clear_audio) {
-        const bool had_queued = (!g_sdl_get_queued || g_sdl_get_queued(g_audio_stream) > 0);
-        if (had_queued) {
-            g_sdl_clear_audio(g_audio_stream);
+        int queued = 1;
+        if (g_sdl_get_queued) {
+            queued = g_sdl_get_queued(g_audio_stream);
+            if (queued < 0) {
+                handle_sdl_output_failure(dt_eng_fallback::kOutGetQueuedFailed, queued);
+                return;
+            }
+        }
+        if (queued > 0) {
+            if (!g_sdl_clear_audio(g_audio_stream)) {
+                handle_sdl_output_failure(dt_eng_fallback::kOutClearFailed, queued);
+                return;
+            }
             // Push a 128-frame (2.7 ms) cosine ramp from the last output sample to zero so
             // pause/minimize/mute transitions never cause an abrupt speaker pop.
             if (g_sdl_put_audio && (g_pool.last_out_l != 0 || g_pool.last_out_r != 0)) {
@@ -1006,7 +1028,10 @@ void clear_audio_stream_buffer() {
                     g_pump_pcm[f * 2u] = static_cast<int16_t>(sl * w);
                     g_pump_pcm[f * 2u + 1u] = static_cast<int16_t>(sr * w);
                 }
-                g_sdl_put_audio(g_audio_stream, g_pump_pcm, static_cast<int>(kFadeFrames * 4u));
+                if (!g_sdl_put_audio(g_audio_stream, g_pump_pcm, static_cast<int>(kFadeFrames * 4u))) {
+                    handle_sdl_output_failure(dt_eng_fallback::kOutPutFailed, 0);
+                    return;
+                }
             }
         }
     }
@@ -1061,9 +1086,12 @@ void pump_audio_stream(float dt) {
 
     int chunks = 0;
     int bytes_pushed = 0;
+    uint16_t max_peak_pcm = 0u;
     // 1024 stereo frames = 4096 bytes (~21.3 ms); target < 24576 bytes (~128 ms cushion survives frame hitches).
     while (queued >= 0 && queued < 24576 && chunks < 5) {
         g_pool.mix_pcm16_stereo(g_pump_pcm, 1024u);
+        const uint16_t pk = dt_eng_fallback::measure_pcm16_peak(g_pump_pcm, sizeof(g_pump_pcm) / sizeof(g_pump_pcm[0]));
+        if (pk > max_peak_pcm) max_peak_pcm = pk;
         if (!g_sdl_put_audio(g_audio_stream, g_pump_pcm, static_cast<int>(sizeof(g_pump_pcm)))) {
             handle_sdl_output_failure(dt_eng_fallback::kOutPutFailed, queued);
             return;
@@ -1072,7 +1100,7 @@ void pump_audio_stream(float dt) {
         bytes_pushed += static_cast<int>(sizeof(g_pump_pcm));
         ++chunks;
     }
-    g_output_health.record_after_push(queued, bytes_pushed);
+    g_output_health.record_after_push(queued, bytes_pushed, max_peak_pcm);
     if (g_output_health.is_producing_audio() && g_output_log_gate.notify_recovered(g_frame_seq)) {
         if (g_api && g_api->log) {
             g_api->log(DT_LOG_INFO, kLogTag, "SDL replacement audio stream recovered and draining; replacement active");
@@ -1122,12 +1150,14 @@ float WIN_ABI hook_sample_engine(void* audio_obj, void* voice) {
         const auto vp = reinterpret_cast<uintptr_t>(voice);
         const auto bp = reinterpret_cast<uintptr_t>(g_mix_voices_base);
         if (vp >= bp) {
+            constexpr size_t kStockVoiceStride2760 = 0x1B60u;
             constexpr size_t kStockVoiceStride2729 = 0x1B20u;
             constexpr size_t kStockVoiceStride2726 = 0x1B00u;
             constexpr size_t kStockVoiceStride2718 = 0x1AE0u;
             const size_t stride = g_build->voice_stride;
             const size_t diff = static_cast<size_t>(vp - bp);
-            const size_t idx = (stride == kStockVoiceStride2729) ? (diff / kStockVoiceStride2729)
+            const size_t idx = (stride == kStockVoiceStride2760) ? (diff / kStockVoiceStride2760)
+                             : (stride == kStockVoiceStride2729) ? (diff / kStockVoiceStride2729)
                              : (stride == kStockVoiceStride2726) ? (diff / kStockVoiceStride2726)
                              : (stride == kStockVoiceStride2718) ? (diff / kStockVoiceStride2718)
                              : (diff / stride);
@@ -1183,6 +1213,20 @@ float WIN_ABI hook_audio_mix_block(void* audio_obj, int frames) {
         if (scan_count > kMaxScannedStockVoices) scan_count = kMaxScannedStockVoices;
         for (size_t i = 0; i < scan_count; ++i) {
             g_mix_voice_to_slot[i] = 0xFFu;
+        }
+        // Always reserve slot 0 for the active cab vehicle so crowded worlds (>32 running machines)
+        // never crowd out the player's own vehicle from attenuation tracking.
+        const bool any_in_cab = (base[g_build->off_audio_any_in_cab] != 0u);
+        const int32_t cab_voice_idx = *reinterpret_cast<const int32_t*>(base + g_build->off_audio_cab_voice_idx);
+        if (any_in_cab && cab_voice_idx >= 0 && static_cast<size_t>(cab_voice_idx) < scan_count) {
+            const size_t ci = static_cast<size_t>(cab_voice_idx);
+            const uint8_t* cv = v_beg + ci * g_build->voice_stride;
+            if (read_voice_profile_locked(cv) != nullptr) {
+                g_mix_voice_to_slot[ci] = 0u;
+                voice_keys[0] = *reinterpret_cast<const uintptr_t*>(cv + 0x00u);
+                matched_mask |= 1u;
+                slot_count = 1u;
+            }
         }
         // Pack matched engines into the 32-slot attenuator so walkers, trailers, and
         // parked vehicles in AudioManager::voices never crowd out running machines past index 31.
@@ -1284,7 +1328,7 @@ void sync_stock_mirror_voices(float dt) {
         if (count > 0u) {
             if (count > kMaxScannedStockVoices) count = kMaxScannedStockVoices;
             g_stock_snapshot.stock_voices = static_cast<uint32_t>(count);
-            for (size_t i = 0; i < count && snap_n < kMaxStockMirrors; ++i) {
+            for (size_t i = 0; i < count; ++i) {
                 const uint8_t* v = v_beg + i * g_build->voice_stride;
                 const char* prof_id = read_voice_profile_locked(v);
                 if (!prof_id) continue;
@@ -1305,7 +1349,7 @@ void sync_stock_mirror_voices(float dt) {
                 if (g_diagnostics_logging || g_pool.settings.stock_mode == DT_ENG_STOCK_REPLACE)
                     g_stock_snapshot.observe(rpm, starter, running, in_cab, keep, rpm_target, idle_rpm);
                 if (!keep) {
-                    if (g_replace_loss.previous_mask && (running || rpm >= 50.0f))
+                    if (g_replace_loss.previous_mask && (running || rpm >= 50.0f) && low_gain_count < kMaxStockMirrors)
                         low_gain_keys[low_gain_count++] = key;
                     continue;
                 }
@@ -1318,7 +1362,7 @@ void sync_stock_mirror_voices(float dt) {
                         1.0f
                     );
                 }
-                g_mirror_snaps[snap_n++] = {
+                const StockMirrorSnap snap_entry{
                     key, prof_id, rpm, load, atten, pan_sin,
                     static_cast<uint8_t>(in_cab ? 1u : 0u),
                     static_cast<uint8_t>(running ? 1u : 0u),
@@ -1327,6 +1371,20 @@ void sync_stock_mirror_voices(float dt) {
                         && dt_eng::isfinite_f(idle_rpm) && idle_rpm > 1.f
                         && rpm <= idle_rpm * dt_eng_fallback::kStockLoopFadeFloor
                 };
+                if (snap_n < kMaxStockMirrors) {
+                    g_mirror_snaps[snap_n++] = snap_entry;
+                } else if (in_cab) {
+                    // Never drop the player's cab vehicle in a crowded world with >32 active machines.
+                    uint32_t victim = 0u;
+                    float min_atten = 1e9f;
+                    for (uint32_t j = 0u; j < kMaxStockMirrors; ++j) {
+                        if (g_mirror_snaps[j].in_cab == 0u && g_mirror_snaps[j].atten < min_atten) {
+                            min_atten = g_mirror_snaps[j].atten;
+                            victim = j;
+                        }
+                    }
+                    g_mirror_snaps[victim] = snap_entry;
+                }
             }
         }
         g_audio_mutex_unlock(mutex_ptr);
@@ -1459,7 +1517,7 @@ void log_audio_health() {
         if (g_stock_mirror_handles[s] != 0u) ++mirrors;
     }
     dt_eng_diag::format_health(g_health_log, g_stock_snapshot, g_pool,
-                              g_output_health, g_stock_readiness, mirrors);
+                              g_output_health, g_stock_readiness, mirrors, g_window_minimized);
     g_api->log(DT_LOG_INFO, kLogTag, g_health_log);
 }
 
@@ -1475,10 +1533,14 @@ void flush_pending_audio_with_pose(float x, float y, float z, float yaw, float d
 
 void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera,
                                 void* cam_rig, float dt, void* override_machine, uint8_t paused) {
-    // If scene_post did not run on the previous unmuted frame, flush audio using the fallback camera pose.
+    // If scene_post did not run on the previous unmuted frame, flush audio using the fallback camera pose
+    // only when still on the same world and still unmuted/unminimized.
     if (g_pending_audio_pump) {
         g_pending_audio_pump = false;
-        if (!g_pool.runtime_muted && !g_pool.settings.muted) {
+        const bool pre_muted = (world != g_last_world) || (paused != 0u)
+            || (g_menu_open_flag && *g_menu_open_flag != 0u)
+            || g_window_minimized || is_stock_audio_muted();
+        if (!pre_muted && !g_pool.runtime_muted && !g_pool.settings.muted) {
             flush_pending_audio_with_pose(
                 g_fallback_cam_pos[0], g_fallback_cam_pos[1], g_fallback_cam_pos[2],
                 g_fallback_cam_yaw, g_pending_audio_dt, g_has_fallback_cam
@@ -1534,7 +1596,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
 void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
     if (g_pending_audio_pump) {
         g_pending_audio_pump = false;
-        if (!g_pool.runtime_muted && !g_pool.settings.muted) {
+        if (!g_pool.runtime_muted && !g_pool.settings.muted && !g_window_minimized && !is_stock_audio_muted()) {
             float lx = g_fallback_cam_pos[0];
             float ly = g_fallback_cam_pos[1];
             float lz = g_fallback_cam_pos[2];
@@ -1773,6 +1835,9 @@ const char* svc_get_profile_id(uint32_t index) {
 }
 void svc_set_master_gain(float gain) {
     g_pool.settings.master_gain = dt_eng::clampf(gain, 0.0f, 1.5f);
+    if (g_pool.settings.master_gain <= 0.0001f) {
+        g_stock_readiness.clear_all();
+    }
     save_config(SettingsField::MasterGain);
 }
 float svc_get_master_gain() { return g_pool.settings.master_gain; }

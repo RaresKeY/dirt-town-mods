@@ -25,6 +25,9 @@ class EngineSoundsBuildTests(unittest.TestCase):
             [build for build, _ in pairs],
             ["27601761", "27489676", "27427751", "27397682", "27366926", "27314317", "27290801", "27267753", "27184849", "27140130"],
         )
+        # Unsupported Public build 27535554 must remain excluded/gated until verified.
+        self.assertNotIn("27535554", manifest["supported_steam_builds"])
+        self.assertNotIn("9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c", manifest["supported_exe_sha256"])
         for build, digest in pairs:
             self.assertEqual(KNOWN_STOCK_BUILDS[digest][0], build)
 
@@ -39,7 +42,8 @@ class EngineSoundsBuildTests(unittest.TestCase):
                 f"-I{ROOT / 'sdk'}", str(MOD / "tests/test_stock_bridge.cpp"), "-o", str(exe),
             ], check=True)
             for build, digest in zip(manifest["supported_steam_builds"], manifest["supported_exe_sha256"], strict=True):
-                for vehicle in ("hauler", "dozer"):
+                vehicles = ("hauler", "dozer", "truck", "hooklift") if build == "27601761" else ("hauler", "dozer")
+                for vehicle in vehicles:
                     with self.subTest(build=build, vehicle=vehicle):
                         subprocess.run([str(exe), build, digest, vehicle], cwd=MOD, check=True)
 
@@ -58,6 +62,7 @@ class EngineSoundsBuildTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
             )
+            self.assertLess(output.stat().st_size, 256 * 1024)
             messages = re.findall(
                 rb"Dirt Town Engine Sounds Mod v([^\x00 ]+) initialized", output.read_bytes()
             )

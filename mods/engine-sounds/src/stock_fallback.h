@@ -30,31 +30,86 @@ constexpr uint32_t kMaxStockVoices = 32u;
 constexpr float kStockRampStepPerSample = 1.0f / 288.0f; // ~6.0 ms anti-click linear ramp @ 48 kHz
 constexpr uint32_t kAudioRetryCooldownFrames = 180u;     // ~3 s backoff @ 60 FPS on SDL stream errors
 constexpr float kStallTimeoutSec = 0.50f;                // 500 ms of non-decreasing queue -> stalled stream
+constexpr float kSilentPushTimeoutSec = 0.15f;           // 150 ms of all-zero pushed PCM -> silent output fallback
 constexpr uint32_t kMaxStaleAudioFrames = 24000u;        // 500 ms @ 48 kHz without main-thread pump heartbeat
 
-// SDL3 SDL_EventType window event values (verified against SDL3 SDL_events.h & dirttown.exe):
-//   0x202 = SDL_EVENT_WINDOW_SHOWN
-//   0x206 = SDL_EVENT_WINDOW_RESIZED (must NOT trigger minimize mute!)
-//   0x209 = SDL_EVENT_WINDOW_MINIMIZED
-//   0x20A = SDL_EVENT_WINDOW_MAXIMIZED
-//   0x20B = SDL_EVENT_WINDOW_RESTORED
-//   0x20E = SDL_EVENT_WINDOW_FOCUS_GAINED
-constexpr uint32_t kSdlEventWindowShown       = 0x202u;
-constexpr uint32_t kSdlEventWindowResized     = 0x206u;
-constexpr uint32_t kSdlEventWindowMinimized   = 0x209u;
-constexpr uint32_t kSdlEventWindowMaximized   = 0x20Au;
-constexpr uint32_t kSdlEventWindowRestored    = 0x20Bu;
-constexpr uint32_t kSdlEventWindowFocusGained = 0x20Eu;
+// SDL3 SDL_EventType window & audio device event values (verified against SDL3 SDL_events.h):
+//   0x202  = SDL_EVENT_WINDOW_SHOWN
+//   0x203  = SDL_EVENT_WINDOW_HIDDEN
+//   0x204  = SDL_EVENT_WINDOW_EXPOSED
+//   0x205  = SDL_EVENT_WINDOW_MOVED
+//   0x206  = SDL_EVENT_WINDOW_RESIZED (must NOT trigger minimize mute!)
+//   0x207  = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+//   0x209  = SDL_EVENT_WINDOW_MINIMIZED
+//   0x20A  = SDL_EVENT_WINDOW_MAXIMIZED
+//   0x20B  = SDL_EVENT_WINDOW_RESTORED
+//   0x20E  = SDL_EVENT_WINDOW_FOCUS_GAINED
+//   0x20F  = SDL_EVENT_WINDOW_FOCUS_LOST
+//   0x213  = SDL_EVENT_WINDOW_DISPLAY_CHANGED
+//   0x216  = SDL_EVENT_WINDOW_OCCLUDED
+//   0x217  = SDL_EVENT_WINDOW_ENTER_FULLSCREEN
+//   0x218  = SDL_EVENT_WINDOW_LEAVE_FULLSCREEN
+//   0x1100 = SDL_EVENT_AUDIO_DEVICE_ADDED
+//   0x1101 = SDL_EVENT_AUDIO_DEVICE_REMOVED
+//   0x1102 = SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED
+constexpr uint32_t kSdlEventWindowShown            = 0x202u;
+constexpr uint32_t kSdlEventWindowHidden           = 0x203u;
+constexpr uint32_t kSdlEventWindowExposed          = 0x204u;
+constexpr uint32_t kSdlEventWindowMoved            = 0x205u;
+constexpr uint32_t kSdlEventWindowResized          = 0x206u;
+constexpr uint32_t kSdlEventWindowPixelSizeChanged = 0x207u;
+constexpr uint32_t kSdlEventWindowMinimized        = 0x209u;
+constexpr uint32_t kSdlEventWindowMaximized        = 0x20Au;
+constexpr uint32_t kSdlEventWindowRestored         = 0x20Bu;
+constexpr uint32_t kSdlEventWindowFocusGained      = 0x20Eu;
+constexpr uint32_t kSdlEventWindowFocusLost        = 0x20Fu;
+constexpr uint32_t kSdlEventWindowDisplayChanged   = 0x213u;
+constexpr uint32_t kSdlEventWindowOccluded         = 0x216u;
+constexpr uint32_t kSdlEventWindowEnterFullscreen  = 0x217u;
+constexpr uint32_t kSdlEventWindowLeaveFullscreen  = 0x218u;
+constexpr uint32_t kSdlEventAudioDeviceAdded         = 0x1100u;
+constexpr uint32_t kSdlEventAudioDeviceRemoved       = 0x1101u;
+constexpr uint32_t kSdlEventAudioDeviceFormatChanged = 0x1102u;
 
 inline bool update_window_minimized_from_sdl_event(uint32_t event_type, bool cur_minimized) {
     if (event_type == kSdlEventWindowMinimized) return true;
     if (event_type == kSdlEventWindowRestored
         || event_type == kSdlEventWindowMaximized
         || event_type == kSdlEventWindowShown
-        || event_type == kSdlEventWindowFocusGained) {
+        || event_type == kSdlEventWindowFocusGained
+        || event_type == kSdlEventWindowEnterFullscreen
+        || event_type == kSdlEventWindowLeaveFullscreen) {
         return false;
     }
     return cur_minimized;
+}
+
+enum class AudioDeviceEventAction : uint32_t {
+    None = 0u,
+    PlaybackRemovedOrChanged = 1u,
+    PlaybackAdded = 2u,
+};
+
+inline AudioDeviceEventAction classify_sdl_audio_device_event(uint32_t event_type, bool is_recording) {
+    if (is_recording) return AudioDeviceEventAction::None;
+    if (event_type == kSdlEventAudioDeviceRemoved || event_type == kSdlEventAudioDeviceFormatChanged) {
+        return AudioDeviceEventAction::PlaybackRemovedOrChanged;
+    }
+    if (event_type == kSdlEventAudioDeviceAdded) {
+        return AudioDeviceEventAction::PlaybackAdded;
+    }
+    return AudioDeviceEventAction::None;
+}
+
+inline uint16_t measure_pcm16_peak(const int16_t* pcm, size_t sample_count) {
+    if (!pcm) return 0u;
+    int32_t peak = 0;
+    for (size_t i = 0u; i < sample_count; ++i) {
+        int32_t v = static_cast<int32_t>(pcm[i]);
+        if (v < 0) v = -v;
+        if (v > peak) peak = v;
+    }
+    return static_cast<uint16_t>(peak > 32768 ? 32768 : peak);
 }
 
 enum OutputFailStage : uint32_t {
@@ -65,6 +120,7 @@ enum OutputFailStage : uint32_t {
     kOutGetQueuedFailed = 4u,
     kOutPutFailed       = 5u,
     kOutStalled         = 6u,
+    kOutClearFailed     = 7u,
 };
 
 inline const char* output_fail_stage_name(OutputFailStage stage) {
@@ -75,6 +131,7 @@ inline const char* output_fail_stage_name(OutputFailStage stage) {
     case kOutGetQueuedFailed: return "SDL_GetAudioStreamQueued failed";
     case kOutPutFailed:       return "SDL_PutAudioStreamData failed";
     case kOutStalled:         return "SDL audio stream stalled (no playback drain)";
+    case kOutClearFailed:     return "SDL_ClearAudioStream failed";
     default:                  return "ok";
     }
 }
@@ -132,13 +189,16 @@ struct BoundedLogGate {
 };
 
 // Main-thread health & drain tracker for the replacement SDL3 AudioStream.
-// Requires open + resumed + pushed PCM + observed drain before reporting is_producing_audio().
+// Requires open + resumed + pushed nonzero audible PCM + observed drain before reporting is_producing_audio().
 struct SdlOutputHealth {
     bool stream_open = false;
     bool stream_draining = false;
     bool pushed_any = false;
+    bool audible_pcm = false;
+    uint16_t last_peak_pcm = 0u;
     int prev_queued_after_push = 0;
     float stall_accum_s = 0.0f;
+    float silent_push_accum_s = 0.0f;
     uint32_t retry_cooldown_frames = 0u;
     OutputFailStage last_fail_stage = kOutOk;
 
@@ -146,8 +206,11 @@ struct SdlOutputHealth {
         stream_open = false;
         stream_draining = false;
         pushed_any = false;
+        audible_pcm = false;
+        last_peak_pcm = 0u;
         prev_queued_after_push = 0;
         stall_accum_s = 0.0f;
+        silent_push_accum_s = 0.0f;
         retry_cooldown_frames = 0u;
         last_fail_stage = kOutOk;
     }
@@ -164,8 +227,11 @@ struct SdlOutputHealth {
         stream_open = true;
         stream_draining = false;
         pushed_any = false;
+        audible_pcm = false;
+        last_peak_pcm = 0u;
         prev_queued_after_push = 0;
         stall_accum_s = 0.0f;
+        silent_push_accum_s = 0.0f;
         retry_cooldown_frames = 0u;
     }
 
@@ -174,22 +240,46 @@ struct SdlOutputHealth {
     // whether this open stream was already confirmed draining.
     void on_stream_cleared() {
         pushed_any = false;
+        audible_pcm = false;
+        last_peak_pcm = 0u;
         prev_queued_after_push = 0;
         stall_accum_s = 0.0f;
+        silent_push_accum_s = 0.0f;
     }
 
     void on_idle() {
         pushed_any = false;
+        audible_pcm = false;
+        last_peak_pcm = 0u;
         prev_queued_after_push = 0;
         stall_accum_s = 0.0f;
+        silent_push_accum_s = 0.0f;
+    }
+
+    // Playback device removal or format change: immediately revoke draining confidence so stock
+    // audio restores without waiting for the 500 ms stall watchdog; a healthy migrated stream
+    // confirms drain again on the very next active frame.
+    void on_device_changed() {
+        stream_draining = false;
+        stall_accum_s = 0.0f;
+    }
+
+    // New playback device connected: allow an immediate reopen attempt when currently closed.
+    void on_device_added() {
+        if (!stream_open) {
+            retry_cooldown_frames = 0u;
+        }
     }
 
     void on_failure(OutputFailStage stage) {
         stream_open = false;
         stream_draining = false;
         pushed_any = false;
+        audible_pcm = false;
+        last_peak_pcm = 0u;
         prev_queued_after_push = 0;
         stall_accum_s = 0.0f;
+        silent_push_accum_s = 0.0f;
         retry_cooldown_frames = kAudioRetryCooldownFrames;
         last_fail_stage = stage;
     }
@@ -215,10 +305,20 @@ struct SdlOutputHealth {
         return kOutOk;
     }
 
-    void record_after_push(int queued_after, int bytes_pushed) {
+    void record_after_push(int queued_after, int bytes_pushed, uint16_t peak_pcm = 1u) {
         prev_queued_after_push = (queued_after > 0) ? queued_after : 0;
         if (bytes_pushed > 0) {
             pushed_any = true;
+            last_peak_pcm = peak_pcm;
+            if (peak_pcm > 0u) {
+                audible_pcm = true;
+                silent_push_accum_s = 0.0f;
+            } else if (audible_pcm) {
+                silent_push_accum_s += static_cast<float>(bytes_pushed) * (1.0f / (48000.0f * 4.0f));
+                if (silent_push_accum_s >= kSilentPushTimeoutSec) {
+                    audible_pcm = false;
+                }
+            }
         }
         if (is_producing_audio()) {
             last_fail_stage = kOutOk;
@@ -226,7 +326,7 @@ struct SdlOutputHealth {
     }
 
     bool is_producing_audio() const {
-        return stream_open && stream_draining && pushed_any;
+        return stream_open && stream_draining && pushed_any && audible_pcm;
     }
 };
 

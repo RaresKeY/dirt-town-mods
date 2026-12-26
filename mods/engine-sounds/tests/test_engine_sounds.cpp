@@ -257,7 +257,7 @@ static void test_replace_loss_diagnostics() {
     assert(!log.lost_readiness(stock, 3u));
     assert(log.lost_readiness(stock, 1u));
     dt_eng_fallback::SdlOutputHealth output{};
-    output.stream_open = output.stream_draining = output.pushed_any = true;
+    output.stream_open = output.stream_draining = output.pushed_any = output.audible_pcm = true;
     char line[768];
     log.format(line, stock, 1u, true, output);
     assert(std::strstr(line, "gate=mirror-inactive prior_ready=2 ready=1"));
@@ -1148,7 +1148,48 @@ int main() {
             assert(min);
             min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowFocusGained, min);
             assert(!min);
-            std::printf("[PASS] SDL3 window minimize/restore event classification verified (0x206 RESIZED != 0x209 MINIMIZED)\n");
+            // Resize, pixel-size change, fullscreen toggle, display change, focus loss, and occlusion
+            // must NEVER latch minimize mute.
+            for (uint32_t ev : {
+                dt_eng_fallback::kSdlEventWindowResized,
+                dt_eng_fallback::kSdlEventWindowPixelSizeChanged,
+                dt_eng_fallback::kSdlEventWindowMoved,
+                dt_eng_fallback::kSdlEventWindowExposed,
+                dt_eng_fallback::kSdlEventWindowFocusLost,
+                dt_eng_fallback::kSdlEventWindowDisplayChanged,
+                dt_eng_fallback::kSdlEventWindowOccluded,
+                dt_eng_fallback::kSdlEventWindowHidden,
+                dt_eng_fallback::kSdlEventWindowEnterFullscreen,
+                dt_eng_fallback::kSdlEventWindowLeaveFullscreen,
+            }) {
+                min = dt_eng_fallback::update_window_minimized_from_sdl_event(ev, min);
+                assert(!min);
+            }
+            // Entering or leaving fullscreen directly from a minimized state clears minimize mute.
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowMinimized, min);
+            assert(min);
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowEnterFullscreen, min);
+            assert(!min);
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowMinimized, min);
+            assert(min);
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowLeaveFullscreen, min);
+            assert(!min);
+
+            // Audio device event classification: playback disconnect/format change triggers fallback;
+            // playback add wakes retry cooldown; recording/mic device events are ignored.
+            assert(dt_eng_fallback::classify_sdl_audio_device_event(dt_eng_fallback::kSdlEventAudioDeviceRemoved, false)
+                   == dt_eng_fallback::AudioDeviceEventAction::PlaybackRemovedOrChanged);
+            assert(dt_eng_fallback::classify_sdl_audio_device_event(dt_eng_fallback::kSdlEventAudioDeviceFormatChanged, false)
+                   == dt_eng_fallback::AudioDeviceEventAction::PlaybackRemovedOrChanged);
+            assert(dt_eng_fallback::classify_sdl_audio_device_event(dt_eng_fallback::kSdlEventAudioDeviceAdded, false)
+                   == dt_eng_fallback::AudioDeviceEventAction::PlaybackAdded);
+            assert(dt_eng_fallback::classify_sdl_audio_device_event(dt_eng_fallback::kSdlEventAudioDeviceRemoved, true)
+                   == dt_eng_fallback::AudioDeviceEventAction::None);
+            assert(dt_eng_fallback::classify_sdl_audio_device_event(dt_eng_fallback::kSdlEventAudioDeviceAdded, true)
+                   == dt_eng_fallback::AudioDeviceEventAction::None);
+            assert(dt_eng_fallback::classify_sdl_audio_device_event(dt_eng_fallback::kSdlEventWindowResized, false)
+                   == dt_eng_fallback::AudioDeviceEventAction::None);
+            std::printf("[PASS] SDL3 window/fullscreen/audio-device event classification verified\n");
         }
 
         // 18b) Bounded-rate failure & recovery log gate (no spam on repeated failures)
@@ -1337,7 +1378,7 @@ int main() {
                 assert(std::strstr(line, "snapshot=1 audio=1 lock=1 stock=3 matched=2 eligible=2 running=2"));
                 assert(std::strstr(line, "rpm_max=800 starter_max_milli=1000 rpm_target_max=810 idle_max=820"));
                 assert(std::strstr(line, "mirrors=2 mixed=1 ready=1 banks_ready=1 banks_loading=0 banks_failed=1"));
-                assert(std::strstr(line, "active_output=1 stream_open=1 draining=1 pushed=1 queued=24576 last_fail_stage=0"));
+                assert(std::strstr(line, "active_output=1 stream_open=1 draining=1 pushed=1 queued=24576 last_fail_stage=0 audible=1 peak_pcm=1 win_min=0"));
                 assert(!std::strstr(line, "100100") && !std::strstr(line, "hauler"));
                 char short_line[8];
                 dt_eng_diag::format_health(short_line, stock, fb_pool, health, readiness, 2u);
@@ -1581,6 +1622,66 @@ int main() {
                     for (int i = 0; i < 32; ++i) att.apply_to_voice_sample(0u, smp, ca, cb);
                 }
                 assert(!att.is_key_attenuated(0x9001u));
+            }
+            // Case 11: Nonzero audible PCM gating, silent-PCM fallback, device disconnect/add & clear failure
+            {
+                // measure_pcm16_peak must handle nullptr, zeros, negative values, and INT16_MIN without UB.
+                assert(dt_eng_fallback::measure_pcm16_peak(nullptr, 8u) == 0u);
+                const int16_t zeros[4] = {0, 0, 0, 0};
+                assert(dt_eng_fallback::measure_pcm16_peak(zeros, 4u) == 0u);
+                const int16_t extreme[4] = {0, -1234, 500, std::numeric_limits<int16_t>::min()};
+                assert(dt_eng_fallback::measure_pcm16_peak(extreme, 4u) == 32768u);
+
+                dt_eng_fallback::SdlOutputHealth sh{};
+                sh.on_stream_opened();
+                assert(sh.observe_queued_before_push(0, 1.0f / 60.0f) == dt_eng_fallback::kOutOk);
+                // Pushing all-zero PCM on a fresh stream MUST NOT mark output as producing audio even after drain!
+                sh.record_after_push(20480, 20480, 0u);
+                assert(sh.observe_queued_before_push(16384, 1.0f / 60.0f) == dt_eng_fallback::kOutOk);
+                sh.record_after_push(20480, 4096, 0u);
+                assert(sh.stream_open && sh.stream_draining && sh.pushed_any && !sh.audible_pcm);
+                assert(!sh.is_producing_audio());
+
+                // ReplaceLossLog must distinguish silent-pcm from sdl-not-ready!
+                dt_eng_diag::ReplaceLossLog rlog{};
+                rlog.previous_mask = 1u;
+                dt_eng_diag::StockSnapshot snap{};
+                snap.audio_present = snap.mutex_acquired = true;
+                snap.continuing_mask = 1u;
+                char dline[768];
+                rlog.format(dline, snap, 0u, true, sh);
+                assert(std::strstr(dline, "gate=silent-pcm") != nullptr);
+                assert(std::strstr(dline, "audible=0 peak_pcm=0") != nullptr);
+
+                // Nonzero PCM immediately enables is_producing_audio()!
+                assert(sh.observe_queued_before_push(16384, 1.0f / 60.0f) == dt_eng_fallback::kOutOk);
+                sh.record_after_push(20480, 4096, 2400u);
+                assert(sh.is_producing_audio() && sh.last_peak_pcm == 2400u);
+
+                // Sustained all-zero PCM (>= 150 ms = ~8 chunks of 4096 B) revokes audible_pcm!
+                for (int c = 0; c < 8; ++c) {
+                    assert(sh.observe_queued_before_push(16384, 1.0f / 60.0f) == dt_eng_fallback::kOutOk);
+                    sh.record_after_push(20480, 4096, 0u);
+                }
+                assert(!sh.audible_pcm && !sh.is_producing_audio());
+
+                // Restore audible PCM, then simulate playback device disconnect -> immediate 0-ms drain revoke!
+                sh.record_after_push(20480, 4096, 1800u);
+                assert(sh.is_producing_audio());
+                sh.on_device_changed();
+                assert(sh.stream_open && !sh.stream_draining && !sh.is_producing_audio());
+                // If migrated/healthy stream drains next frame, it recovers immediately!
+                assert(sh.observe_queued_before_push(16384, 1.0f / 60.0f) == dt_eng_fallback::kOutOk);
+                sh.record_after_push(20480, 4096, 1800u);
+                assert(sh.is_producing_audio());
+
+                // Clear-stream failure sets kOutClearFailed and retry cooldown; playback device add clears cooldown!
+                sh.on_failure(dt_eng_fallback::kOutClearFailed);
+                assert(!sh.is_producing_audio() && sh.last_fail_stage == dt_eng_fallback::kOutClearFailed);
+                assert(std::strstr(dt_eng_fallback::output_fail_stage_name(dt_eng_fallback::kOutClearFailed), "ClearAudioStream") != nullptr);
+                assert(sh.retry_cooldown_frames == dt_eng_fallback::kAudioRetryCooldownFrames);
+                sh.on_device_added();
+                assert(sh.retry_cooldown_frames == 0u && sh.can_attempt_open());
             }
             std::printf("[PASS] Replace Stock per-voice & SDL output readiness gating, fallback, recovery & lock-free stress verified\n");
         }
