@@ -76,7 +76,7 @@ EXPANDED_BUILDS = WORKSHOP_BUILDS | SLOT_PATCH_BUILDS["patch_staging_slot_bytes"
 
 # Share instruction boundaries with the porting tool so the next update
 # checks the same fields as the release audit.
-SET_TOOLS_BACKTRACK = {"27601761": 0xEC, "27489676": 0x20, "27427751": 0x20, "27397682": 0x23, "27366926": 0x21}
+SET_TOOLS_BACKTRACK = {"27601761": 0x20, "27489676": 0x20, "27427751": 0x20, "27397682": 0x23, "27366926": 0x21}
 VOLUME_SLIDERS = {
     "27601761": 0x12BF982,
     "27489676": 0x1397517,
@@ -103,7 +103,7 @@ POST_CHAIN_STARTS = {
     "27140130": 0xBCBC90,
 }
 BALANCE_READS = {
-    "27601761": 0x95924F,
+    "27601761": 0x96072F,
     "27489676": 0x990CA8,
     "27427751": 0x986577,
     "27397682": 0x978105,
@@ -1275,6 +1275,27 @@ def verify_disassembly_struct_contracts(
     else:
         passed.append(f"mp_cap_16p call_set_avatar_name @ 0x{san_site:X} -> 0x{san_tgt:X}")
 
+    # 7d. 27601761 mp_cap_16p SID2 not_host, SID3 World* %rsi, and BedReconcile %ebp/%edi contracts.
+    if build_id == "27601761":
+        expect_dis(
+            "mp_cap_16p SID2 not_host branch target (0xBBD0FF)",
+            0xBBD1D8,
+            0x20,
+            [(f"je 0x{pe.image_base + 0xBBD0FF:x}", rf"je\s+0x{pe.image_base + 0xBBD0FF:x}\b")],
+        )
+        expect_dis(
+            "mp_cap_16p SID3 peer_status World* in %rsi (+0x13D70)",
+            0xBD3BA0,
+            0x20,
+            [("World::steam_ids 0x13d70(%rsi,%rdx,8)", r"0x13d70\(%rsi,%rdx,8\)")],
+        )
+        expect_dis(
+            "mp_cap_16p BedReconcile world->tick +0x14E44 -> %ebp & seq -> %edi",
+            int(cap["bed_reconcile_stock_lo"]),  # type: ignore[arg-type]
+            0x18,
+            [("world->tick +0x14e44 -> %ebp", r"movl\s+0x14e44\(%rcx\),\s*%ebp"), ("bed_seq -> %edi", r"movl\s+\(%r8,%rax,4\),\s*%edi")],
+        )
+
     # 8. sim_hz float == 60.0f
     hz_bytes = pe.read_rva(int(ghost["sim_hz_float"]), 4)  # type: ignore[arg-type]
     if hz_bytes is None or struct.unpack("<f", hz_bytes)[0] != 60.0:
@@ -1595,6 +1616,37 @@ def verify_disassembly_struct_contracts(
     if len(fdt_rvas) != 1:
         errors.append(f"Rideable mods disagree on fixed_dt RVA: {[hex(x) for x in sorted(fdt_rvas)]}")
 
+    # 21b. Cross-plugin rideable avatar_seat_sync, Controls EDIT, and phys_destroy_body contracts
+    seat_sync_rvas = {
+        mod_label: int(prof["avatar_seat_sync"])  # type: ignore[arg-type]
+        for mod_label, prof in rideable_profs
+        if prof and "avatar_seat_sync" in prof
+    }
+    if len(set(seat_sync_rvas.values())) > 1:
+        errors.append(
+            "Rideable mods disagree on avatar_seat_sync RVA: "
+            + ", ".join(f"{k}=0x{v:X}" for k, v in sorted(seat_sync_rvas.items()))
+        )
+    elif seat_sync_rvas:
+        passed.append(f"Rideable avatar_seat_sync agreement (0x{next(iter(seat_sync_rvas.values())):X})")
+
+    if vf_prof and qh_prof:
+        for fld in (
+            "controls_scroll_end_site",
+            "controls_scroll_end_target",
+            "controls_auto_showing_site",
+            "controls_auto_showing_target",
+            "phys_destroy_body",
+        ):
+            if fld in vf_prof and fld in qh_prof and int(vf_prof[fld]) != int(qh_prof[fld]):  # type: ignore[arg-type]
+                errors.append(
+                    f"VF vs QH-400 disagree on {fld}: VF=0x{int(vf_prof[fld]):X} != QH-400=0x{int(qh_prof[fld]):X}"
+                )
+        if int(qh_prof.get("controls_scroll_end_site", 0)) == int(qh_prof.get("controls_auto_showing_site", 0)):  # type: ignore[arg-type]
+            errors.append("QH-400 controls_scroll_end_site == controls_auto_showing_site")
+        else:
+            passed.append("VF/QH-400 Controls EDIT & phys_destroy_body agreement")
+
     # 22. Vehicle Framework GrainSystem dual-build contracts (setTools, spawnDedup, spawnRaw, World offsets)
     if vf_prof and "grain_set_tools_site" in vf_prof:
         gs_off = int(vf_prof["off_world_grains"])  # type: ignore[arg-type]
@@ -1612,7 +1664,7 @@ def verify_disassembly_struct_contracts(
         expect_dis(
             "GrainSystem::spawnGrainDedup dedup table +0x2C8/+0x2D0",
             dedup_rva,
-            0x80 if build_id == "27601761" else 0x40,
+            0xE0 if build_id == "27601761" else 0x40,
             [("dedup_end +0x2d0", r"0x2d0\("), ("dedup_begin +0x2c8", r"0x2c8\(")],
         )
         expect_dis(
