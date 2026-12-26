@@ -8,6 +8,7 @@
  */
 
 #include "mp_cap_16p.h"
+#include "mp_chain_net_opt.h"
 #include "mp_ghost_state_opt.h"
 
 #include <atomic>
@@ -1183,11 +1184,140 @@ void run_microbenchmarks() {
 
 } // namespace
 
+void test_16p_full_lifecycle_disconnect_reuse_and_sync_boundaries() {
+    // Full 16-player lifecycle: 5th join (slot 4), 9th join (slot 8), 16th join (slot 15),
+    // 17th rejection (slot 16), upper-slot disconnect & reuse, plus vehicle/terrain/tow boundaries.
+    struct Peer { uint64_t conn; int32_t slot; };
+    Peer peers_storage[16]{};
+    uint8_t* peer_ptrs[16]{};
+    ExtendedTables tbl{};
+    tbl.clear_all();
+    MpSharedState st{};
+    clear_shared_state_for_slot(st, -1);
+
+    HoldPair base_hp[kBaseSlots];
+    uint64_t base_sid[kBaseSlots]{};
+    for (uint32_t i = 0; i < kBaseSlots; ++i) {
+        base_hp[i] = {-1, -1};
+        base_sid[i] = 0ull;
+    }
+    base_sid[0] = 76561198000001000ull; // host at slot 0
+
+    // Join players 1..15 sequentially (testing 5th player = slot 4, 9th = slot 8, 16th = slot 15).
+    for (uint32_t s = 1u; s < kMaxPlayers; ++s) {
+        const BankRoute route = route_slot(s);
+        if (s < kBaseSlots) {
+            assert(route.kind == BankKind::Base && route.index == s);
+            base_sid[s] = 76561198000001000ull + s;
+        } else {
+            assert(route.kind == BankKind::Extended && route.index == s - kBaseSlots);
+            tbl.steam_ids[route.index] = 76561198000001000ull + s;
+            assert(ext_bed_deposit_accept(st, s * 2u, s, 1u, false));
+            tbl.bed_grain_mass[s * 2u][route.index] = 3.5f + static_cast<float>(s);
+            assert(replay_window_accept_ref(tbl.replay[0][route.index], 100u + s));
+        }
+        assert(write_hold_pair_16(base_hp, tbl.hold_pairs, s, {static_cast<int32_t>(50 + s), static_cast<int32_t>(s)}));
+        assert(can_ban_slot_16(base_sid, tbl.steam_ids, static_cast<int32_t>(s)));
+
+        // Direct P2P link between slot s and host (bit 0) + neighbor (bit s-1).
+        const uint16_t mask = static_cast<uint16_t>(1u | (1u << (s - 1u)));
+        const ExtP2pMaskPacket pkt = make_ext_p2p_mask_packet(mask);
+        uint8_t lo = 0u;
+        assert(apply_incoming_p2p_packet(
+            st, static_cast<int32_t>(s), &lo, reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt)));
+        st.peer_queued_bytes[s] = 1024u * s;
+        st.peer_f2_synced[s] = 1u;
+
+        peers_storage[s - 1u] = {0x1000ull + s, static_cast<int32_t>(s)};
+        peer_ptrs[s - 1u] = reinterpret_cast<uint8_t*>(&peers_storage[s - 1u]);
+
+        if (s == 4u || s == 8u || s == 15u) {
+            const JoinSnapshot snap = join_snapshot(true, 0, peer_ptrs, peer_ptrs + s);
+            assert(!snap.pending && !snap.duplicate && !snap.invalid);
+            assert(snap.remote_slots == static_cast<uint16_t>(((1u << (s + 1u)) - 1u) & ~1u));
+        }
+    }
+
+    // 17th player (slot 16) MUST be rejected across every guard & table.
+    assert(route_slot(16u).kind == BankKind::OutOfRange);
+    assert(!write_hold_pair_16(base_hp, tbl.hold_pairs, 16u, {777, 1}));
+    assert(!can_ban_slot_16(base_sid, tbl.steam_ids, 16));
+    assert(read_steam_id_16(base_sid, tbl.steam_ids, 16u) == 0ull);
+    assert(!ext_bed_deposit_accept(st, 0u, 16u, 1u, true));
+    uint32_t auth_oob = 99u;
+    assert(!ext_bed_reconcile_seq(st, 0u, 16u, auth_oob));
+    {
+        const ExtP2pMaskPacket pkt = make_ext_p2p_mask_packet(0xFFFFu);
+        uint8_t lo_sentinel = 0xAAu;
+        // 0xF1 is consumed safely so stock NetRecvDispatch never sees it, while OOB slot 16 writes nothing.
+        assert(apply_incoming_p2p_packet(
+            st, 16, &lo_sentinel, reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt)));
+        assert(lo_sentinel == 0xAAu);
+    }
+    Peer p17{0x9999ull, 16};
+    peer_ptrs[15] = reinterpret_cast<uint8_t*>(&p17);
+    const JoinSnapshot snap17 = join_snapshot(true, 0, peer_ptrs, peer_ptrs + 16);
+    assert(snap17.invalid);
+
+    // Disconnect upper slots 8, 12, 15 and verify complete state scrub without disturbing other slots.
+    st.peer_p2p_mask16[9] = static_cast<uint16_t>((1u << 8) | (1u << 12) | (1u << 15) | (1u << 4));
+    for (uint32_t gone : {8u, 12u, 15u}) {
+        tbl.clear_slot(gone);
+        clear_shared_state_for_slot(st, static_cast<int32_t>(gone));
+        const uint32_t ext = gone - kBaseSlots;
+        assert(tbl.steam_ids[ext] == 0ull);
+        assert(tbl.hold_pairs[ext].machine_idx == -1 && tbl.hold_pairs[ext].part_idx == -1);
+        assert(tbl.bed_grain_mass[gone * 2u][ext] == 0.0f);
+        assert(tbl.replay[0][ext].active == 0u);
+        assert(!can_ban_slot_16(base_sid, tbl.steam_ids, static_cast<int32_t>(gone)));
+        assert(st.peer_p2p_mask16[gone] == 0u && st.peer_ext_p2p_capable[gone] == 0u);
+        assert(st.peer_queued_bytes[gone] == 0u && st.peer_f2_synced[gone] == 0u);
+        assert(st.ext_bed_seq[gone * 2u][ext] == 0u && st.ext_bed_zero_dirty[gone * 2u] == 1u);
+    }
+    // Slot 9's mask had bits 8, 12, 15 stripped while keeping bit 4 intact!
+    assert(st.peer_p2p_mask16[9] == static_cast<uint16_t>(1u << 4));
+    // Surviving upper slot 14 remains intact.
+    assert(read_steam_id_16(base_sid, tbl.steam_ids, 14u) == 76561198000001014ull);
+    assert(read_hold_pair_16(base_hp, tbl.hold_pairs, 14u).machine_idx == 64);
+
+    // Re-join fresh players into reused upper slots 8, 12, 15 -> zero stale state or replay rejection.
+    for (uint32_t reused : {8u, 12u, 15u}) {
+        const uint32_t ext = reused - kBaseSlots;
+        tbl.steam_ids[ext] = 76561198000009000ull + reused;
+        assert(write_hold_pair_16(base_hp, tbl.hold_pairs, reused, {static_cast<int32_t>(200 + reused), 3}));
+        assert(ext_bed_deposit_accept(st, reused * 2u, reused, 1u, false));
+        assert(replay_window_accept_ref(tbl.replay[0][ext], 1u));
+        assert(read_steam_id_16(base_sid, tbl.steam_ids, reused) == 76561198000009000ull + reused);
+        assert(read_hold_pair_16(base_hp, tbl.hold_pairs, reused).machine_idx == static_cast<int32_t>(200 + reused));
+    }
+
+    // Vehicle (0x05) active-body boundary and tow (ChainOwnerHistory) sync boundaries across slots 4, 8, 15.
+    uint8_t mach[0x280]{};
+    for (uint32_t b = 0; b < 5u; ++b) {
+        const uint64_t id_w = 0x3F80000000000000ull;
+        std::memcpy(mach + 0x10u + b * 0x40u + 0x20u, &id_w, 8u);
+    }
+    assert(mach05_active_body_count(mach) == 0u);
+    mach[0x10u + 4u * 0x40u] = 1u;
+    assert(mach05_active_body_count(mach) == 5u);
+
+    ChainOwnerHistory tow_hist{};
+    tow_hist.reset();
+    const uintptr_t chain_key = 0x40001000u;
+    assert(tow_hist.evaluate_line_pull_gate(chain_key, 4, 4, 100, 100));
+    // Ownership handoff: slot 4 -> slot 8 -> slot 15 (15-tick grace strictly enforced, slot 16 rejected).
+    assert(tow_hist.evaluate_line_pull_gate(chain_key, 8, 4, 110, 105));
+    assert(!tow_hist.evaluate_line_pull_gate(chain_key, 8, 4, 126, 120)); // > 15 ticks after handoff
+    assert(tow_hist.evaluate_line_pull_gate(chain_key, 15, 8, 130, 125));
+    assert(!tow_hist.evaluate_line_pull_gate(chain_key, 15, 16, 131, 130)); // invalid 17th slot
+}
+
 int main() {
     test_build_layouts_and_relay_bounds();
     test_fifth_peer_transitions();
     test_16p_tables_and_routing();
     test_16p_hold_pairs_and_steam_ids_readers();
+    test_16p_full_lifecycle_disconnect_reuse_and_sync_boundaries();
     test_ext_opcodes_stock_safety();
     test_f1_p2p_sync_and_16bit_relay_suppression();
     test_f2_bed_deposit_reconcile_and_cleanup();

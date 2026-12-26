@@ -189,7 +189,7 @@ constexpr MpCapProfile kMpCap27601761 = {
      0x78u, 0x03u, 0x00u, 0x00u},
     {0x48u, 0x83u, 0xECu, 0x28u, 0x4Cu, 0x8Bu, 0x51u, 0x08u, 0x4Cu, 0x8Bu, 0x01u},
     0xBA589Au, 0xBA5BB3u, 0xBC4FADu, 0xBCE357u,
-    {},
+    {0xB89F23u},
     0xBC46C0u, 0xBC47F6u,
     {0x41u, 0x83u, 0xFDu, 0x03u}, {0x41u, 0x83u, 0xFDu, 0x0Fu},
     {0x83u, 0xFEu, 0x07u}, {0x83u, 0xFEu, 0x0Fu}, 3u,
@@ -2472,6 +2472,32 @@ __attribute__((naked)) void dt_cap_bed_reconcile_staging_asm() {
     );
 }
 
+// Build 27601761 BedReconcile loads world->tick into %ebp and deposit_seq into %edi (swapped vs earlier staging).
+__attribute__((naked)) void dt_cap_bed_reconcile_27601761_asm() {
+    __asm__ __volatile__(
+        "cmpl $7, %%eax\n\t"
+        "jbe 1f\n\t"
+        "cmpl $16, %%eax\n\t"
+        "jae 2f\n\t"
+        "movl 0x14E44(%%rcx), %%ebp\n\t"
+        "xorl %%edi, %%edi\n\t"
+        "cmpl $512, %%edx\n\t"
+        "jae 3f\n\t"
+        "subl $8, %%eax\n\t"
+        "shll $3, %%edx\n\t"
+        "addl %%eax, %%edx\n\t"
+        "movq dt_cap_ext_bed_seq_ptr(%%rip), %%rax\n\t"
+        "movl (%%rax,%%rdx,4), %%edi\n\t"
+        "3:\n\t"
+        "jmp *dt_cap_bed_reconcile_cont_hi(%%rip)\n\t"
+        "1:\n\t"
+        "jmp *dt_cap_bed_reconcile_stock_lo(%%rip)\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_bed_reconcile_ret(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
 // Build 27601761 SteamID / Roster / HoldPair / GrainStore trampolines (0x13D70, 0x13DB0, 0xF810, 0x144C8).
 __attribute__((naked)) void dt_cap_steamid_write_27601761_asm() {
     __asm__ __volatile__(
@@ -3210,8 +3236,8 @@ __asm__(
     "emit_dt_cap_sid2_ban_backend dt_cap_sid2_ban_backend_27489676_asm, 0x15C50\n"
     "emit_dt_cap_sid2_ban_backend dt_cap_sid2_ban_backend_27601761_asm, 0x13D70\n"
 
-    // Build 27267753 SID3: Net peer status SteamID lookup (%r15 = World*, %edx = slot, out %r9, 0x15EF0).
-    ".macro emit_dt_cap_sid3_peer_status symbol, steam_ids\n"
+    // Build 27267753+ SID3: Net peer status SteamID lookup (World* in %r15 on <=27489676, %rsi on 27601761; %edx = slot, out %r9).
+    ".macro emit_dt_cap_sid3_peer_status symbol, steam_ids, world_reg=%r15\n"
     ".globl \\symbol\n"
     ".def \\symbol; .scl 2; .type 32; .endef\n"
     ".seh_proc \\symbol\n"
@@ -3219,7 +3245,7 @@ __asm__(
     "  .seh_endprologue\n"
     "  cmpl $8, %edx\n"
     "  jae 1f\n"
-    "  movq \\steam_ids(%r15,%rdx,8), %r9\n"
+    "  movq \\steam_ids(\\world_reg,%rdx,8), %r9\n"
     "  jmp *dt_cap_sid3_cont(%rip)\n"
     "1:\n"
     "  cmpl $16, %edx\n"
@@ -3237,7 +3263,7 @@ __asm__(
     "emit_dt_cap_sid3_peer_status dt_cap_sid3_peer_status_27397682_asm, 0x159F0\n"
     "emit_dt_cap_sid3_peer_status dt_cap_sid3_peer_status_27427751_asm, 0x15BB0\n"
     "emit_dt_cap_sid3_peer_status dt_cap_sid3_peer_status_27489676_asm, 0x15C50\n"
-    "emit_dt_cap_sid3_peer_status dt_cap_sid3_peer_status_27601761_asm, 0x13D70\n"
+    "emit_dt_cap_sid3_peer_status dt_cap_sid3_peer_status_27601761_asm, 0x13D70, %rsi\n"
 );
 
 namespace {
@@ -4008,6 +4034,17 @@ static uint32_t install_27601761_recipient_limits(const DtHostApi* api, const Mp
     DT_CAP_CHECK_OK(api->patch_bytes(p.player_ownership_slot_guard, kExpOwnership, kNewOwnership,
                                      sizeof(kExpOwnership)), "player_ownership_slot");
 
+    // Outlined roster slot filter (0xB89F23): stock drops all roster entries with slot > 7.
+    constexpr uint8_t kExpRosterFilter27601761[] = {
+        0x83u, 0xF8u, 0x07u, 0x0Fu, 0x87u, 0xA4u, 0x00u, 0x00u, 0x00u,
+    };
+    constexpr uint8_t kNewRosterFilter27601761[] = {
+        0x83u, 0xF8u, 0x0Fu, 0x0Fu, 0x87u, 0xA4u, 0x00u, 0x00u, 0x00u,
+    };
+    DT_CAP_CHECK_OK(api->patch_bytes(p.roster_slot_filters[0], kExpRosterFilter27601761,
+                                     kNewRosterFilter27601761, sizeof(kExpRosterFilter27601761)),
+                    "roster_filter_27601761");
+
     // Roster warning comparison (0xBC46C0) and printed capacity argument (0xBC6713) are split on 27601761.
     constexpr uint8_t kExpRosterWarnCmp[] = {0x83u, 0xFEu, 0x03u};
     constexpr uint8_t kNewRosterWarnCmp[] = {0x83u, 0xFEu, 0x0Fu};
@@ -4314,7 +4351,7 @@ uint32_t init_mp_cap_16p(const DtHostApi* api) {
     } else if (is_27601761) {
         dt_cap_sid1_skip = api->resolve_rva(0x12411A8u);
         dt_cap_sid2_oob = api->resolve_rva(0xBBD0F6u);
-        dt_cap_sid2_not_host = api->resolve_rva(0xBBD020u);
+        dt_cap_sid2_not_host = api->resolve_rva(0xBBD0FFu);
         dt_cap_sid2_cont = api->resolve_rva(0xBBD1F1u);
 
         static constexpr uint8_t kExpSid1BanUi27601761[25] = {
@@ -4733,7 +4770,7 @@ uint32_t init_mp_cap_16p(const DtHostApi* api) {
     };
     DT_CAP_CHECK_OK(api->hook_jump(
         p.bed_reconcile_guard, kExpBedReconcileGuard, sizeof(kExpBedReconcileGuard),
-        reinterpret_cast<void*>(is_27601761 ? &dt_cap_bed_reconcile_staging_asm<0x14E44u>
+        reinterpret_cast<void*>(is_27601761 ? &dt_cap_bed_reconcile_27601761_asm
                               : is_27489676 ? &dt_cap_bed_reconcile_staging_asm<0x171E4u>
                               : is_27427751 ? &dt_cap_bed_reconcile_staging_asm<0x17144u>
                               : is_27397682 ? &dt_cap_bed_reconcile_staging_asm<0x16F84u>

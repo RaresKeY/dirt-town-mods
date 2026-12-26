@@ -42,10 +42,25 @@ DT_MS_ABI uint8_t dt_stock_build_and_solve(void*, void* line_raw) {
     *reinterpret_cast<int32_t*>(line + 0xbb0 + ld) += 1;
     return 1u;
 }
-DT_MS_ABI uint8_t dt_stock_solve_velocity_constraint(void*, void*) { return 1u; }
+static int g_stock_vel_calls = 0;
+static int g_shape_bounds_calls = 0;
+
+DT_MS_ABI uint8_t dt_stock_solve_velocity_constraint(void*, void*) {
+    ++g_stock_vel_calls;
+    return 1u;
+}
 }  // extern "C"
 
 namespace {
+
+static DT_MS_ABI void* mock_shape_get_local_bounds(dt_chain::JoltAABox* sret, const void*) {
+    ++g_shape_bounds_calls;
+    if (sret) {
+        sret->min_v[0] = -1.0f; sret->min_v[1] = -1.0f; sret->min_v[2] = -1.0f; sret->min_v[3] = 0.0f;
+        sret->max_v[0] = 1.0f;  sret->max_v[1] = 1.0f;  sret->max_v[2] = 1.0f;  sret->max_v[3] = 0.0f;
+    }
+    return sret;
+}
 
 void test_contact_sort_small_medium_large() {
     using namespace dt_chain;
@@ -131,12 +146,127 @@ void test_build_and_solve_hard_cap() {
     assert(g_stock_bas_calls == calls_before + 1);
 }
 
+void test_line_gate_epoch_invalidation_and_handoff_shock() {
+    using namespace dt_chain;
+    alignas(16) uint8_t fake_line[0xC00]{};
+    const size_t ld = dt_chain_state.line_tail_delta;
+
+    // Set up steady vectors (v_trial == v_lin, lam_prev == lam_cur, unilateral mask).
+    DVec3 v_trial_buf[4]{};
+    DVec3 v_lin_buf[4]{};
+    double lam_prev_buf[4] = {1.0, 2.0, 0.0, 0.0};
+    double lam_cur_buf[4] = {1.0, 2.0, 0.0, 0.0};
+    uint8_t is_uni_buf[4] = {1u, 1u, 1u, 1u};
+
+    auto set_vec = [&](size_t off, auto* ptr, size_t n) {
+        using T = std::remove_pointer_t<decltype(ptr)>;
+        auto* rv = reinterpret_cast<RawVec<T>*>(fake_line + off);
+        rv->begin = ptr;
+        rv->end = ptr + n;
+        rv->cap = ptr + n;
+    };
+    set_vec(0x7f8 + ld, v_trial_buf, 4);
+    set_vec(0x810 + ld, v_lin_buf, 4);
+    set_vec(0x9b0 + ld, lam_cur_buf, 4);
+    set_vec(0x9c8 + ld, lam_prev_buf, 4);
+    set_vec(0x2d8 + 0xa0, is_uni_buf, 4);
+
+    int world_a = 10, world_b = 20;
+
+    // 1. Steady Build #1 in World A marks line_gate_slots[idx] steady (needs_build2 == 0).
+    *reinterpret_cast<int32_t*>(fake_line + 0xbb0 + ld) = 0;
+    fake_line[0x799 + ld] = 0;
+    fake_line[0x79a + ld] = 0;
+    dt_chain_build_and_solve_gate(&world_a, fake_line);
+    assert(*reinterpret_cast<int32_t*>(fake_line + 0xbb0 + ld) == 1);
+
+    // Call #2 in same World A gates cleanly (sets lambda_converged = 1, fully_converged = 1).
+    fake_line[0x799 + ld] = 0;
+    fake_line[0x79a + ld] = 0;
+    dt_chain_build_and_solve_gate(&world_a, fake_line);
+    assert(fake_line[0x799 + ld] == 1 && fake_line[0x79a + ld] == 1);
+
+    // 2. Save/reload to World B reusing the EXACT same fake_line address bumps cache_epoch!
+    //    Re-entering Call #2 with build_count==1 MUST NOT treat the stale World A slot as steady.
+    *reinterpret_cast<int32_t*>(fake_line + 0xbb0 + ld) = 1;
+    fake_line[0x799 + ld] = 0;
+    fake_line[0x79a + ld] = 0;
+    v_trial_buf[0].v[0] = 1.0;  // Large velocity delta (dv^2 = 1.0 > 0.2025)
+    dt_chain_build_and_solve_gate(&world_b, fake_line);
+    assert(fake_line[0x799 + ld] == 0);  // Must NOT gate Build #2 across world/save reload!
+
+    // 3. Co-op ownership handoff (shown-to-solved shock): unilateral contact activates (> 0.10)
+    //    on Build #1 -> MUST set needs_build2 = 1 and force Build #2!
+    v_trial_buf[0].v[0] = 0.0;
+    lam_prev_buf[2] = 0.0;
+    lam_cur_buf[2] = 2.5;
+    *reinterpret_cast<int32_t*>(fake_line + 0xbb0 + ld) = 0;
+    fake_line[0x799 + ld] = 0;
+    dt_chain_build_and_solve_gate(&world_b, fake_line);
+    assert(*reinterpret_cast<int32_t*>(fake_line + 0xbb0 + ld) == 1);
+
+    v_trial_buf[0].v[0] = 0.8;  // Shock still active on Call #2
+    fake_line[0x799 + ld] = 0;
+    dt_chain_build_and_solve_gate(&world_b, fake_line);
+    assert(fake_line[0x799 + ld] == 0);  // Build #2 ran ungated!
+
+    // 4. Velocity-step skip & shape bbox cache epoch invalidation across save/reload.
+    alignas(16) uint8_t coupled_body[0xe0]{};
+    alignas(16) uint8_t fake_body[0x80]{};
+    alignas(16) float mp_vel[8] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const uintptr_t shape_vt[6] = {
+        0u, 0u, 0u, 0u, reinterpret_cast<uintptr_t>(&mock_shape_get_local_bounds), 0u
+    };
+    const uintptr_t* fake_shape = shape_vt;
+    *reinterpret_cast<const void**>(fake_body + 0x50) = &fake_shape;
+    *reinterpret_cast<const float**>(fake_body + 0x58) = mp_vel;
+    *reinterpret_cast<const uint8_t**>(coupled_body + 0x08) = fake_body;
+    double v_prev_buf[6] = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+    *reinterpret_cast<const uint8_t**>(fake_line + 0x8f0 + ld) = coupled_body;
+    *reinterpret_cast<const uint8_t**>(fake_line + 0x8f8 + ld) = coupled_body + sizeof(coupled_body);
+    set_vec(0x9f8 + ld, v_prev_buf, 6);
+
+    // solve_calls < 2 -> NEVER skips (calls stock).
+    g_stock_vel_calls = 0;
+    *reinterpret_cast<int32_t*>(fake_line + 0xba4 + ld) = 1;
+    fake_line[0x799 + ld] = 1;
+    fake_line[0x79a + ld] = 1;
+    fake_line[0x79b + ld] = 0;
+    assert(dt_chain_solve_velocity_constraint(&world_b, fake_line) == 1u);
+    assert(g_stock_vel_calls == 1);
+
+    // solve_calls == 2 with tiny angular jitter -> skips AND caches shape bbox radius for current epoch.
+    mp_vel[4] = 1.0e-5f;
+    g_shape_bounds_calls = 0;
+    *reinterpret_cast<int32_t*>(fake_line + 0xba4 + ld) = 2;
+    assert(dt_chain_solve_velocity_constraint(&world_b, fake_line) == 0u);
+    assert(g_stock_vel_calls == 1 && g_shape_bounds_calls == 1);
+    assert(dt_chain_solve_velocity_constraint(&world_b, fake_line) == 0u);
+    assert(g_shape_bounds_calls == 1);  // Hit g_shape_bbox_cache in same world
+
+    // World switch (save/reload) invalidates g_shape_bbox_cache -> re-queries GetLocalBounds cleanly!
+    int world_c = 30;
+    *reinterpret_cast<int32_t*>(fake_line + 0xbb0 + ld) = 4;
+    dt_chain_build_and_solve_gate(&world_c, fake_line);
+    fake_line[0x799 + ld] = 1;
+    fake_line[0x79a + ld] = 1;
+    assert(dt_chain_solve_velocity_constraint(&world_c, fake_line) == 0u);
+    assert(g_shape_bounds_calls == 2);
+
+    // Co-op ownership shock (large linear dv > skip_tol) -> MUST call stock!
+    mp_vel[0] = 2.0f;
+    assert(dt_chain_solve_velocity_constraint(&world_c, fake_line) == 1u);
+    assert(g_stock_vel_calls == 2);
+}
+
 }  // namespace
 
 int main() {
     test_contact_sort_small_medium_large();
     test_contact_cache_epoch_invalidation_on_world_switch();
     test_build_and_solve_hard_cap();
+    test_line_gate_epoch_invalidation_and_handoff_shock();
     std::printf("ALL tow_pipeline host tests PASSED.\n");
     return 0;
 }

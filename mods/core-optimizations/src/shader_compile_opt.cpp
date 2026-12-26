@@ -18,22 +18,12 @@
  *     pre-compiles the top 15 slowest stock compute shaders (84%+ of cold compute
  *     time) during audio/menu startup directly into Layer A's Parked cache.
  *
- *   Layer C — Parallel Async Graphics & Compute PSO Compilation:
- *     Dirt Town's statically linked SDL3 D3D12 backend:
- *       - D3D12_CreateGraphicsPipeline (0x151E7F0 on 27184849) and
- *         D3D12_CreateComputePipeline (0x15197C0) read ONLY immutable
- *         D3D12Renderer fields (+0x70 ID3D12Device*, +0x78 D3D12SerializeRootSignature,
- *         +0x80 semanticName, +0x98 debug_mode), allocate private heap structs, and
- *         call thread-safe ID3D12Device::CreateRootSignature and
- *         Create{Graphics,Compute}PipelineState with ZERO mutable writes to
- *         D3D12Renderer or global state.
- *     By default on Wine and Proton, graphics misses compile on the caller
- *     after concurrent graphics PSO creation was observed in a crash stack.
- *     Eligible D3D12 DXIL graphics & compute pipelines compile in parallel on
- *     the unified worker pool using LPT scheduling (largest shader bytecode first),
- *     returning opaque future tokens immediately from Create*Pipeline. Bind*Pipeline
- *     uses a lock-free 2-instruction fast path (range check + atomic acquire load),
- *     falling back to on-demand work-stealing or CV wait only if bound before ready.
+ *   Layer C — Parallel Async Compute (and Opt-In Graphics) PSO Compilation:
+ *     By default on both native Windows and Wine/Proton, graphics cache misses
+ *     compile synchronously on the caller thread (`ComputeOnly` mode) while
+ *     Layer A caches both graphics and compute PSOs and Layers B+C pre-warm
+ *     and asynchronously compile eligible D3D12 DXIL compute pipelines. Opt-in
+ *     async graphics (`DT_SHADER_ASYNC_PSO=on`) remains available for testing.
  *     Workers NEVER invoke SDL_ReleaseGPU*; all releases run on the caller thread.
  */
 
@@ -84,7 +74,7 @@ constexpr DWORD kPageReadWrite = 0x04u;
 constexpr DWORD kInfinite = 0xFFFFFFFFu;
 constexpr size_t kMaxPathLen = 512u;
 constexpr size_t kMaxPrewarmDxilBytes = 2u * 1024u * 1024u;
-constexpr size_t kDeferredShaderCap = 1024u;
+constexpr size_t kDeferredShaderCap = 2048u;
 
 inline HANDLE invalid_handle() {
     return reinterpret_cast<HANDLE>(~uintptr_t{0});
@@ -537,18 +527,20 @@ uint8_t* copy_bytes_alloc(const uint8_t* src, size_t size) {
 // Deferred Shader Release Helper (Main-Thread Drain, Zero Worker Releases)
 // ============================================================================
 
+void push_deferred_shader_locked(void* device, void* shader) {
+    size_t cnt = __atomic_load_n(&g_deferred_shader_count, __ATOMIC_RELAXED);
+    if (cnt < kDeferredShaderCap) {
+        g_deferred_shaders[cnt++] = {device, shader};
+        __atomic_store_n(&g_deferred_shader_count, cnt, __ATOMIC_RELEASE);
+    }
+}
+
 void unpin_gfx_shaders(void* device, void* vs, void* fs) {
     SrwGuard guard(g_shader_lock);
-    size_t cnt = g_deferred_shader_count;
-    if (vs && g_shader_table.unpin_and_check_release(vs, device)) {
-        if (cnt < kDeferredShaderCap)
-            g_deferred_shaders[cnt++] = {device, vs};
-    }
-    if (fs && g_shader_table.unpin_and_check_release(fs, device)) {
-        if (cnt < kDeferredShaderCap)
-            g_deferred_shaders[cnt++] = {device, fs};
-    }
-    __atomic_store_n(&g_deferred_shader_count, cnt, __ATOMIC_RELEASE);
+    if (vs && g_shader_table.unpin_and_check_release(vs, device))
+        push_deferred_shader_locked(device, vs);
+    if (fs && g_shader_table.unpin_and_check_release(fs, device))
+        push_deferred_shader_locked(device, fs);
 }
 
 void drain_deferred_shaders(void* filter_device = nullptr) {
@@ -559,7 +551,7 @@ void drain_deferred_shaders(void* filter_device = nullptr) {
         size_t n = 0u;
         {
             SrwGuard guard(g_shader_lock);
-            size_t cnt = g_deferred_shader_count;
+            size_t cnt = __atomic_load_n(&g_deferred_shader_count, __ATOMIC_RELAXED);
             if (!filter_device) {
                 while (cnt > 0u && n < 32u)
                     batch[n++] = g_deferred_shaders[--cnt];
@@ -879,7 +871,7 @@ void* resolve_gfx_future(size_t slot) {
                 auto& e = g_gfx_cache.entries[slot];
                 ++e.waiters;
                 SleepConditionVariableSRW(&g_pipe_cv, &g_pipe_lock, kInfinite, 0u);
-                --e.waiters;
+                g_gfx_cache.end_wait_and_reclaim(slot);
                 continue;
             }
             // Steal: compile directly on calling thread outside locks.
@@ -919,7 +911,7 @@ void* resolve_cmp_future(size_t slot) {
                 auto& e = g_cmp_cache.entries[slot];
                 ++e.waiters;
                 SleepConditionVariableSRW(&g_pipe_cv, &g_pipe_lock, kInfinite, 0u);
-                --e.waiters;
+                g_cmp_cache.end_wait_and_reclaim(slot);
                 continue;
             }
             device = g_cmp_cache.entries[slot].device;
@@ -1026,10 +1018,7 @@ void* DT_WIN_ABI hook_create_gfx_pipe(void* device, const SdlGpuGraphicsPipeline
             if (g_shader_table.lookup_and_pin(info->fragment_shader, device, fs_key, true)) {
                 pinned = true;
             } else if (g_shader_table.unpin_and_check_release(info->vertex_shader, device)) {
-                size_t cnt = g_deferred_shader_count;
-                if (cnt < kDeferredShaderCap)
-                    g_deferred_shaders[cnt++] = {device, info->vertex_shader};
-                __atomic_store_n(&g_deferred_shader_count, cnt, __ATOMIC_RELEASE);
+                push_deferred_shader_locked(device, info->vertex_shader);
             }
         }
     }
@@ -1051,19 +1040,14 @@ void* DT_WIN_ABI hook_create_gfx_pipe(void* device, const SdlGpuGraphicsPipeline
                     queued_async = true;
                     pinned = false; // Job now owns both shader pins.
                 } else {
-                    // Should never happen (pre-validated), roll back cleanly.
-                    auto& e = g_gfx_cache.entries[slot];
-                    e.device = nullptr;
-                    e.group_hash = 0u;
-                    e.compile = CompileState::Empty;
-                    e.owner = OwnerState::None;
+                    g_gfx_cache.rollback_reserved_async(slot);
                     slot = kInvalidCacheSlot;
                 }
             }
         }
     }
     if (queued_async)
-        WakeConditionVariable(&g_pipe_cv);
+        WakeAllConditionVariable(&g_pipe_cv);
 
     if (evict_handle && evict_dev)
         g_orig_release_gfx_pipe(evict_dev, evict_handle);
@@ -1149,7 +1133,7 @@ void* DT_WIN_ABI hook_create_cmp_pipe(void* device, const SdlGpuComputePipelineC
         && info->code != nullptr
         && info->code_size > 0u
         && info->code_size <= kMaxPrewarmDxilBytes
-        && info->entrypoint != nullptr;
+        && compute_entrypoint_fits(info->entrypoint);
 
     if (async_ok) {
         uint8_t* code_copy = copy_bytes_alloc(info->code, info->code_size);
@@ -1169,17 +1153,14 @@ void* DT_WIN_ABI hook_create_cmp_pipe(void* device, const SdlGpuComputePipelineC
                             queued = true;
                             code_copy = nullptr; // Job now owns buffer.
                         } else {
-                            auto& e = g_cmp_cache.entries[slot];
-                            e.device = nullptr;
-                            e.compile = CompileState::Empty;
-                            e.owner = OwnerState::None;
+                            g_cmp_cache.rollback_reserved_async(slot);
                             slot = kInvalidCacheSlot;
                         }
                     }
                 }
             }
             if (queued)
-                WakeConditionVariable(&g_pipe_cv);
+                WakeAllConditionVariable(&g_pipe_cv);
             if (code_copy)
                 VirtualFree(code_copy, 0u, kMemRelease);
             if (evict_handle && evict_dev)
@@ -1354,7 +1335,7 @@ uint32_t init_shader_compile_opt(const DtHostApi* api) {
     g_shader_table.clear();
     g_gfx_cache.reset();
     g_cmp_cache.reset();
-    g_deferred_shader_count = 0u;
+    __atomic_store_n(&g_deferred_shader_count, 0u, __ATOMIC_RELEASE);
     g_pool_started_device = nullptr;
     g_pool_device = nullptr;
     __atomic_store_n(&g_pool_active_device, nullptr, __ATOMIC_RELEASE);

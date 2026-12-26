@@ -36,15 +36,15 @@ void check_impl(bool cond, const char* expr, int line) {
 #define CHECK(expr) check_impl((expr), #expr, __LINE__)
 
 static void test_shader_async_mode() {
-    for (const char* value : {static_cast<const char*>(nullptr), "", "auto", "onwards"}) {
-        CHECK(choose_shader_async_mode(false, value) == ShaderAsyncMode::GraphicsAndCompute);
+    for (const char* value : {static_cast<const char*>(nullptr), "", "auto", "onwards", "compute", "CMP"}) {
+        CHECK(choose_shader_async_mode(false, value) == ShaderAsyncMode::ComputeOnly);
         CHECK(choose_shader_async_mode(true, value) == ShaderAsyncMode::ComputeOnly);
     }
     for (const char* value : {"off", "0", "FALSE", "No"}) {
         CHECK(choose_shader_async_mode(false, value) == ShaderAsyncMode::Disabled);
         CHECK(choose_shader_async_mode(true, value) == ShaderAsyncMode::Disabled);
     }
-    for (const char* value : {"on", "1", "TRUE", "Yes"}) {
+    for (const char* value : {"on", "1", "TRUE", "Yes", "gfx", "ALL"}) {
         CHECK(choose_shader_async_mode(false, value) == ShaderAsyncMode::GraphicsAndCompute);
         CHECK(choose_shader_async_mode(true, value) == ShaderAsyncMode::GraphicsAndCompute);
     }
@@ -775,7 +775,9 @@ static void test_multithreaded_async_gfx_cmp_and_teardown() {
 
                     if (kind == 1) {
                         auto& e = gfx->entries[slot];
-                        void* real = mock_compile_gfx(e.job.info);
+                        void* real = ((iter & 1) && ((slot % 11u) == 0u))
+                            ? nullptr
+                            : mock_compile_gfx(e.job.info);
                         void* vs = e.job.pinned_vs;
                         void* fs = e.job.pinned_fs;
                         uint8_t held = e.job.pins_held;
@@ -789,7 +791,9 @@ static void test_multithreaded_async_gfx_cmp_and_teardown() {
                         pipe_cv.notify_all();
                     } else if (kind == 2) {
                         auto& e = cmp->entries[slot];
-                        void* real = mock_compile_cmp(e.job.info);
+                        void* real = ((iter & 1) && ((slot % 13u) == 0u))
+                            ? nullptr
+                            : mock_compile_cmp(e.job.info);
                         uint8_t* buf = e.job.owned_code;
                         e.job.clear();
                         delete[] buf;
@@ -918,7 +922,7 @@ static void test_multithreaded_async_gfx_cmp_and_teardown() {
                         if (act == ResolveAction::Wait) {
                             ++gfx->entries[slot].waiters;
                             pipe_cv.wait(lk);
-                            --gfx->entries[slot].waiters;
+                            gfx->end_wait_and_reclaim(slot);
                             continue;
                         }
                     }
@@ -939,7 +943,8 @@ static void test_multithreaded_async_gfx_cmp_and_teardown() {
                     break;
                 }
             }
-            CHECK(real != nullptr);
+            if ((iter & 1) == 0)
+                CHECK(real != nullptr);
         }
 
         for (size_t i = 0; i < 10u; ++i) {
@@ -957,7 +962,7 @@ static void test_multithreaded_async_gfx_cmp_and_teardown() {
                         if (act == ResolveAction::Wait) {
                             ++cmp->entries[slot].waiters;
                             pipe_cv.wait(lk);
-                            --cmp->entries[slot].waiters;
+                            cmp->end_wait_and_reclaim(slot);
                             continue;
                         }
                     }
@@ -974,7 +979,8 @@ static void test_multithreaded_async_gfx_cmp_and_teardown() {
                     break;
                 }
             }
-            CHECK(real != nullptr);
+            if ((iter & 1) == 0)
+                CHECK(real != nullptr);
         }
 
         // Release all tokens (Menu -> Site transition while workers are still active!),
@@ -988,8 +994,10 @@ static void test_multithreaded_async_gfx_cmp_and_teardown() {
         for (size_t i = 0; i < 20u; ++i) {
             std::lock_guard<std::mutex> lk(pipe_mtx);
             size_t s = gfx->lookup_parked_for_checkout(dev, gfx_keys[i]);
-            CHECK(s != kInvalidCacheSlot);
-            CHECK(gfx->release_token(s, dev));
+            if ((iter & 1) == 0)
+                CHECK(s != kInvalidCacheSlot);
+            if (s != kInvalidCacheSlot)
+                CHECK(gfx->release_token(s, dev));
         }
 
         // Tear down device mid-flight (just like DestroyGPUDevice)!
@@ -1080,10 +1088,238 @@ static void test_inflight_group_dedup() {
     std::printf("[PASS] test_inflight_group_dedup\n");
 }
 
+static void test_cold_pso_modes_failure_and_uaf_safety() {
+    // 1. Strict SDL3 D3D12 bounds & fail-closed guards on graphics/compute jobs and pinned shader overwrite.
+    {
+        SdlVertexBufferDesc vbs_17[17]{};
+        for (uint32_t i = 0; i < 17u; ++i)
+            vbs_17[i] = {i, 16u, 0u, 0u};
+        SdlVertexAttribute attrs_33[33]{};
+        for (uint32_t i = 0; i < 33u; ++i)
+            attrs_33[i] = {i, 0u, 11u, i * 4u};
+        SdlGpuVertexInputState vi_17vb{vbs_17, 17u, attrs_33, 1u};
+        SdlGpuVertexInputState vi_33attr{vbs_17, 1u, attrs_33, 33u};
+        CHECK(!vs_inputs_satisfied(0x1u, vi_17vb));
+        CHECK(!vs_inputs_satisfied(0x1u, vi_33attr));
+
+        // Duplicate VB slot or out-of-range VB slot (>= 16) must fail closed.
+        SdlVertexBufferDesc vbs_dup[2] = {{0u, 16u, 0u, 0u}, {0u, 16u, 0u, 0u}};
+        SdlVertexAttribute a0 = {0u, 0u, 11u, 0u};
+        CHECK(!vs_inputs_satisfied(0x1u, SdlGpuVertexInputState{vbs_dup, 2u, &a0, 1u}));
+
+        SdlVertexBufferDesc vbs_oob[1] = {{16u, 16u, 0u, 0u}};
+        CHECK(!vs_inputs_satisfied(0x1u, SdlGpuVertexInputState{vbs_oob, 1u, &a0, 1u}));
+
+        // Sparse VB slot where vbs[0].slot == 2 and va.buffer_slot == 2 (buffer_slot >= num_vertex_buffers).
+        SdlVertexBufferDesc vbs_sparse[1] = {{2u, 16u, 0u, 0u}};
+        SdlVertexAttribute a_sparse = {0u, 2u, 11u, 0u};
+        CHECK(!vs_inputs_satisfied(0x1u, SdlGpuVertexInputState{vbs_sparse, 1u, &a_sparse, 1u}));
+
+        // AsyncGfxJob::populate_from enforces identical bounds.
+        AsyncGfxJob job{};
+        SdlGpuGraphicsPipelineCreateInfo bad_info{};
+        bad_info.vertex_shader = reinterpret_cast<void*>(0x101);
+        bad_info.fragment_shader = reinterpret_cast<void*>(0x102);
+        bad_info.vertex_input_state = vi_17vb;
+        CHECK(!job.populate_from(bad_info, bad_info.vertex_shader, bad_info.fragment_shader));
+        bad_info.vertex_input_state = vi_33attr;
+        CHECK(!job.populate_from(bad_info, bad_info.vertex_shader, bad_info.fragment_shader));
+
+        // Compute entrypoint pre-validation.
+        CHECK(!compute_entrypoint_fits(nullptr));
+        CHECK(!compute_entrypoint_fits(""));
+        std::string ep127(127u, 'a');
+        std::string ep128(128u, 'b');
+        CHECK(compute_entrypoint_fits("main"));
+        CHECK(compute_entrypoint_fits(ep127.c_str()));
+        CHECK(!compute_entrypoint_fits(ep128.c_str()));
+
+        // ShaderHandleTable::insert refuses to overwrite a handle with pending async refs.
+        ShaderHandleTable<16> tbl{};
+        void* dev = reinterpret_cast<void*>(0xD000);
+        void* sh = reinterpret_cast<void*>(0xA000);
+        ShaderKey k1{{1u, 2u}, 64u, kSdlShaderFmtDxil, 0u, 0, 0, 0, 0, 0x1u};
+        ShaderKey k2{{3u, 4u}, 128u, kSdlShaderFmtDxil, 0u, 0, 0, 0, 0, 0x3u};
+        CHECK(tbl.insert(sh, dev, k1));
+        ShaderKey got{};
+        CHECK(tbl.lookup_and_pin(sh, dev, got, true));
+        CHECK(!tbl.insert(sh, dev, k2));
+        CHECK(!tbl.request_release(sh, dev));
+        CHECK(tbl.unpin_and_check_release(sh, dev));
+        CHECK(tbl.insert(sh, dev, k2));
+    }
+
+    // 2. Immediate heap free & poison of caller desc buffers after deep-copy (ASan UAF proof).
+    {
+        auto* heap_vbs = new SdlVertexBufferDesc[2];
+        auto* heap_attrs = new SdlVertexAttribute[3];
+        auto* heap_cts = new SdlGpuColorTargetDesc[1];
+        void* vs_h = reinterpret_cast<void*>(0x7100);
+        void* fs_h = reinterpret_cast<void*>(0x7200);
+        auto info = make_base_gfx_info(vs_h, fs_h, heap_vbs, heap_attrs, heap_cts);
+
+        AsyncGfxJob gjob{};
+        CHECK(gjob.populate_from(info, vs_h, fs_h));
+
+        // Immediately overwrite and free ALL caller-owned descriptor arrays!
+        std::memset(heap_vbs, 0xDD, 2u * sizeof(SdlVertexBufferDesc));
+        std::memset(heap_attrs, 0xDD, 3u * sizeof(SdlVertexAttribute));
+        std::memset(heap_cts, 0xDD, 1u * sizeof(SdlGpuColorTargetDesc));
+        delete[] heap_vbs;
+        delete[] heap_attrs;
+        delete[] heap_cts;
+
+        // Read every copied field on a background worker thread (ASan flags any dangling ref).
+        std::atomic<bool> gfx_ok{false};
+        std::thread t_gfx([&]() {
+            const auto& gi = gjob.info;
+            const bool ok = gi.vertex_shader == vs_h
+                && gi.fragment_shader == fs_h
+                && gi.vertex_input_state.num_vertex_buffers == 2u
+                && gi.vertex_input_state.vertex_buffer_descriptions[1].pitch == 16u
+                && gi.vertex_input_state.num_vertex_attributes == 3u
+                && gi.vertex_input_state.vertex_attributes[1].offset == 12u
+                && gi.target_info.num_color_targets == 1u
+                && gi.target_info.color_target_descriptions[0].format == 12u;
+            gfx_ok.store(ok, std::memory_order_release);
+        });
+        t_gfx.join();
+        CHECK(gfx_ok.load(std::memory_order_acquire));
+
+        // Same UAF proof for compute job bytecode & entrypoint string.
+        auto* caller_code = new uint8_t[64];
+        for (size_t i = 0; i < 64u; ++i)
+            caller_code[i] = static_cast<uint8_t>(0x30u + i);
+        auto* caller_ep = new char[16];
+        std::strcpy(caller_ep, "cs_cold_entry");
+
+        auto* owned_copy = new uint8_t[64];
+        std::memcpy(owned_copy, caller_code, 64u);
+        SdlGpuComputePipelineCreateInfo cinfo{};
+        cinfo.code_size = 64u;
+        cinfo.code = caller_code;
+        cinfo.entrypoint = caller_ep;
+        cinfo.format = kSdlShaderFmtDxil;
+        cinfo.threadcount_x = 64u;
+        cinfo.threadcount_y = 1u;
+        cinfo.threadcount_z = 1u;
+
+        AsyncCmpJob cjob{};
+        CHECK(cjob.populate_from(cinfo, owned_copy));
+
+        std::memset(caller_code, 0xEE, 64u);
+        std::memset(caller_ep, 0xEE, 16u);
+        delete[] caller_code;
+        delete[] caller_ep;
+
+        std::atomic<bool> cmp_ok{false};
+        std::thread t_cmp([&]() {
+            const auto& ci = cjob.info;
+            bool ok = ci.code_size == 64u
+                && std::strcmp(ci.entrypoint, "cs_cold_entry") == 0
+                && ci.threadcount_x == 64u;
+            for (size_t i = 0; i < 64u && ok; ++i)
+                ok = (ci.code[i] == static_cast<uint8_t>(0x30u + i));
+            cmp_ok.store(ok, std::memory_order_release);
+        });
+        t_cmp.join();
+        CHECK(cmp_ok.load(std::memory_order_acquire));
+        delete[] cjob.owned_code;
+        cjob.clear();
+    }
+
+    // 3. Cold cache miss behavior across Disabled, ComputeOnly (default), and GraphicsAndCompute modes,
+    //    plus rollback_reserved_async, driver failure fallback, Parked+Failed reclamation, and 2nd device re-init.
+    {
+        auto gfx = std::make_unique<AsyncPipelineCache<4, AsyncGfxJob>>();
+        auto cmp = std::make_unique<AsyncPipelineCache<4, AsyncCmpJob>>();
+        void* dev1 = reinterpret_cast<void*>(0xD100);
+        void* dev2 = reinterpret_cast<void*>(0xD200);
+
+        for (ShaderAsyncMode mode : {ShaderAsyncMode::Disabled, ShaderAsyncMode::ComputeOnly, ShaderAsyncMode::GraphicsAndCompute}) {
+            gfx->reset();
+            cmp->reset();
+            const bool async_gfx = (mode == ShaderAsyncMode::GraphicsAndCompute);
+            const bool async_cmp = (mode != ShaderAsyncMode::Disabled);
+
+            PipelineKey gk{{10u, 20u}, reinterpret_cast<uintptr_t>(dev1), 1024u};
+            PipelineKey ck{{30u, 40u}, reinterpret_cast<uintptr_t>(dev1), 2048u};
+            void* ed = nullptr;
+            void* eh = nullptr;
+
+            // Cold graphics miss: sync in Disabled & ComputeOnly, async only in GraphicsAndCompute.
+            CHECK(gfx->lookup_parked_for_checkout(dev1, gk) == kInvalidCacheSlot);
+            size_t gs = async_gfx
+                ? gfx->reserve_async_checked_out(dev1, gk, 1024u, ed, eh)
+                : gfx->insert_sync_ready_checked_out(dev1, gk, reinterpret_cast<void*>(0x9100), ed, eh);
+            CHECK(gs != kInvalidCacheSlot);
+            CHECK(gfx->entries[gs].compile == (async_gfx ? CompileState::Queued : CompileState::Ready));
+
+            // Cold compute miss: sync in Disabled, async in ComputeOnly & GraphicsAndCompute.
+            CHECK(cmp->lookup_parked_for_checkout(dev1, ck) == kInvalidCacheSlot);
+            size_t cs = async_cmp
+                ? cmp->reserve_async_checked_out(dev1, ck, 2048u, ed, eh)
+                : cmp->insert_sync_ready_checked_out(dev1, ck, reinterpret_cast<void*>(0x9200), ed, eh);
+            CHECK(cs != kInvalidCacheSlot);
+            CHECK(cmp->entries[cs].compile == (async_cmp ? CompileState::Queued : CompileState::Ready));
+        }
+
+        // Rollback cleans slot and restores miss/async_queued counters.
+        gfx->reset();
+        PipelineKey rk{{77u, 88u}, reinterpret_cast<uintptr_t>(dev1), 512u};
+        void* ed = nullptr;
+        void* eh = nullptr;
+        size_t rs = gfx->reserve_async_checked_out(dev1, rk, 512u, ed, eh);
+        CHECK(rs != kInvalidCacheSlot && gfx->stats.misses == 1u && gfx->stats.async_queued == 1u);
+        gfx->rollback_reserved_async(rs);
+        CHECK(gfx->entries[rs].owner == OwnerState::None && gfx->stats.misses == 0u && gfx->stats.async_queued == 0u);
+
+        // Driver compile failure with active waiter + concurrent release -> end_wait_and_reclaim frees slot!
+        size_t fs = gfx->reserve_async_checked_out(dev1, rk, 512u, ed, eh);
+        CHECK(fs != kInvalidCacheSlot);
+        CHECK(gfx->claim_queued(fs));
+        ++gfx->entries[fs].waiters;
+        gfx->finish_compile(fs, dev1, nullptr); // driver failed
+        CHECK(gfx->entries[fs].compile == CompileState::Failed);
+        CHECK(gfx->release_token(fs, dev1));
+        CHECK(gfx->entries[fs].owner == OwnerState::Parked); // deferred until waiter wakes
+        gfx->end_wait_and_reclaim(fs);
+        CHECK(gfx->entries[fs].owner == OwnerState::None && gfx->entries[fs].waiters == 0u);
+
+        // Abandoned Parked+Failed slot is reclaimed by acquire_slot_for_insert with 0 evictions.
+        for (uint64_t i = 0; i < 4u; ++i) {
+            PipelineKey ki{{100u + i, 200u + i}, reinterpret_cast<uintptr_t>(dev1), 64u};
+            size_t si = gfx->reserve_async_checked_out(dev1, ki, 64u, ed, eh);
+            CHECK(si != kInvalidCacheSlot && gfx->claim_queued(si));
+            ++gfx->entries[si].waiters;
+            gfx->finish_compile(si, dev1, nullptr);
+            CHECK(gfx->release_token(si, dev1));
+            gfx->entries[si].waiters = 0u; // simulate exited waiter leaving Parked+Failed
+        }
+        PipelineKey k_reclaim{{999u, 999u}, reinterpret_cast<uintptr_t>(dev1), 64u};
+        size_t s_rec = gfx->insert_sync_ready_checked_out(dev1, k_reclaim, reinterpret_cast<void*>(0x9999), ed, eh);
+        CHECK(s_rec != kInvalidCacheSlot && eh == nullptr && gfx->stats.evictions == 0u);
+
+        // Device teardown followed by clean 2nd device re-init on the same cache.
+        gfx->begin_destroy_device(dev1);
+        void* drained[4]{};
+        const size_t nd = gfx->drain_device(dev1, drained, 4u, [](AsyncGfxJob&) {});
+        CHECK(nd == 1u && drained[0] == reinterpret_cast<void*>(0x9999));
+
+        PipelineKey k_dev2{{100u, 200u}, reinterpret_cast<uintptr_t>(dev2), 128u};
+        size_t s2 = gfx->insert_sync_ready_checked_out(dev2, k_dev2, reinterpret_cast<void*>(0xA200), ed, eh);
+        CHECK(s2 != kInvalidCacheSlot && gfx->release_token(s2, dev2));
+        CHECK(gfx->lookup_parked_for_checkout(dev2, k_dev2) == s2);
+    }
+
+    std::printf("[PASS] test_cold_pso_modes_failure_and_uaf_safety\n");
+}
+
 } // namespace
 
 int main() {
     test_shader_async_mode();
+    test_cold_pso_modes_failure_and_uaf_safety();
     test_deep_graphics_and_compute_hashing();
     test_psv0_and_isg1_validators();
     test_shader_handle_table_and_deferred_release();

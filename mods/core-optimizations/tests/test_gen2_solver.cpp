@@ -640,6 +640,129 @@ void test_gen2_vec_size_abi() {
     assert(arr[2].gap == 0.0 && arr[3].gap == 0.5 && arr[4].gap == 2.0);
 }
 
+void test_gen2_loaded_multichain_reload_and_handoff() {
+    // Exercise loaded multi-chain sequences across BOTH RawVec ABIs (0: <=27489676, 1: 27601761),
+    // simulating steady tow load -> save/reload with stale NaN-poisoned buffers -> co-op handoff
+    // (shown-to-solved shock & solved-to-shown release), checking exact stock-reference parity.
+    Rng rng(0x5A17C00BEEF00123ULL);
+    for (uint8_t abi = 0u; abi <= 1u; ++abi) {
+        const uint8_t prev_abi = dt_gen2_vec_size_abi;
+        dt_gen2_vec_size_abi = abi;
+        const size_t alloc_before = g_alloc_count;
+        const size_t free_before = g_free_count;
+
+        struct ChainBufs {
+            RawVec<Mat4d> inv{};
+            RawVec<Mat4d> mult{};
+            RawVec<Vec4d> x{};
+            RawVec<Vec4d> y{};
+        };
+        ChainBufs chains[3]{};
+        const size_t lengths[3] = {8u, 24u, 48u};
+
+        auto pack_vec = [&](auto& vec) {
+            using T = typename std::remove_reference_t<decltype(vec)>::value_type;
+            RawVec<T> rv{};
+            rv.begin = vec.data();
+            if (abi == 0u) {
+                rv.end = vec.data() + vec.size();
+                rv.cap = vec.data() + vec.capacity();
+            } else {
+                rv.end = reinterpret_cast<T*>(static_cast<uintptr_t>(vec.size()));
+                rv.cap = reinterpret_cast<T*>(static_cast<uintptr_t>(vec.capacity()));
+            }
+            return rv;
+        };
+
+        // Phases: 0=steady loaded, 1=save/reload (poison old buffers with NaN!), 2=handoff slack->taut shock, 3=taut->slack release
+        for (int phase = 0; phase < 4; ++phase) {
+            if (phase == 1) {
+                const double qnan = std::numeric_limits<double>::quiet_NaN();
+                for (int c = 0; c < 3; ++c) {
+                    const size_t cap = abi ? reinterpret_cast<uintptr_t>(chains[c].inv.cap) : chains[c].inv.capacity();
+                    for (size_t i = 0; i < cap; ++i) {
+                        for (int k = 0; k < 16; ++k) {
+                            chains[c].inv.begin[i].m[k] = qnan;
+                            chains[c].mult.begin[i].m[k] = qnan;
+                        }
+                    }
+                    const size_t xcap = abi ? reinterpret_cast<uintptr_t>(chains[c].x.cap) : chains[c].x.capacity();
+                    for (size_t i = 0; i < xcap; ++i) {
+                        for (int k = 0; k < 4; ++k) {
+                            chains[c].x.begin[i].v[k] = qnan;
+                            chains[c].y.begin[i].v[k] = qnan;
+                        }
+                    }
+                }
+            }
+
+            for (int c = 0; c < 3; ++c) {
+                const size_t n = lengths[c];
+                std::vector<Mat4d> diag(n), upper(n - 1u);
+                std::vector<Vec4d> rhs(n);
+                const bool taut = (phase == 0 || phase == 2);
+                const double force_scale = (phase == 2) ? 80.0 : (phase == 3 ? 0.5 : 15.0);
+
+                for (size_t i = 0; i < n; ++i) {
+                    std::memset(&diag[i], 0, sizeof(Mat4d));
+                    diag[i].m[0] = 6.0 + 0.1 * static_cast<double>(c);
+                    diag[i].m[5] = 7.0;
+                    diag[i].m[10] = 8.0;
+                    if (taut) {
+                        diag[i].m[3] = diag[i].m[12] = 0.8;
+                        diag[i].m[7] = diag[i].m[13] = -0.6;
+                        diag[i].m[15] = -1.0e-3;
+                    } else {
+                        diag[i].m[15] = -1.0;
+                    }
+                    for (int k = 0; k < 4; ++k)
+                        rhs[i].v[k] = rng.uniform(-force_scale, force_scale);
+                }
+                for (size_t i = 0; i + 1u < n; ++i) {
+                    std::memset(&upper[i], 0, sizeof(Mat4d));
+                    if (taut) {
+                        upper[i].m[0] = upper[i].m[5] = upper[i].m[10] = -0.45;
+                        upper[i].m[12] = -0.7;
+                        upper[i].m[13] = 0.5;
+                    }
+                }
+
+                std::vector<Mat4d> ref_inv, ref_mult;
+                std::vector<Vec4d> ref_x, ref_y;
+                assert(ref_block4_factor(diag, upper, ref_inv, ref_mult));
+                ref_block4_solve(ref_inv, ref_mult, upper, rhs, ref_x, ref_y);
+
+                RawVec<Mat4d> rv_d = pack_vec(diag);
+                RawVec<Mat4d> rv_u = pack_vec(upper);
+                RawVec<Vec4d> rv_r = pack_vec(rhs);
+                assert(dt_gen2_block4_factor(&rv_d, &rv_u, &chains[c].inv, &chains[c].mult) == 1u);
+                dt_gen2_block4_solve(&chains[c].inv, &chains[c].mult, &rv_u, &rv_r, &chains[c].x, &chains[c].y);
+
+                const size_t got_n = abi ? reinterpret_cast<uintptr_t>(chains[c].x.end) : chains[c].x.size();
+                assert(got_n == n);
+                for (size_t i = 0; i < n; ++i) {
+                    for (int k = 0; k < 4; ++k) {
+                        const double ax = chains[c].x.begin[i].v[k];
+                        const double rx = ref_x[i].v[k];
+                        assert(std::isfinite(ax));
+                        assert(std::fabs(ax - rx) <= 1.0e-9 * std::max(1.0, std::fabs(rx)));
+                    }
+                }
+                assert(residual_inf(diag, upper, rhs, chains[c].x.begin) < 1.0e-9);
+            }
+        }
+
+        for (int c = 0; c < 3; ++c) {
+            dt_chain_free(chains[c].inv.begin, 0);
+            dt_chain_free(chains[c].mult.begin, 0);
+            dt_chain_free(chains[c].x.begin, 0);
+            dt_chain_free(chains[c].y.begin, 0);
+        }
+        assert(g_alloc_count - alloc_before == g_free_count - free_before);
+        dt_gen2_vec_size_abi = prev_abi;
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -648,6 +771,7 @@ int main() {
     test_singular_near_singular_and_empty_edge_cases();
     test_gen2_node_contact_sort();
     test_gen2_vec_size_abi();
+    test_gen2_loaded_multichain_reload_and_handoff();
     std::printf("ALL tow_optimization Gen-2 ASan+UBSan differential tests PASSED.\n");
     return 0;
 }

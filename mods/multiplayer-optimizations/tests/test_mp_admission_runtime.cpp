@@ -69,12 +69,45 @@ struct TestVec { uint8_t* begin; uint8_t* end; uint8_t* cap; };
 using GhostSerializer = void (*)(const void*, TestVec*);
 GhostSerializer ghost_serializer = nullptr;
 uint32_t deflate_rva, ghost_call;
-bool span_abi, payload_ok;
+bool span_abi, vec_size_abi, payload_ok;
+uint32_t exit_tag = 0;
+
+struct TaggedExit { uint32_t rva; void* stub; };
+std::vector<TaggedExit> tagged_exits;
+
+__attribute__((naked)) void return_to_test() { __asm__("ret"); }
+void* make_exit_stub(uint32_t tag) {
+    static uint8_t* pool = nullptr;
+    static size_t used = 0;
+    if (!pool) {
+        pool = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        require(pool != nullptr, "cannot allocate exit stub pool");
+    }
+    require(used + 32 <= 4096, "exit stub pool exhausted");
+    uint8_t* p = pool + used;
+    used += 32;
+    // movl $tag, (%rip + disp32) ; ret -> touches zero registers and zero EFLAGS!
+    // Use RIP-relative displacement? Pool may be >2GiB away from exit_tag, so use push rax; movabs &exit_tag, rax; movl $tag, (rax); pop rax; ret!
+    p[0] = 0x50; // push rax
+    p[1] = 0x48; p[2] = 0xB8; // movabs rax, imm64
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(&exit_tag);
+    std::memcpy(p + 3, &addr, 8);
+    p[11] = 0xC7; p[12] = 0x00; // mov dword ptr [rax], imm32
+    std::memcpy(p + 13, &tag, 4);
+    p[17] = 0x58; // pop rax
+    p[18] = 0xC3; // ret
+    FlushInstructionCache(GetCurrentProcess(), p, 32);
+    return p;
+}
 
 void capture_span(TestVec** out, const uint8_t* src, size_t count) {
     constexpr uint8_t expected[] = {2,0,1,9,2,10,3,11,4,12,5,13,6,14,7,15,8,16};
+    const size_t out_len = (out && *out)
+        ? (vec_size_abi ? reinterpret_cast<uintptr_t>((*out)->end)
+                        : static_cast<size_t>((*out)->end - (*out)->begin))
+        : 0u;
     payload_ok = count == sizeof(expected) && src && !std::memcmp(src, expected, count)
-        && out && *out && (*out)->end == (*out)->begin + 28 && (*out)->begin[0] == 0x0B;
+        && out && *out && out_len == 28u && (*out)->begin[0] == 0x0B;
 }
 uint64_t capture_vectors(TestVec** writer, TestVec* out, const TestVec* input) {
     if (writer && *writer == out && input)
@@ -84,18 +117,27 @@ uint64_t capture_vectors(TestVec** writer, TestVec* out, const TestVec* input) {
 void* resolve(uint32_t rva) {
     if (rva == deflate_rva)
         return span_abi ? reinterpret_cast<void*>(&capture_span) : reinterpret_cast<void*>(&capture_vectors);
+    for (const auto& te : tagged_exits) {
+        if (te.rva == rva) return te.stub;
+    }
     return at(rva);
 }
 void check_ghost_deflater() {
     require(ghost_serializer != nullptr, "missing ghost serializer");
     uint8_t grains[16];
     for (size_t i = 0; i < sizeof(grains); ++i) grains[i] = static_cast<uint8_t>(i + 1);
-    struct { uint8_t header[0x20]; TestVec data; } msg{{}, {grains, grains + 16, grains + 16}};
+    TestVec data_vec = vec_size_abi
+        ? TestVec{grains, reinterpret_cast<uint8_t*>(uintptr_t(2)), reinterpret_cast<uint8_t*>(uintptr_t(2))}
+        : TestVec{grains, grains + 16, grains + 16};
+    struct { uint8_t header[0x20]; TestVec data; } msg{{}, data_vec};
     uint8_t storage[2048]{};
-    TestVec out{storage, storage, storage + sizeof(storage)};
+    TestVec out = vec_size_abi
+        ? TestVec{storage, nullptr, reinterpret_cast<uint8_t*>(sizeof(storage))}
+        : TestVec{storage, storage, storage + sizeof(storage)};
     ghost_serializer(&msg, &out);
     require(payload_ok, "ghost compressor ABI or transposed payload mismatch");
-    std::printf("GHOST deflate=%s wire_header=28 payload=18\n", span_abi ? "span" : "vectors");
+    std::printf("GHOST deflate=%s vec_size_abi=%d wire_header=28 payload=18\n",
+                span_abi ? "span" : "vectors", int(vec_size_abi));
 }
 void log_message(uint32_t level, const char* tag, const char* message) {
     if (level == DT_LOG_ERROR) last_error = std::string(tag ? tag : "") + ": " + (message ? message : "");
@@ -145,50 +187,242 @@ struct SlotHooks {
 
 struct LeafRegisters {
     uint64_t rax = 0, rbx = 0, rcx = 0, rdx = 0, rsi = 0, rdi = 0, rbp = 0;
-    uint64_t r9 = 0, r12 = 0, r13 = 0, r14 = 0, local = 0, equal = 0;
+    uint64_t r8 = 0, r9 = 0, r10 = 0, r11 = 0, r12 = 0, r13 = 0, r14 = 0, r15 = 0;
+    uint64_t local = 0, equal = 0;
 };
+} // namespace
 
-__attribute__((naked)) void return_to_test() { __asm__("ret"); }
+extern "C" {
+LeafRegisters* dt_test_leaf_state = nullptr;
+void* dt_test_leaf_entry = nullptr;
+}
 
-// Exercise only the DLL's leaf slot hooks. The two unused scratch registers
-// hold the test state and target. No stock code or external calls are reachable.
+namespace {
+
+// Exercise only the DLL's leaf slot hooks. No stock code or external calls are reachable.
 void invoke_slot_hook(uint32_t rva, LeafRegisters& regs) {
     auto site = std::find_if(jumps.begin(), jumps.end(), [rva](const Jump& item) { return item.rva == rva; });
-    require(site != jumps.end() && site->next, "missing slot hook");
-    void* continuation = *site->next;
-    *site->next = reinterpret_cast<void*>(&return_to_test);
-    register LeafRegisters* state __asm__("r10") = &regs;
-    register void* entry __asm__("r11") = site->entry;
+    require(site != jumps.end(), "missing slot hook");
+    void* continuation = site->next ? *site->next : nullptr;
+    if (site->next) *site->next = reinterpret_cast<void*>(&return_to_test);
+    exit_tag = 0;
+    dt_test_leaf_state = &regs;
+    dt_test_leaf_entry = site->entry;
     __asm__ volatile(
         "pushq %%rbp\n\t"
-        "movq 0(%%r10), %%rax\n\t"
-        "movq 8(%%r10), %%rbx\n\t"
-        "movq 16(%%r10), %%rcx\n\t"
-        "movq 24(%%r10), %%rdx\n\t"
-        "movq 32(%%r10), %%rsi\n\t"
-        "movq 40(%%r10), %%rdi\n\t"
-        "movq 48(%%r10), %%rbp\n\t"
-        "movq 56(%%r10), %%r9\n\t"
-        "movq 64(%%r10), %%r12\n\t"
-        "movq 72(%%r10), %%r13\n\t"
-        "movq 80(%%r10), %%r14\n\t"
-        "cmpq $1, 88(%%r10)\n\t"
-        "call *%%r11\n\t"
-        "sete 96(%%r10)\n\t"
-        "movq %%rax, 0(%%r10)\n\t"
-        "movq %%rbx, 8(%%r10)\n\t"
-        "movq %%rsi, 32(%%r10)\n\t"
-        "movq %%rdi, 40(%%r10)\n\t"
-        "movq %%rbp, 48(%%r10)\n\t"
-        "movq %%r13, 72(%%r10)\n\t"
+        "movq dt_test_leaf_state(%%rip), %%rax\n\t"
+        "movq 8(%%rax), %%rbx\n\t"
+        "movq 16(%%rax), %%rcx\n\t"
+        "movq 24(%%rax), %%rdx\n\t"
+        "movq 32(%%rax), %%rsi\n\t"
+        "movq 40(%%rax), %%rdi\n\t"
+        "movq 48(%%rax), %%rbp\n\t"
+        "movq 56(%%rax), %%r8\n\t"
+        "movq 64(%%rax), %%r9\n\t"
+        "movq 72(%%rax), %%r10\n\t"
+        "movq 80(%%rax), %%r11\n\t"
+        "movq 88(%%rax), %%r12\n\t"
+        "movq 96(%%rax), %%r13\n\t"
+        "movq 104(%%rax), %%r14\n\t"
+        "movq 112(%%rax), %%r15\n\t"
+        "cmpq $1, 120(%%rax)\n\t"
+        "movq 0(%%rax), %%rax\n\t"
+        "call *dt_test_leaf_entry(%%rip)\n\t"
+        "pushq %%rax\n\t"
+        "movq dt_test_leaf_state(%%rip), %%rax\n\t"
+        "sete 128(%%rax)\n\t"
+        "movq %%rbx, 8(%%rax)\n\t"
+        "movq %%rcx, 16(%%rax)\n\t"
+        "movq %%rdx, 24(%%rax)\n\t"
+        "movq %%rsi, 32(%%rax)\n\t"
+        "movq %%rdi, 40(%%rax)\n\t"
+        "movq %%rbp, 48(%%rax)\n\t"
+        "movq %%r8, 56(%%rax)\n\t"
+        "movq %%r9, 64(%%rax)\n\t"
+        "movq %%r10, 72(%%rax)\n\t"
+        "movq %%r11, 80(%%rax)\n\t"
+        "movq %%r12, 88(%%rax)\n\t"
+        "movq %%r13, 96(%%rax)\n\t"
+        "movq %%r14, 104(%%rax)\n\t"
+        "movq %%r15, 112(%%rax)\n\t"
+        "popq %%rbx\n\t"
+        "movq %%rbx, 0(%%rax)\n\t"
         "popq %%rbp\n\t"
-        : "+r"(state), "+r"(entry)
         :
-        : "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r12", "r13", "r14", "cc", "memory");
-    *site->next = continuation;
+        :
+        : "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "cc", "memory");
+    if (site->next) *site->next = continuation;
+}
+
+void check_slot_banks_27601761() {
+    constexpr SlotHooks sites{
+        0xBC9516, 0xBC8C62, 0xBBCCC1, 0xCE1680, 0x1026532, 0x102634E,
+        0xBCB8BB, 0xF843B0, 0xF4FE35, 0x13D70, 0xF810, 0x10BE0
+    };
+    std::vector<uint8_t> world(0x18000, 0x5a);
+    auto expected = world;
+    const auto base = reinterpret_cast<uintptr_t>(world.data());
+    auto id = [](uint64_t slot) { return 0x300000001ULL + slot; };
+
+    for (uint64_t slot = 0; slot <= 16; ++slot) {
+        LeafRegisters regs;
+        regs.rax = slot;
+        regs.rbx = base;
+        regs.rdi = id(slot);
+        invoke_slot_hook(sites.write, regs);
+        regs.rax = slot;
+        regs.rbx = base;
+        regs.rdx = slot + 1;
+        regs.rcx = 0x200u;
+        invoke_slot_hook(sites.hold_write, regs);
+        if (slot < 8) {
+            const uint64_t identity = id(slot), hold = (0x200ULL << 32) + slot + 1;
+            std::memcpy(expected.data() + sites.ids_offset + slot * 8, &identity, 8);
+            std::memcpy(expected.data() + sites.hold_offset + slot * 8, &hold, 8);
+        }
+        require(world == expected, "27601761 slot wrote outside native Steam ID or hold bank");
+    }
+
+    uint64_t first_high_roster = 0;
+    for (uint64_t slot = 0; slot < 16; ++slot) {
+        LeafRegisters regs;
+        regs.rbx = base;
+        regs.r10 = slot;
+        regs.rdi = id(slot);
+        invoke_slot_hook(sites.duplicate, regs);
+        require(regs.equal, "27601761 duplicate peer missed");
+        ++regs.rdi;
+        invoke_slot_hook(sites.duplicate, regs);
+        require(!regs.equal, "27601761 different peer marked duplicate");
+
+        regs.rax = slot;
+        regs.rcx = base;
+        invoke_slot_hook(sites.read1, regs);
+        require(regs.rbx == id(slot), "27601761 incorrect read1");
+
+        regs.rax = slot;
+        regs.rbx = base;
+        invoke_slot_hook(sites.read2, regs);
+        require(regs.rbp == id(slot), "27601761 incorrect read2");
+
+        regs.r12 = base;
+        regs.rsi = slot;
+        invoke_slot_hook(sites.hold_read, regs);
+        require(regs.rdi == (0x200ULL << 32) + slot + 1, "27601761 hold pair did not round-trip");
+
+        // SID3 (0xBD2672): World* in %rsi, slot in %edx, out %r9; poison %r15 to prove %rsi is used!
+        regs = {};
+        regs.rsi = base;
+        regs.rdx = slot;
+        regs.r15 = 0xDEAD0000DEAD0000ULL;
+        invoke_slot_hook(0xBD2672u, regs);
+        require(regs.r9 == id(slot), "27601761 SID3 peer status read wrong SteamID or used wrong World reg");
+
+        // SID2 (0xBBD0EC): host ban (r9b=1) loads SteamID in %r8 -> cont (tag 3); non-host kick (r9b=0) -> not_host (tag 2).
+        regs = {};
+        regs.r11 = base;
+        regs.rax = slot;
+        regs.r10 = slot;
+        regs.r9 = 1;
+        invoke_slot_hook(0xBBD0ECu, regs);
+        require(exit_tag == 3 && regs.r8 == id(slot), "27601761 SID2 host ban lookup failed");
+
+        regs = {};
+        regs.r11 = base;
+        regs.rax = slot;
+        regs.r10 = slot;
+        regs.r9 = 0;
+        invoke_slot_hook(0xBBD0ECu, regs);
+        require(exit_tag == 2, "27601761 SID2 kick (not_host) did not route to 0xBBD0FF");
+
+        // Roster select (0x102634E): %rbx=World*, %esi=slot, %rax=slot*0x30, out %r14.
+        regs = {};
+        regs.rbx = base;
+        regs.rsi = slot;
+        regs.rax = slot * 0x30;
+        regs.r14 = base;
+        invoke_slot_hook(sites.roster, regs);
+        if (slot == 8) {
+            first_high_roster = regs.r14;
+            require(first_high_roster && (first_high_roster < base || first_high_roster >= base + world.size()),
+                    "27601761 high roster overlaps World");
+        }
+        require(regs.r14 == (slot < 8 ? base + sites.ids_offset + 64 + slot * 0x30
+                                      : first_high_roster + (slot - 8) * 0x30),
+                "27601761 wrong roster bank");
+        regs.local = 1;
+        regs.r14 = base;
+        invoke_slot_hook(sites.roster, regs);
+        require(regs.r14 == base, "27601761 local roster lost");
+
+        // Clear slot (0xBBCCC1): %rbx=World*, %rbp=slot.
+        regs = {};
+        regs.rbx = base;
+        regs.rbp = slot;
+        invoke_slot_hook(sites.clear, regs);
+        regs = {};
+        regs.rax = slot;
+        regs.rcx = base;
+        invoke_slot_hook(sites.read1, regs);
+        require(regs.rbx == 0, "27601761 disconnected peer still present");
+    }
+
+    // SID2 slot 16 -> oob (tag 1).
+    {
+        LeafRegisters regs;
+        regs.r11 = base;
+        regs.rax = 16;
+        regs.r10 = 16;
+        regs.r9 = 1;
+        invoke_slot_hook(0xBBD0ECu, regs);
+        require(exit_tag == 1, "27601761 SID2 slot 16 did not route to oob");
+    }
+
+    // BedReconcile (0x1185E65): verify world->tick (0x14E44) lands in %ebp and ext_bed_seq in %edi!
+    {
+        const uint32_t want_tick = 0x00123456u;
+        std::memcpy(world.data() + 0x14E44, &want_tick, sizeof(want_tick));
+        LeafRegisters regs;
+        regs.rax = 3;
+        regs.rcx = base;
+        regs.rdx = 0;
+        invoke_slot_hook(0x1185E65u, regs);
+        require(exit_tag == 4, "27601761 BedReconcile slot 3 did not route to stock_lo");
+
+        regs = {};
+        regs.rax = 12;
+        regs.rcx = base;
+        regs.rdx = 0;
+        regs.rbp = 0xAAAAAAAAu;
+        regs.rdi = 0xBBBBBBBBu;
+        invoke_slot_hook(0x1185E65u, regs);
+        require(exit_tag == 5, "27601761 BedReconcile slot 12 did not route to cont_hi");
+        require(static_cast<uint32_t>(regs.rbp) == want_tick, "27601761 BedReconcile failed to load tick into %ebp");
+        require(static_cast<uint32_t>(regs.rdi) == 0u, "27601761 BedReconcile failed to load ext_bed_seq into %edi");
+
+        regs = {};
+        regs.rax = 16;
+        regs.rcx = base;
+        invoke_slot_hook(0x1185E65u, regs);
+        require(exit_tag == 0, "27601761 BedReconcile slot 16 did not return via ret");
+    }
+
+    // Avatar wrap (0xF4FE35): %rbx=8, %r14=World*, out %rbp = base + 0x10BE0.
+    {
+        LeafRegisters avatar;
+        avatar.rbx = 8;
+        avatar.r14 = base;
+        invoke_slot_hook(sites.avatar, avatar);
+        require(avatar.rbp == base + sites.avatar_offset, "27601761 avatar descriptor did not wrap into %rbp");
+    }
+    std::puts("SLOT_BANKS build=27601761 ids=16 duplicate=16 clear=16 hold=16 roster=16 sid2=ok sid3=rsi bed_reconcile=ebp_edi avatar_wrap=ok");
 }
 
 void check_slot_banks(const std::string& build) {
+    if (build == "27601761") {
+        check_slot_banks_27601761();
+        return;
+    }
     const bool is_27489676 = (build == "27489676");
     const bool is_27427751 = (build == "27427751");
     const bool uses_rsi_avatar = is_27489676 || is_27427751;
@@ -281,36 +515,72 @@ void check_slot_banks(const std::string& build) {
     std::puts("SLOT_BANKS ids=16 duplicate=16 clear=16 hold=16 roster=16 avatar_wrap=ok");
 }
 
+enum class GuardKind { Host, Welcome, RosterFilter };
+
 struct ExecutableGuard {
     using Fn = uint32_t (*)(uint32_t);
     uint8_t* memory = nullptr;
     // Keep stock comparison and conditional branch, relocate only its destination
-    // to two local boolean-return blocks. Preserve Win64 nonvolatile RSI.
-    ExecutableGuard(const uint8_t* stock, bool welcome, bool v02) {
+    // to two local boolean-return blocks. Preserve Win64 nonvolatile registers.
+    ExecutableGuard(const uint8_t* stock, GuardKind kind, bool v02, bool is_27601761) {
         const uint8_t welcome_prefix[] = {0x56, 0x89, 0xce}; // push rsi; mov esi, ecx
         const uint8_t host_prefix[] = {0x56, 0x41, 0x89, 0xc8}; // push rsi; mov r8d, ecx
-        const uint8_t suffix[] = {0xb8,1,0,0,0,0x5e,0xc3,0x31,0xc0,0x5e,0xc3};
-        // Public 27366926 and Staging 3 pass the assigned slot in r9d on welcome.
-        // On the host, r10d is the candidate slot and sil selects the capacity check.
-        const uint8_t v02_welcome[] = {0x56, 0x41, 0x89, 0xc9};
-        const uint8_t v02_host[] = {0x56, 0x41, 0x89, 0xca, 0xbe, 1, 0, 0, 0};
-        const auto* prefix = v02 ? (welcome ? v02_welcome : v02_host) : (welcome ? welcome_prefix : host_prefix);
-        const size_t plen = v02 ? (welcome ? sizeof(v02_welcome) : sizeof(v02_host))
-                                : (welcome ? sizeof(welcome_prefix) : sizeof(host_prefix));
-        const size_t size = v02 ? (welcome ? 13u : 15u) : (welcome ? 12u : 10u);
-        if (v02 && !welcome) {
-            const uint8_t check[] = {0x7e, 0x09, 0x40, 0x84, 0xf6};
-            require(!std::memcmp(stock + 4, check, sizeof(check)), "unexpected host capacity condition");
+        const uint8_t suffix_rsi[] = {0xb8,1,0,0,0,0x5e,0xc3,0x31,0xc0,0x5e,0xc3};
+        const uint8_t v02_welcome[] = {0x56, 0x41, 0x89, 0xc9}; // push rsi; mov r9d, ecx
+        const uint8_t v02_host[] = {0x56, 0x41, 0x89, 0xca, 0xbe, 1, 0, 0, 0}; // push rsi; mov r10d, ecx; mov esi, 1
+        // Build 27601761 uses r13d for host candidate slot, r12d for welcome wire slot, eax for roster filter.
+        const uint8_t b61_host[] = {0x56, 0x41, 0x55, 0x41, 0x89, 0xcd, 0xbe, 1, 0, 0, 0};
+        const uint8_t b61_host_suffix[] = {0xb8,1,0,0,0,0x41,0x5d,0x5e,0xc3,0x31,0xc0,0x41,0x5d,0x5e,0xc3};
+        const uint8_t b61_welcome[] = {0x56, 0x41, 0x54, 0x41, 0x89, 0xcc};
+        const uint8_t b61_welcome_suffix[] = {0xb8,1,0,0,0,0x41,0x5c,0x5e,0xc3,0x31,0xc0,0x41,0x5c,0x5e,0xc3};
+        const uint8_t b61_roster[] = {0x56, 0x89, 0xc8}; // push rsi; mov eax, ecx
+
+        const uint8_t* prefix = nullptr;
+        size_t plen = 0;
+        const uint8_t* suffix = suffix_rsi;
+        size_t slen = sizeof(suffix_rsi);
+        int32_t local_reject = 7;
+        size_t size = 0;
+
+        if (kind == GuardKind::RosterFilter) {
+            prefix = b61_roster; plen = sizeof(b61_roster);
+            size = 9u;
+            require(stock[3] == 0x0f && stock[4] == 0x87, "unexpected roster filter branch");
+        } else if (is_27601761) {
+            if (kind == GuardKind::Welcome) {
+                prefix = b61_welcome; plen = sizeof(b61_welcome);
+                suffix = b61_welcome_suffix; slen = sizeof(b61_welcome_suffix);
+                local_reject = 9;
+                size = 14u;
+                require(stock[size - 6] == 0x0f && stock[size - 5] == 0x87, "unexpected 27601761 welcome branch");
+            } else {
+                prefix = b61_host; plen = sizeof(b61_host);
+                suffix = b61_host_suffix; slen = sizeof(b61_host_suffix);
+                local_reject = 9;
+                size = 15u;
+                const uint8_t check[] = {0x7e, 0x09, 0x40, 0x84, 0xf6};
+                require(!std::memcmp(stock + 4, check, sizeof(check)), "unexpected 27601761 host condition");
+                require(stock[size - 6] == 0x0f && stock[size - 5] == 0x85, "unexpected 27601761 host branch");
+            }
+        } else {
+            const bool welcome = (kind == GuardKind::Welcome);
+            prefix = v02 ? (welcome ? v02_welcome : v02_host) : (welcome ? welcome_prefix : host_prefix);
+            plen = v02 ? (welcome ? sizeof(v02_welcome) : sizeof(v02_host))
+                       : (welcome ? sizeof(welcome_prefix) : sizeof(host_prefix));
+            size = v02 ? (welcome ? 13u : 15u) : (welcome ? 12u : 10u);
+            if (v02 && !welcome) {
+                const uint8_t check[] = {0x7e, 0x09, 0x40, 0x84, 0xf6};
+                require(!std::memcmp(stock + 4, check, sizeof(check)), "unexpected host capacity condition");
+            }
+            require(stock[size - 6] == 0x0f && stock[size - 5] == (welcome ? 0x87 : (v02 ? 0x85 : 0x8f)),
+                    "unexpected guard branch");
         }
-        require(stock[size - 6] == 0x0f && stock[size - 5] == (welcome ? 0x87 : (v02 ? 0x85 : 0x8f)),
-                "unexpected guard branch");
         memory = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
         require(memory != nullptr, "cannot allocate isolated guard");
         std::memcpy(memory, prefix, plen);
         std::memcpy(memory + plen, stock, size);
-        const int32_t local_reject = 7;
         std::memcpy(memory + plen + size - 4, &local_reject, 4);
-        std::memcpy(memory + plen + size, suffix, sizeof(suffix));
+        std::memcpy(memory + plen + size, suffix, slen);
         DWORD old = 0;
         require(VirtualProtect(memory, 4096, PAGE_EXECUTE_READ, &old) != 0, "cannot protect isolated guard");
         require(FlushInstructionCache(GetCurrentProcess(), memory, 4096) != 0, "cannot flush guard");
@@ -322,8 +592,11 @@ struct ExecutableGuard {
 struct Sites {
     uint32_t host, welcome, deflater, serialize_ghost;
     bool v02 = false;
+    bool is_27601761 = false;
+    uint32_t roster_filter = 0;
 };
 Sites sites_for(const std::string& build) {
+    if (build == "27601761") return {0xBC56BE, 0xBA589A, 0x8B70D0, 0xB95EC3, true, true, 0xB89F23};
     if (build == "27489676") return {0xC4610E, 0xC2267C, 0x8E9510, 0xC2638B, true};
     if (build == "27427751") return {0xC3BA4E, 0xC17FBC, 0x8DF390, 0xC1BCCB, true};
     if (build == "27397682") return {0xC2C28E, 0xC087EC, 0x8D1B50, 0xC0C50B, true};
@@ -345,6 +618,16 @@ int main(int argc, char** argv) {
         deflate_rva = sites.deflater;
         ghost_call = sites.serialize_ghost;
         span_abi = sites.v02;
+        vec_size_abi = sites.is_27601761;
+        if (sites.is_27601761) {
+            tagged_exits = {
+                {0xBBD0F6u, make_exit_stub(1)}, // SID2 oob
+                {0xBBD0FFu, make_exit_stub(2)}, // SID2 not_host (Kick)
+                {0xBBD1F1u, make_exit_stub(3)}, // SID2 cont (Ban)
+                {0x1185E88u, make_exit_stub(4)}, // BedReconcile stock_lo
+                {0x1185E92u, make_exit_stub(5)}, // BedReconcile cont_hi
+            };
+        }
         image = map_fixture(argv[2]);
         const auto stock = image;
         SetEnvironmentVariableA("DT_MP_OPT", mode == "disabled" ? "off" : nullptr);
@@ -395,15 +678,24 @@ int main(int argc, char** argv) {
             require(writes && hook_calls, "plugin installed no patches/hooks");
             check_ghost_deflater();
             if (sites.v02) check_slot_banks(build);
-            ExecutableGuard stock_host(stock.data() + sites.host, false, sites.v02);
-            ExecutableGuard patched_host(at(sites.host), false, sites.v02);
+            ExecutableGuard stock_host(stock.data() + sites.host, GuardKind::Host, sites.v02, sites.is_27601761);
+            ExecutableGuard patched_host(at(sites.host), GuardKind::Host, sites.v02, sites.is_27601761);
             for (uint32_t slot = 1; slot <= 65535; ++slot) {
                 require(bool(stock_host(slot)) == (slot <= 3), "stock host cap mismatch");
                 require(bool(patched_host(slot)) == (slot <= 15), "patched host cap mismatch");
             }
+            if (sites.roster_filter) {
+                ExecutableGuard stock_roster(stock.data() + sites.roster_filter, GuardKind::RosterFilter, sites.v02, sites.is_27601761);
+                ExecutableGuard patched_roster(at(sites.roster_filter), GuardKind::RosterFilter, sites.v02, sites.is_27601761);
+                for (uint32_t slot = 0; slot <= 65535; ++slot) {
+                    require(bool(stock_roster(slot)) == (slot <= 7), "stock roster filter cap mismatch");
+                    require(bool(patched_roster(slot)) == (slot <= 15), "patched roster filter cap mismatch");
+                }
+                std::printf("ROSTER_FILTER build=%s stock_slot8=reject patched_slots0_15=accept slot16=reject\n", build.c_str());
+            }
             if (sites.welcome) {
-                ExecutableGuard stock_welcome(stock.data() + sites.welcome, true, sites.v02);
-                ExecutableGuard patched_welcome(at(sites.welcome), true, sites.v02);
+                ExecutableGuard stock_welcome(stock.data() + sites.welcome, GuardKind::Welcome, sites.v02, sites.is_27601761);
+                ExecutableGuard patched_welcome(at(sites.welcome), GuardKind::Welcome, sites.v02, sites.is_27601761);
                 for (uint32_t slot = 0; slot <= 65535; ++slot) {
                     require(bool(stock_welcome(slot)) == (slot >= 1 && slot <= 3), "stock welcome cap mismatch");
                     require(bool(patched_welcome(slot)) == (slot >= 1 && slot <= 15), "patched welcome cap mismatch");

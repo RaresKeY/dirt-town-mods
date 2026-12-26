@@ -860,6 +860,7 @@ DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
     const size_t slot_idx = line_gate_slot_idx(line_raw);
     LineGateSlot& slot = dt_chain_state.line_gate_slots[slot_idx];
     const uintptr_t line_key = reinterpret_cast<uintptr_t>(line_raw);
+    const uint32_t cur_epoch = current_cache_epoch();
 
     // Case 1: Build #1 of this tick (build_count_before == 0).
     if (build_count_before == 0 && *lambda_converged == 0) {
@@ -913,9 +914,10 @@ DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
             }
         }
 
+        __atomic_store_n(&slot.epoch, cur_epoch, __ATOMIC_RELAXED);
         __atomic_store_n(&slot.line_ptr,
                          (line_key & ~static_cast<uintptr_t>(1u)) | (needs_build2 ? 1u : 0u),
-                         __ATOMIC_RELAXED);
+                         __ATOMIC_RELEASE);
         return ret;
     }
 
@@ -926,8 +928,10 @@ DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
         if (build_count_before >= 3) {
             gate_now = true;  // Hard cap at 3 full builds/tick.
         } else if (build_count_before == 1) {
-            const uintptr_t packed = __atomic_load_n(&slot.line_ptr, __ATOMIC_RELAXED);
+            const uintptr_t packed = __atomic_load_n(&slot.line_ptr, __ATOMIC_ACQUIRE);
+            const uint32_t slot_epoch = __atomic_load_n(&slot.epoch, __ATOMIC_RELAXED);
             const bool steady_from_b1 =
+                (slot_epoch == cur_epoch) &&
                 ((packed & ~static_cast<uintptr_t>(1u)) == (line_key & ~static_cast<uintptr_t>(1u))) &&
                 ((packed & static_cast<uintptr_t>(1u)) == 0u);
             if (steady_from_b1 && !body_vel_shock_since_build1(line, d)) {
@@ -960,9 +964,10 @@ DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
                     *fully_converged = 1;
                 }
             } else if (build_count_before == 1) {
+                __atomic_store_n(&slot.epoch, cur_epoch, __ATOMIC_RELAXED);
                 __atomic_store_n(&slot.line_ptr,
                                  (line_key & ~static_cast<uintptr_t>(1u)) | 1u,
-                                 __ATOMIC_RELAXED);
+                                 __ATOMIC_RELEASE);
                 *lambda_converged = 0;
             }
             return ret;
@@ -998,9 +1003,10 @@ DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
                 *fully_converged = 1;
             }
         } else if (build_count_before == 1) {
+            __atomic_store_n(&slot.epoch, cur_epoch, __ATOMIC_RELAXED);
             __atomic_store_n(&slot.line_ptr,
                              (line_key & ~static_cast<uintptr_t>(1u)) | 1u,
-                             __ATOMIC_RELAXED);
+                             __ATOMIC_RELEASE);
         }
     }
     return ret;

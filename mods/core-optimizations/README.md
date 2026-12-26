@@ -27,7 +27,7 @@ Core Optimizations includes the GPU, CPU, pipeline cache, and tow-chain optimiza
 ### Shader & PSO Compilation Acceleration (`src/shader_compile_opt.{h,cpp}`)
 9. **Layer A — In-Process Graphics & Compute PSO Deduplication Cache**: Deep-hashes every field of `SDL_GPUGraphicsPipelineCreateInfo` and `SDL_GPUComputePipelineCreateInfo` (128-bit WyMix, excluding struct padding and canonicalizing `-0.0f`, fail-closed on unknown shaders or non-zero `props`), parking released pipelines in bounded per-device LRU caches (`256` graphics + `128` compute) with distinct opaque tokens so Main Menu → Site transitions reuse compiled PSOs in `< 5 µs`.
 10. **Layer B — Speculative Multi-Threaded Cold Compute PSO Pre-Warm**: Pre-compiles the top 15 slowest stock compute shaders (`shaders/*.dxil`, validated via DXIL `PSV0` binding metadata) into Layer A's cache while audio/menu initialize.
-11. **Layer C — Async Graphics & Compute PSO Compiler**. Compiles eligible D3D12 DXIL pipelines in parallel across up to six workers by default. On Wine and Steam Proton, graphics cache misses compile synchronously by default and compute pipelines still compile in the background. Native Windows defaults to background compilation for both kinds of pipeline.
+11. **Layer C — Async D3D12 Compute PSO Compiler (Opt-In Async Graphics)**. Compiles eligible D3D12 DXIL compute pipelines in parallel across up to six workers by default on both native Windows and Wine/Steam Proton (`ComputeOnly` mode), while keeping cold graphics pipeline misses synchronous on the caller thread until native cold-cache GPU validation completes. Opt-in background graphics compilation remains available for testing via `DT_SHADER_ASYNC_PSO=on`.
 
 ### Tow-Chain Solver (`src/tow_chain_opt.cpp`)
 
@@ -39,7 +39,8 @@ Builds `27184849` and `27140130` use the Gen-1 solver for active-set factorizati
 - `DT_SHADER_CACHE_OPT=off` — disables Shader/PSO Layers A–C while keeping GPU/CPU simulation hooks active.
 - `DT_SHADER_PREWARM=off` — disables Layer B compute pre-warming only.
 - `DT_SHADER_ASYNC_PSO=off` disables on-demand background graphics and compute compilation. Synchronous pipeline caching and speculative compute pre-warm retain their own settings.
-- `DT_SHADER_ASYNC_PSO=on` explicitly enables background graphics and compute compilation, including on Wine and Proton for testing.
+- `DT_SHADER_ASYNC_PSO=compute` selects the default `ComputeOnly` mode (synchronous graphics misses + background compute compilation).
+- `DT_SHADER_ASYNC_PSO=on` explicitly opts in to experimental background graphics and compute compilation on Windows or Wine/Proton for testing.
 - `DT_SHADER_WORKERS=1..8` — overrides the parallel PSO compiler worker count.
 
 ## Build & Verify

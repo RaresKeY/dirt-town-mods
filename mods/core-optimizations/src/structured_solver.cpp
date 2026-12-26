@@ -631,9 +631,11 @@ __attribute__((noinline)) void compute_schur_general(StructuredSystem* sys,
         const int32_t chunk_nodes = (N + kSchurChunks - 1) / kSchurChunks;
         const int32_t num_chunks = (N + chunk_nodes - 1) / chunk_nodes;
         const int32_t tri_len = (dof_b * (dof_b + 1)) >> 1;
+        const uint32_t ep_raw = __atomic_load_n(&dt_chain_state.cache_epoch, __ATOMIC_ACQUIRE);
+        const uint32_t cur_epoch = (ep_raw == 0u) ? 1u : ep_raw;
 
         int32_t dirty_chunk = 0;
-        if (sys->is_factored != 0 && slot->N == N && slot->dof_b == dof_b &&
+        if (sys->is_factored != 0 && slot->epoch == cur_epoch && slot->N == N && slot->dof_b == dof_b &&
             slot->chunk_nodes == chunk_nodes && slot->num_chunks == num_chunks &&
             slot->valid_chunks == num_chunks && start_node > 0) {
             dirty_chunk = start_node / chunk_nodes;
@@ -641,6 +643,7 @@ __attribute__((noinline)) void compute_schur_general(StructuredSystem* sys,
                 dirty_chunk = num_chunks;
             }
         } else {
+            slot->epoch = cur_epoch;
             slot->N = N;
             slot->dof_b = dof_b;
             slot->chunk_nodes = chunk_nodes;

@@ -245,7 +245,8 @@ struct alignas(64) SchurCacheSlot {
     int32_t chunk_nodes;
     int32_t num_chunks;
     int32_t valid_chunks;  // chunks [0 .. valid_chunks-1] are valid
-    uint32_t pad[2];
+    uint32_t epoch;        // cache_epoch stamp invalidating stale Schur chunks on world/save reload
+    uint32_t pad;
     double chunk_gram[kSchurChunks][kUpperTriDoubles];
 };
 
@@ -293,12 +294,14 @@ struct alignas(64) WrapCacheBank {
 };
 
 // Per-line geometry-driven build gate slot (16 slots, lock-free direct-mapped by line ptr).
-// Bit 0 of line_ptr encodes needs_build2.
+// Bit 0 of line_ptr encodes needs_build2; epoch invalidates stale slots across world/save reloads.
 constexpr int32_t kLineGateSlots = 16;
 struct LineGateSlot {
     uintptr_t line_ptr;
+    uint32_t epoch;
+    uint32_t pad;
 };
-static_assert(sizeof(LineGateSlot) == 8);
+static_assert(sizeof(LineGateSlot) == 16);
 
 // Exact binary-verified Jolt HeightField & Narrowphase structs (verified on builds 27140130 & 27184849).
 struct JoltAABox {

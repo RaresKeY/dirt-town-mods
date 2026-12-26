@@ -2,7 +2,7 @@
 
 Version `0.2.6` supports Staging 4 `27601761`, Public `27366926`, and Staging 3 `27489676`, `27427751` and `27397682`. It also keeps profiles for `27314317`, `27290801`, `27267753`, `27184849` and `27140130`. The plugin checks the executable hash before installing any hooks.
 
-For 5–16 player co-op, every participant needs the same game build and matching Core and Multiplayer packages. The latest builds passed offline join and slot tests. Live five-player and full-lobby verification is still pending.
+For 5–16 player co-op (currently experimental — offline binary/runtime verified, live 5+ and full-lobby multi-peer verification still pending), every participant needs the same game build and matching Core and Multiplayer packages. 2–4 player lobbies can use the networking optimizations with or without matching peers.
 
 - **Requires**: `core-optimizations` (enforced by both the loader and `version.dll`)
 - Core Optimizations includes the optional tow-chain solver. Use the same tow solver on peers that share chains.

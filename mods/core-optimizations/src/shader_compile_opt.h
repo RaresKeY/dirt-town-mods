@@ -41,7 +41,11 @@
  *       CV wait (Compiling) only if a pipeline is bound before completion.
  *     - SDL_ReleaseGPU*Pipeline is non-blocking even while Queued/Compiling,
  *       keeping background compilation running straight into Layer A's cache.
- *     - Graphics misses compile on the caller by default on Wine and Proton.
+ *     - Cold graphics cache misses compile synchronously on the caller thread by
+ *       default on both Windows and Wine/Proton (ComputeOnly mode), keeping
+ *       Layer A graphics+compute caching, Layer B compute pre-warm, and Layer C
+ *       async compute active while gating unproven cold async graphics workers
+ *       behind explicit opt-in (`DT_SHADER_ASYNC_PSO=on`).
  *       Every shader/pipeline release runs on the caller thread.
  */
 #pragma once
@@ -77,11 +81,17 @@ inline bool shader_option_disabled(const char* value) {
 }
 
 inline ShaderAsyncMode choose_shader_async_mode(bool is_wine, const char* value) {
+    (void)is_wine;
     if (shader_option_disabled(value))
         return ShaderAsyncMode::Disabled;
-    const bool requested = cstr_eq_ci(value, "on") || cstr_eq_ci(value, "1")
-        || cstr_eq_ci(value, "true") || cstr_eq_ci(value, "yes");
-    return is_wine && !requested ? ShaderAsyncMode::ComputeOnly : ShaderAsyncMode::GraphicsAndCompute;
+    if (cstr_eq_ci(value, "on") || cstr_eq_ci(value, "1")
+        || cstr_eq_ci(value, "true") || cstr_eq_ci(value, "yes")
+        || cstr_eq_ci(value, "gfx") || cstr_eq_ci(value, "all"))
+        return ShaderAsyncMode::GraphicsAndCompute;
+    // Cold async graphics PSO creation hits SDL3/D3D12 format checks, root-signature
+    // serialization, and error reporting concurrently without live cold-cache GPU
+    // proof; default safely to ComputeOnly on both native Windows and Wine/Proton.
+    return ShaderAsyncMode::ComputeOnly;
 }
 
 // ============================================================================
@@ -94,8 +104,23 @@ constexpr uint32_t kSdlShaderStageFragment = 1u;
 
 constexpr uint32_t kMaxPipelineVbs = 32u;
 constexpr uint32_t kMaxPipelineAttrs = 64u;
+// SDL3's D3D12_CreateGraphicsPipeline uses 16 vertex_buffer_pitches slots and a
+// 32-element D3D12_INPUT_ELEMENT_DESC stack buffer; async graphics dispatch must
+// stay strictly within those verified D3D12 bounds and fail closed otherwise.
+constexpr uint32_t kMaxAsyncPipelineVbs = 16u;
+constexpr uint32_t kMaxAsyncPipelineAttrs = 32u;
 constexpr uint32_t kMaxPipelineColorTargets = 8u;
 constexpr size_t kMaxComputeEntrypointLen = 128u;
+
+inline bool compute_entrypoint_fits(const char* entrypoint) {
+    if (!entrypoint || entrypoint[0] == '\0')
+        return false;
+    for (size_t i = 0u; i < kMaxComputeEntrypointLen; ++i) {
+        if (entrypoint[i] == '\0')
+            return true;
+    }
+    return false;
+}
 
 struct SdlGpuShaderCreateInfo {
     size_t code_size;
@@ -460,30 +485,36 @@ inline bool parse_dxil_vs_texcoord_mask(const uint8_t* data, size_t size, uint32
 }
 
 /* Verify that every TEXCOORD location required by the vertex shader is declared
- * in `vi` and binds to an existing vertex buffer slot. Fails closed if any slot
- * is missing so outer-mod fallback retries (e.g. heavy-shaders legacy vopt
- * coexistence) run synchronously and see any CreateGraphicsPipeline failure. */
+ * in `vi` and binds cleanly within SDL3 D3D12's verified input-layout bounds
+ * (<= 16 VBs, <= 32 attributes, unique vb.slot < 16, direct buffer_slot match).
+ * Fails closed on any mismatch so outer-mod fallback retries or unusual layouts
+ * run synchronously on the caller thread. */
 inline bool vs_inputs_satisfied(uint32_t required_mask, const SdlGpuVertexInputState& vi) {
     if (required_mask == kInvalidTexcoordMask)
         return false;
-    if (vi.num_vertex_buffers > kMaxPipelineVbs || vi.num_vertex_attributes > kMaxPipelineAttrs)
+    if (vi.num_vertex_buffers > kMaxAsyncPipelineVbs || vi.num_vertex_attributes > kMaxAsyncPipelineAttrs)
         return false;
     if (vi.num_vertex_buffers > 0u && !vi.vertex_buffer_descriptions)
         return false;
     if (vi.num_vertex_attributes > 0u && !vi.vertex_attributes)
         return false;
 
+    uint32_t seen_vb_slots = 0u;
+    for (uint32_t b = 0u; b < vi.num_vertex_buffers; ++b) {
+        const uint32_t s = vi.vertex_buffer_descriptions[b].slot;
+        if (s >= kMaxAsyncPipelineVbs)
+            return false;
+        const uint32_t bit = 1u << s;
+        if ((seen_vb_slots & bit) != 0u)
+            return false;
+        seen_vb_slots |= bit;
+    }
+
     uint32_t provided = 0u;
     for (uint32_t i = 0u; i < vi.num_vertex_attributes; ++i) {
         const auto& va = vi.vertex_attributes[i];
-        bool slot_found = false;
-        for (uint32_t b = 0u; b < vi.num_vertex_buffers; ++b) {
-            if (vi.vertex_buffer_descriptions[b].slot == va.buffer_slot) {
-                slot_found = true;
-                break;
-            }
-        }
-        if (!slot_found)
+        if (va.buffer_slot >= vi.num_vertex_buffers
+            || vi.vertex_buffer_descriptions[va.buffer_slot].slot != va.buffer_slot)
             return false;
         if (va.location < 31u)
             provided |= (1u << va.location);
@@ -854,6 +885,8 @@ struct ShaderHandleTable {
                 return true;
             }
             if (s.handle == handle) {
+                if (s.pending_refs > 0u)
+                    return false; // Refuse to overwrite a shader still pinned by an async job.
                 s.device = device;
                 s.key = key;
                 s.release_deferred = 0u;
@@ -1013,8 +1046,8 @@ struct ShaderHandleTable {
 
 struct AsyncGfxJob {
     SdlGpuGraphicsPipelineCreateInfo info;
-    SdlVertexBufferDesc vbs[kMaxPipelineVbs];
-    SdlVertexAttribute attrs[kMaxPipelineAttrs];
+    SdlVertexBufferDesc vbs[kMaxAsyncPipelineVbs];
+    SdlVertexAttribute attrs[kMaxAsyncPipelineAttrs];
     SdlGpuColorTargetDesc targets[kMaxPipelineColorTargets];
     void* pinned_vs;
     void* pinned_fs;
@@ -1031,8 +1064,8 @@ struct AsyncGfxJob {
     bool populate_from(const SdlGpuGraphicsPipelineCreateInfo& src, void* vs, void* fs) {
         const auto& vi = src.vertex_input_state;
         const auto& ti = src.target_info;
-        if (vi.num_vertex_buffers > kMaxPipelineVbs
-            || vi.num_vertex_attributes > kMaxPipelineAttrs
+        if (vi.num_vertex_buffers > kMaxAsyncPipelineVbs
+            || vi.num_vertex_attributes > kMaxAsyncPipelineAttrs
             || ti.num_color_targets > kMaxPipelineColorTargets)
             return false;
         if (vi.num_vertex_buffers > 0u && !vi.vertex_buffer_descriptions)
@@ -1041,6 +1074,15 @@ struct AsyncGfxJob {
             return false;
         if (ti.num_color_targets > 0u && !ti.color_target_descriptions)
             return false;
+        for (uint32_t i = 0u; i < vi.num_vertex_buffers; ++i) {
+            if (vi.vertex_buffer_descriptions[i].slot >= kMaxAsyncPipelineVbs)
+                return false;
+        }
+        for (uint32_t i = 0u; i < vi.num_vertex_attributes; ++i) {
+            const uint32_t bs = vi.vertex_attributes[i].buffer_slot;
+            if (bs >= vi.num_vertex_buffers || vi.vertex_buffer_descriptions[bs].slot != bs)
+                return false;
+        }
 
         info = src;
         for (uint32_t i = 0u; i < vi.num_vertex_buffers; ++i)
@@ -1141,7 +1183,7 @@ struct AsyncPipelineCacheStats {
 template <size_t Cap, typename JobPayload>
 struct AsyncPipelineCache {
     struct alignas(64) Entry {
-        void* volatile real_handle; // Lock-free acquire/release published real SDL pipeline
+        void* real_handle; // Atomic acquire/release published real SDL pipeline
         PipelineKey key;
         void* device;
         uint64_t lru_tick;
@@ -1163,7 +1205,7 @@ struct AsyncPipelineCache {
 
     void reset() {
         for (size_t i = 0; i < Cap; ++i) {
-            entries[i].real_handle = nullptr;
+            __atomic_store_n(&entries[i].real_handle, nullptr, __ATOMIC_RELAXED);
             entries[i].key = PipelineKey{};
             entries[i].device = nullptr;
             entries[i].lru_tick = 0u;
@@ -1222,7 +1264,8 @@ struct AsyncPipelineCache {
             if (e.owner != OwnerState::Parked || e.device != device || e.key != key)
                 continue;
             int rank = -1;
-            if (e.compile == CompileState::Ready && e.real_handle != nullptr)
+            if (e.compile == CompileState::Ready
+                && __atomic_load_n(&e.real_handle, __ATOMIC_ACQUIRE) != nullptr)
                 rank = 3;
             else if (e.compile == CompileState::Compiling)
                 rank = 2;
@@ -1250,13 +1293,15 @@ struct AsyncPipelineCache {
         return best_slot;
     }
 
-    /* Internal helper: find an Empty slot (waiters == 0) or evict LRU Parked+Ready
-     * slot (waiters == 0). Caller must release out_evicted_handle OUTSIDE lock. */
+    /* Internal helper: find an Empty slot (waiters == 0), reclaim an abandoned
+     * Parked+Failed slot (waiters == 0), or evict LRU Parked+Ready slot
+     * (waiters == 0). Caller must release out_evicted_handle OUTSIDE lock. */
     size_t acquire_slot_for_insert(void*& out_evicted_device, void*& out_evicted_handle) {
         out_evicted_device = nullptr;
         out_evicted_handle = nullptr;
 
         size_t free_slot = kInvalidCacheSlot;
+        size_t failed_slot = kInvalidCacheSlot;
         size_t lru_slot = kInvalidCacheSlot;
         uint64_t lru_best = ~uint64_t{0};
 
@@ -1265,6 +1310,11 @@ struct AsyncPipelineCache {
             if (e.compile == CompileState::Empty && e.owner == OwnerState::None && e.waiters == 0u) {
                 free_slot = i;
                 break;
+            }
+            if (e.owner == OwnerState::Parked && e.compile == CompileState::Failed && e.waiters == 0u) {
+                if (failed_slot == kInvalidCacheSlot)
+                    failed_slot = i;
+                continue;
             }
             if (e.owner == OwnerState::Parked
                 && e.compile == CompileState::Ready
@@ -1277,6 +1327,17 @@ struct AsyncPipelineCache {
 
         if (free_slot != kInvalidCacheSlot)
             return free_slot;
+        if (failed_slot != kInvalidCacheSlot) {
+            auto& ev = entries[failed_slot];
+            __atomic_store_n(&ev.real_handle, nullptr, __ATOMIC_RELAXED);
+            ev.device = nullptr;
+            ev.group_hash = 0u;
+            ev.compile = CompileState::Empty;
+            ev.owner = OwnerState::None;
+            ev.from_prewarm = 0u;
+            ev.job.clear();
+            return failed_slot;
+        }
         if (lru_slot == kInvalidCacheSlot)
             return kInvalidCacheSlot;
 
@@ -1331,6 +1392,25 @@ struct AsyncPipelineCache {
         return dst;
     }
 
+    /* Roll back a slot reserved by reserve_async_checked_out when job payload
+     * population fails before the worker pool is notified. */
+    void rollback_reserved_async(size_t slot) {
+        if (slot >= Cap)
+            return;
+        auto& e = entries[slot];
+        __atomic_store_n(&e.real_handle, nullptr, __ATOMIC_RELEASE);
+        e.device = nullptr;
+        e.group_hash = 0u;
+        e.compile = CompileState::Empty;
+        e.owner = OwnerState::None;
+        e.from_prewarm = 0u;
+        e.job.clear();
+        if (stats.misses > 0u)
+            --stats.misses;
+        if (stats.async_queued > 0u)
+            --stats.async_queued;
+    }
+
     /* Insert an already-compiled synchronous pipeline as CheckedOut + Ready
      * (used when async is disabled or fallback-sync succeeded). */
     size_t insert_sync_ready_checked_out(
@@ -1372,6 +1452,7 @@ struct AsyncPipelineCache {
             return kInvalidCacheSlot;
 
         size_t free_slot = kInvalidCacheSlot;
+        size_t failed_slot = kInvalidCacheSlot;
         for (size_t i = 0; i < Cap; ++i) {
             const auto& e = entries[i];
             if (e.compile == CompileState::Empty && e.owner == OwnerState::None) {
@@ -1379,9 +1460,16 @@ struct AsyncPipelineCache {
                     free_slot = i;
                 continue;
             }
+            if (e.owner == OwnerState::Parked && e.compile == CompileState::Failed && e.waiters == 0u) {
+                if (failed_slot == kInvalidCacheSlot)
+                    failed_slot = i;
+                continue;
+            }
             if (e.device == device && e.key == key && e.compile != CompileState::Failed)
                 return kInvalidCacheSlot; // Already queued, compiling, or ready!
         }
+        if (free_slot == kInvalidCacheSlot)
+            free_slot = failed_slot;
         if (free_slot == kInvalidCacheSlot)
             return kInvalidCacheSlot;
 
@@ -1548,6 +1636,25 @@ struct AsyncPipelineCache {
             e.from_prewarm = 0u;
         } else {
             e.compile = CompileState::Failed;
+        }
+    }
+
+    /* Decrement waiter count after CV wakeup and immediately reclaim any
+     * abandoned Parked+Failed slot once the last waiter exits. */
+    void end_wait_and_reclaim(size_t slot) {
+        if (slot >= Cap)
+            return;
+        auto& e = entries[slot];
+        if (e.waiters > 0u)
+            --e.waiters;
+        if (e.waiters == 0u && e.owner == OwnerState::Parked && e.compile == CompileState::Failed) {
+            __atomic_store_n(&e.real_handle, nullptr, __ATOMIC_RELEASE);
+            e.device = nullptr;
+            e.group_hash = 0u;
+            e.compile = CompileState::Empty;
+            e.owner = OwnerState::None;
+            e.from_prewarm = 0u;
+            e.job.clear();
         }
     }
 
