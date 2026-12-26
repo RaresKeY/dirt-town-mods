@@ -2078,9 +2078,11 @@ class SavesBackupsDialog(QDialog):
                 item = QListWidgetItem(
                     f"{saves.loader_backup_display_label(rec)} ({format_bytes(rec.total_bytes)})"
                 )
+                settings_txt = f" · Mod settings: {rec.mod_settings_count}" if rec.mod_settings_count else ""
                 item.setToolTip(
                     f"Backup ID: {rec.backup_id}\nCreated: {rec.created_at}\n"
-                    f"Saves: {rec.save_count} · Player files: {rec.player_file_count} · Vehicle sidecars: {sidecars}"
+                    f"Saves: {rec.save_count} · Player files: {rec.player_file_count}{settings_txt}"
+                    f" · Vehicle sidecars: {sidecars}"
                 )
                 self.list_widget.addItem(item)
             if not self._loader_records:
@@ -2148,6 +2150,7 @@ class SavesBackupsDialog(QDialog):
                 restored_files = (
                     (save_count, "save"),
                     (len(res["restored_player_files"]), "player file"),
+                    (len(res.get("restored_mod_settings", ())), "mod settings file"),
                     (len(res["restored_vehicle_sidecars"]), "vehicle sidecar"),
                 )
                 summary = ", ".join(

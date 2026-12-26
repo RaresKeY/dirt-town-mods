@@ -73,6 +73,7 @@ def _relative_path(name: str) -> PurePosixPath:
     if path.as_posix() == name and all(_component(part) for part in parts) and (
         (len(parts) == 2 and parts[0] == "saves" and saves._SAFE_SAVE_NAME_RE.fullmatch(parts[1]))
         or (len(parts) == 2 and parts[0] == "player" and parts[1] in saves.PLAYER_PROFILE_FILES)
+        or (len(parts) == 1 and parts[0] in saves.MOD_CONTROL_SETTINGS_FILES)
         or (len(parts) == 1 and saves.VEHICLE_SIDECAR_RE.fullmatch(parts[0]))
     ):
         return path

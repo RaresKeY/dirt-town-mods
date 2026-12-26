@@ -1707,6 +1707,7 @@ class TkSavesBackupsDialog:
                 restored_files = (
                     (save_count, "save"),
                     (len(res["restored_player_files"]), "player file"),
+                    (len(res.get("restored_mod_settings", ())), "mod settings file"),
                     (len(res["restored_vehicle_sidecars"]), "vehicle sidecar"),
                 )
                 summary = ", ".join(

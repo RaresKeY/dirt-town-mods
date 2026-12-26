@@ -1437,8 +1437,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"{rec.vehicle_sidecar_count} vehicle sidecar file(s), {format_bytes(rec.total_bytes)})."
                     )
             elif args.saves_action == "restore":
-                if args.game_backup and args.with_vehicle_sidecars:
-                    raise ValueError("--with-vehicle-sidecars requires --backup.")
+                if args.game_backup and (args.with_vehicle_sidecars or args.with_vf_sidecars):
+                    raise ValueError("--with-vehicle-sidecars and --with-vf-sidecars require --backup.")
                 if args.backup:
                     res = restore_loader_backup(
                         prof,
@@ -1449,6 +1449,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                     if res["restored_vehicle_sidecars"]:
                         print(f"Restored {len(res['restored_vehicle_sidecars'])} vehicle sidecar file(s).")
+                    if res.get("restored_mod_settings"):
+                        print(f"Restored {len(res['restored_mod_settings'])} mod control settings file(s).")
                     timestamp_note = " (mtime updated for Steam Cloud)" if res["restored_saves"] else ""
                     print(
                         f"Restored {len(res['restored_saves'])} save(s) and "

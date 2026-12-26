@@ -5034,10 +5034,11 @@ def inspect_game(
 
     steam_branch, steam_manifest_build = steam.detect_steam_branch(game_dir)
     resolved_profile: Path | None = None
+    discovered_profiles: list[Path] = []
     if profile_dir is not None:
-        cand = profile_dir.expanduser().resolve()
-        if cand.is_dir() and not cand.is_symlink():
-            resolved_profile = cand
+        raw_profile = profile_dir.expanduser()
+        if saves._is_plain_directory(raw_profile):
+            resolved_profile = raw_profile.resolve()
     else:
         discovered_profiles = steam.discover_profile_dirs(game_dir)
         if discovered_profiles:
@@ -5073,10 +5074,12 @@ def inspect_game(
             pf = meta.get("preserved_foreign_host")
             if pf in (PRESERVED_FOREIGN_HOST_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME) and os.path.lexists(game_dir / pf):
                 preserved_foreign = pf
-            if resolved_profile is None and isinstance(meta.get("profile_dir"), str):
-                saved_prof = Path(meta["profile_dir"])
-                if saved_prof.is_dir() and not saved_prof.is_symlink():
-                    resolved_profile = saved_prof.resolve()
+            if profile_dir is None and isinstance(meta.get("profile_dir"), str) and meta["profile_dir"]:
+                raw_saved = Path(meta["profile_dir"]).expanduser()
+                if saves._is_plain_directory(raw_saved):
+                    saved_resolved = raw_saved.resolve()
+                    if saved_resolved in discovered_profiles or resolved_profile is None:
+                        resolved_profile = saved_resolved
             overrides = _saved_ingame_enabled(game_dir, ingame_config)
             if overrides:
                 non_native_set = set(active_non_native)
@@ -7175,18 +7178,18 @@ def inspect_uninstall_plan(
             raw = json.loads(state_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 state_meta = raw
-                if isinstance(raw.get("profile_dir"), str):
-                    p_cand = Path(raw["profile_dir"])
-                    if p_cand.is_dir() and not p_cand.is_symlink():
+                if isinstance(raw.get("profile_dir"), str) and raw["profile_dir"]:
+                    p_cand = Path(raw["profile_dir"]).expanduser()
+                    if saves._is_plain_directory(p_cand):
                         saved_profile = p_cand.resolve()
         except (OSError, json.JSONDecodeError):
             pass
 
     target_profile: Path | None = None
     if profile_dir is not None:
-        cand = profile_dir.expanduser().resolve()
-        if cand.is_dir() and not cand.is_symlink():
-            target_profile = cand
+        raw_cand = profile_dir.expanduser()
+        if saves._is_plain_directory(raw_cand):
+            target_profile = raw_cand.resolve()
     elif saved_profile is not None:
         target_profile = saved_profile
     else:
@@ -7389,7 +7392,7 @@ def _receipt_deployment_profile(game: Path, value: Any, selected: Path | None) -
         return None
     candidate = Path(value).expanduser().absolute()
     profile = _resolve_deployment_profile(game, candidate, explicit=candidate == selected)
-    return profile if not candidate.is_symlink() and profile.is_dir() else None
+    return profile if saves._is_plain_directory(candidate) else None
 
 
 def _check_offline_backup_folder(profile: Path) -> None:
@@ -7716,12 +7719,16 @@ def deploy_to_steam(
 
         # Resolve user profile dir (required only when official or map mods are enabled).
         effective_profile_dir = selected_profile
+        discovered_profiles: list[Path] = []
         if effective_profile_dir is None:
             discovered_profiles = steam.discover_profile_dirs(game_dir)
-            if switch_saves and len(discovered_profiles) != 1:
-                raise ValueError("Choose the exact Dirt Town profile folder before switching save sets.")
-            if discovered_profiles:
-                effective_profile_dir = discovered_profiles[0]
+            if prev_profile_dir is not None:
+                effective_profile_dir = prev_profile_dir
+            else:
+                if switch_saves and len(discovered_profiles) != 1:
+                    raise ValueError("Choose the exact Dirt Town profile folder before switching save sets.")
+                if discovered_profiles:
+                    effective_profile_dir = discovered_profiles[0]
 
         if content_only and (not detected_build or (not selected_profile and len(discovered_profiles) != 1)):
             raise ValueError("--official-only requires a verified executable and one selected profile.")
@@ -9184,6 +9191,49 @@ def uninstall_from_steam(
                 )
             if not save_plan.vanilla_baseline_id:
                 raise ValueError("No pre-mod vanilla save baseline backup was found for this profile.")
+
+        host_backup = game_dir / preserved_foreign_host if preserved_foreign_host else None
+        host_backup_digest = _read_recorded_digest(saved_meta.get("preserved_foreign_host_sha256"))
+        winmm_backup_digest = _read_recorded_digest(saved_meta.get("preserved_foreign_winmm_sha256"))
+        own_host_backup = (
+            HOST_DLL_NAME not in pending_foreign_restores and host_backup is not None
+            and host_backup.is_file() and not host_backup.is_symlink()
+            and is_our_runtime_host_dll(host_backup)
+            and (host_backup_digest is None or _foreign_backup_matches(host_backup, host_backup_digest))
+        )
+        # Validate foreign recovery provenance BEFORE mutating live saves or profile files.
+        updated_foreign_restores = dict(pending_foreign_restores)
+        if saved_meta.get("installer") == "dirt-town-native-mod-loader":
+            for name, backup_name, digest in (
+                (HOST_DLL_NAME, None if own_host_backup else preserved_foreign_host, host_backup_digest),
+                (WINMM_DLL_NAME, preserved_foreign_winmm, winmm_backup_digest),
+            ):
+                if backup_name is not None and digest is not None and os.path.lexists(game_dir / backup_name):
+                    entry = _ForeignRestore(backup_name, digest)
+                    if name in updated_foreign_restores and updated_foreign_restores[name][:2] != entry[:2]:
+                        raise ValueError(f"Conflicting recovery records for {name}.")
+                    updated_foreign_restores.setdefault(name, entry)
+
+        # Preserve player edits in managed maps BEFORE swapping/backing up live saves or deleting files.
+        sites_to_remove: list[Path] = []
+        if saved_profile_dir is not None:
+            if saved_profile_dir == offline_profile:
+                validate_offline_profile(game_dir, saved_profile_dir)
+                _preflight_profile_payloads(
+                    saved_profile_dir, (("mods", managed_official_mods), ("sites", managed_maps)), offline=True,
+                )
+            prof_sites = saved_profile_dir / "sites"
+            for sname in managed_maps:
+                if SAFE_DIRNAME_RE.fullmatch(sname) and ".." not in sname:
+                    sdir = prof_sites / sname
+                    if sdir.is_dir() and not sdir.is_symlink():
+                        preserved_site_edits.extend(saves.preserve_modified_site_files(
+                            saved_profile_dir, sname, sdir, deployed_fingerprints=saved_deployed_fps,
+                        ))
+                        sites_to_remove.append(sdir)
+
+        if restore_vanilla_saves and target_profile is not None:
+            assert save_plan.vanilla_baseline_id is not None
             swap_res = saves.restore_loader_backup(
                 target_profile,
                 save_plan.vanilla_baseline_id,
@@ -9210,53 +9260,17 @@ def uninstall_from_steam(
                 )
                 if rec is not None:
                     save_backup_id = rec.backup_id
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                warnings.append(f"Automatic save backup skipped: {exc}")
 
-        host_backup = game_dir / preserved_foreign_host if preserved_foreign_host else None
-        host_backup_digest = _read_recorded_digest(saved_meta.get("preserved_foreign_host_sha256"))
-        winmm_backup_digest = _read_recorded_digest(saved_meta.get("preserved_foreign_winmm_sha256"))
-        own_host_backup = (
-            HOST_DLL_NAME not in pending_foreign_restores and host_backup is not None
-            and host_backup.is_file() and not host_backup.is_symlink()
-            and is_our_runtime_host_dll(host_backup)
-            and (host_backup_digest is None or _foreign_backup_matches(host_backup, host_backup_digest))
-        )
         # Keep verified source provenance independently of the mod ownership receipt before teardown.
-        if saved_meta.get("installer") == "dirt-town-native-mod-loader":
-            updated = dict(pending_foreign_restores)
-            for name, backup_name, digest in (
-                (HOST_DLL_NAME, None if own_host_backup else preserved_foreign_host, host_backup_digest),
-                (WINMM_DLL_NAME, preserved_foreign_winmm, winmm_backup_digest),
-            ):
-                if backup_name is not None and digest is not None and os.path.lexists(game_dir / backup_name):
-                    entry = _ForeignRestore(backup_name, digest)
-                    if name in updated and updated[name][:2] != entry[:2]:
-                        raise ValueError(f"Conflicting recovery records for {name}.")
-                    updated.setdefault(name, entry)
-            if updated != pending_foreign_restores:
-                _write_foreign_restores(game_dir, updated)
-                pending_foreign_restores = updated
+        if updated_foreign_restores != pending_foreign_restores:
+            _write_foreign_restores(game_dir, updated_foreign_restores)
+            pending_foreign_restores = updated_foreign_restores
         recovery_aliases = {entry.backup for entry in pending_foreign_restores.values()}
 
         # Clean managed official 0.2.0 mods & custom maps in user profile dir.
         if saved_profile_dir is not None:
-            if saved_profile_dir == offline_profile:
-                validate_offline_profile(game_dir, saved_profile_dir)
-                _preflight_profile_payloads(
-                    saved_profile_dir, (("mods", managed_official_mods), ("sites", managed_maps)), offline=True,
-                )
-            prof_sites = saved_profile_dir / "sites"
-            sites_to_remove = []
-            for sname in managed_maps:
-                if SAFE_DIRNAME_RE.fullmatch(sname) and ".." not in sname:
-                    sdir = prof_sites / sname
-                    if sdir.is_dir() and not sdir.is_symlink():
-                        preserved_site_edits.extend(saves.preserve_modified_site_files(
-                            saved_profile_dir, sname, sdir, deployed_fingerprints=saved_deployed_fps,
-                        ))
-                        sites_to_remove.append(sdir)
-
             prof_mods = saved_profile_dir / "mods"
             for off_id in managed_official_mods:
                 if SAFE_DIRNAME_RE.fullmatch(off_id) and ".." not in off_id:
@@ -9269,6 +9283,7 @@ def uninstall_from_steam(
                 except OSError:
                     pass
 
+            prof_sites = saved_profile_dir / "sites"
             for sdir in sites_to_remove:
                 shutil.rmtree(sdir)
             if managed_maps and prof_sites.is_dir() and not prof_sites.is_symlink():

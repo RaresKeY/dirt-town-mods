@@ -59,8 +59,14 @@ PLAYER_PROFILE_FILES = (
     "bindings.toml",
 )
 
+# Profile-local custom mod control settings backed up and recovered alongside player/bindings.toml.
+MOD_CONTROL_SETTINGS_FILES = (
+    "settings.vehicle_framework.toml",
+    "settings.qh400.toml",
+)
+
 # Dirt Town's built-in backup filename pattern: `<save_stem>-YYYYMMDD-HHMMSS.save`.
-_GAME_BACKUP_RE = re.compile(r"^(?P<stem>.+)-(?P<date>\d{8})-(?P<time>\d{6})\.save$")
+_GAME_BACKUP_RE = re.compile(r"^(?P<stem>.+)-(?P<date>\d{8})-(?P<time>\d{6})(?P<ext>\.save)$", re.IGNORECASE)
 _VF_SIDECAR_RE = re.compile(r"^dt_vf_[0-9a-fA-F]{8}\.vfsave$")
 VEHICLE_SIDECAR_RE = re.compile(
     r"(?:dt_vf_[0-9a-f]{8}\.vfsave|dt_qh400_[0-9a-f]{8}\.qhsave)(?:\.bak)?",
@@ -74,7 +80,7 @@ _SAFE_SAVE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}\.save$", re
 _MAP_EDIT_BACKUP_RE = re.compile(r"[0-9]{8}-[0-9]{6}-site-edits-[a-z0-9_-]+")
 _MAP_EDIT_META_NAME = "map-edits.json"
 _REFUSED_LOG_RE = re.compile(
-    r"save:\s*refused\b.*?set\s+(?P<src>.+?\.save)\s+aside\s+as\s+(?P<dst>.+?\.save)",
+    r'save:\s*refused\b.*?set\s+(?P<src>["\']?.+?\.save["\']?)\s+aside\s+as\s+(?P<dst>["\']?.+?\.save["\']?)',
     re.IGNORECASE,
 )
 
@@ -173,6 +179,7 @@ class LoaderBackupRecord:
     stamps: dict[str, tuple[str, ...]] = field(default_factory=dict)
     vehicle_sidecar_count: int = 0
     created_seq: int = 0
+    mod_settings_count: int = 0
 
 
 BACKUP_KIND_LABELS = {
@@ -281,8 +288,8 @@ def _atomic_copy_file(
             validate(tmp_path)
         os.replace(tmp_path, dst)
         if set_mtime_now:
-            now = time.time()
-            os.utime(dst, (now, now))
+            now_ns = time.time_ns()
+            os.utime(dst, ns=(now_ns, now_ns))
         return total
     except Exception:
         try:
@@ -589,12 +596,16 @@ def is_dirt_town_running() -> bool:
 def list_active_saves(profile_dir: Path) -> list[SaveFileInfo]:
     """List regular `.save` files in `<profile_dir>/saves/` sorted newest-first."""
     saves_dir = profile_dir / "saves"
-    if not saves_dir.is_dir() or saves_dir.is_symlink():
+    if not _is_plain_directory(saves_dir):
         return []
     out: list[SaveFileInfo] = []
     try:
         for item in saves_dir.iterdir():
-            if item.is_symlink() or not item.is_file():
+            try:
+                info = item.lstat()
+            except OSError:
+                continue
+            if _is_link(info) or not stat.S_ISREG(info.st_mode):
                 continue
             if item.name.lower() in STEAM_CLOUD_IGNORED or not item.name.lower().endswith(".save"):
                 continue
@@ -610,12 +621,16 @@ def list_active_saves(profile_dir: Path) -> list[SaveFileInfo]:
 
 def list_vf_sidecars(profile_dir: Path) -> list[Path]:
     """List Vehicle Framework `.vfsave` sidecars directly under `<profile_dir>`."""
-    if not profile_dir.is_dir() or profile_dir.is_symlink():
+    if not _is_plain_directory(profile_dir):
         return []
     out: list[Path] = []
     try:
         for item in sorted(profile_dir.iterdir(), key=lambda p: p.name.lower()):
-            if item.is_symlink() or not item.is_file():
+            try:
+                info = item.lstat()
+            except OSError:
+                continue
+            if _is_link(info) or not stat.S_ISREG(info.st_mode):
                 continue
             if _VF_SIDECAR_RE.fullmatch(item.name):
                 out.append(item.resolve())
@@ -627,12 +642,16 @@ def list_vf_sidecars(profile_dir: Path) -> list[Path]:
 def discover_game_backups(profile_dir: Path) -> list[GameBackupInfo]:
     """Discover Dirt Town's own rolling & set-aside saves inside `<profile_dir>/backup/`."""
     backup_dir = profile_dir / "backup"
-    if not backup_dir.is_dir() or backup_dir.is_symlink():
+    if not _is_plain_directory(backup_dir):
         return []
     out: list[GameBackupInfo] = []
     try:
         for item in backup_dir.iterdir():
-            if item.is_symlink() or not item.is_file():
+            try:
+                info = item.lstat()
+            except OSError:
+                continue
+            if _is_link(info) or not stat.S_ISREG(info.st_mode):
                 continue
             m = _GAME_BACKUP_RE.fullmatch(item.name)
             if not m:
@@ -649,7 +668,7 @@ def discover_game_backups(profile_dir: Path) -> list[GameBackupInfo]:
                 GameBackupInfo(
                     path=item.resolve(),
                     filename=item.name,
-                    target_save_name=f"{stem}.save",
+                    target_save_name=f"{stem}{m.group('ext')}",
                     timestamp_display=ts_disp,
                     size_bytes=hdr.size_bytes,
                     mtime=hdr.mtime,
@@ -665,12 +684,16 @@ def discover_game_backups(profile_dir: Path) -> list[GameBackupInfo]:
 def discover_refused_saves(profile_dir: Path) -> list[RefusedSaveNotice]:
     """Inspect Dirt Town's latest `log/run.*.log` for refused saves that have not yet been restored."""
     log_dir = profile_dir / "log"
-    if not log_dir.is_dir() or log_dir.is_symlink():
+    if not _is_plain_directory(log_dir):
         return []
     logs: list[Path] = []
     try:
         for item in log_dir.iterdir():
-            if item.is_symlink() or not item.is_file():
+            try:
+                info = item.lstat()
+            except OSError:
+                continue
+            if _is_link(info) or not stat.S_ISREG(info.st_mode):
                 continue
             if item.name.lower().startswith("run.") and item.name.lower().endswith(".log"):
                 logs.append(item)
@@ -712,25 +735,49 @@ def discover_refused_saves(profile_dir: Path) -> list[RefusedSaveNotice]:
             raw_src = m.group("src")
             raw_dst = m.group("dst")
             if raw_src:
-                save_name = Path(raw_src.replace("\\", "/")).name
+                save_name = Path(raw_src.strip('"\'').replace("\\", "/")).name
             if raw_dst:
-                backup_name = Path(raw_dst.replace("\\", "/")).name
+                backup_name = Path(raw_dst.strip('"\'').replace("\\", "/")).name
                 cand = backup_dir / backup_name
-                if cand.is_file() and not cand.is_symlink():
+                try:
+                    cinfo = cand.lstat()
+                except OSError:
+                    cinfo = None
+                if cinfo is not None and stat.S_ISREG(cinfo.st_mode) and not _is_link(cinfo):
                     backup_path = cand.resolve()
         # If the user already restored the exact backup back into saves/, do not nag.
-        if save_name and backup_path is not None:
-            active_cand = saves_dir / save_name
+        if save_name and backup_path is not None and _is_plain_directory(saves_dir):
+            active_cands: list[Path] = []
+            exact_cand = saves_dir / save_name
+            if os.path.lexists(exact_cand):
+                active_cands.append(exact_cand)
+            else:
+                folded = save_name.casefold()
+                try:
+                    for entry in saves_dir.iterdir():
+                        if entry.name.casefold() == folded:
+                            active_cands.append(entry)
+                except OSError:
+                    pass
+            already_restored = False
             try:
-                if (
-                    active_cand.is_file()
-                    and not active_cand.is_symlink()
-                    and active_cand.stat().st_size == backup_path.stat().st_size
-                    and _sha256_file(active_cand) == _sha256_file(backup_path)
-                ):
-                    continue
+                backup_size = backup_path.stat().st_size
+                backup_sha: str | None = None
+                for active_cand in active_cands:
+                    try:
+                        ainfo = active_cand.lstat()
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(ainfo.st_mode) and not _is_link(ainfo) and ainfo.st_size == backup_size:
+                        if backup_sha is None:
+                            backup_sha = _sha256_file(backup_path)
+                        if _sha256_file(active_cand) == backup_sha:
+                            already_restored = True
+                            break
             except OSError:
                 pass
+            if already_restored:
+                continue
         key = (save_name, backup_name)
         if key in seen_keys:
             continue
@@ -802,7 +849,14 @@ def _collect_profile_snapshot_files(
     items: list[tuple[str, Path]] = []
     stamps: dict[str, set[str]] = {}
 
+    save_names: set[str] = set()
     for info in list_active_saves(profile_dir):
+        if not _SAFE_SAVE_NAME_RE.fullmatch(info.filename):
+            continue
+        folded = info.filename.casefold()
+        if folded in save_names:
+            raise ValueError(f"Save filenames collide by case: {info.filename}")
+        save_names.add(folded)
         items.append((f"saves/{info.filename}", info.path))
         if info.is_valid_digsaveg and info.site_stamp_hex:
             key = info.site_path or info.site_id or info.filename
@@ -810,11 +864,23 @@ def _collect_profile_snapshot_files(
 
     if include_player_files:
         player_dir = profile_dir / "player"
-        if player_dir.is_dir() and not player_dir.is_symlink():
+        if _is_plain_directory(player_dir):
             for fname in PLAYER_PROFILE_FILES:
                 cand = player_dir / fname
-                if cand.is_file() and not cand.is_symlink():
+                try:
+                    cinfo = cand.lstat()
+                except FileNotFoundError:
+                    continue
+                if _is_plain_sidecar(cinfo):
                     items.append((f"player/{fname}", cand.resolve()))
+        for fname in MOD_CONTROL_SETTINGS_FILES:
+            cand = profile_dir / fname
+            try:
+                cinfo = cand.lstat()
+            except FileNotFoundError:
+                continue
+            if _is_plain_sidecar(cinfo):
+                items.append((f"settings/{fname}", cand.resolve()))
 
     sidecar_coverage_complete = include_vehicle_sidecars
     if include_vehicle_sidecars:
@@ -953,6 +1019,7 @@ def list_loader_backups(profile_dir: Path) -> list[LoaderBackupRecord]:
                         stamps=stamps_clean,
                         vehicle_sidecar_count=int(raw.get("vehicle_sidecar_count", raw.get("vf_sidecar_count", 0))),
                         created_seq=created_seq,
+                        mod_settings_count=int(raw.get("mod_settings_count", 0)),
                     )
                 )
             except (OSError, json.JSONDecodeError, TypeError, ValueError):
@@ -1013,9 +1080,10 @@ def _matching_snapshot(backup: LoaderBackupRecord, members: dict[str, tuple[int,
         for folder, matches, count in (
             ("saves", _SAFE_SAVE_NAME_RE.fullmatch, backup.save_count),
             ("player", PLAYER_PROFILE_FILES.__contains__, backup.player_file_count),
+            ("settings", MOD_CONTROL_SETTINGS_FILES.__contains__, backup.mod_settings_count),
             ("sidecars", VEHICLE_SIDECAR_RE.fullmatch, backup.vehicle_sidecar_count),
         ):
-            paths = _backup_members(backup.path / folder, matches, count, sidecars=folder == "sidecars")
+            paths = _backup_members(backup.path / folder, matches, count, sidecars=folder in ("sidecars", "settings"))
             if len(paths) != sum(key.startswith(folder + "/") for key in members):
                 return False
             for path in paths:
@@ -1055,6 +1123,7 @@ def create_save_backup(
     sidecars = {name: info for name, info in members.items() if name.startswith("sidecars/")}
     save_items = [p for p in items if p[0].startswith("saves/")]
     player_items = [p for p in items if p[0].startswith("player/")]
+    mod_settings_items = [p for p in items if p[0].startswith("settings/")]
     baseline = record_as_vanilla_baseline or kind == "auto-vanilla-baseline"
     if not items or (baseline and not save_items and not player_items):
         return None
@@ -1133,6 +1202,7 @@ def create_save_backup(
             "pinned": bool(is_pinned),
             "save_count": len(save_items),
             "player_file_count": len(player_items),
+            "mod_settings_count": len(mod_settings_items),
             "vf_sidecar_count": vf_sidecar_count,
             "vehicle_sidecar_count": len(sidecars),
             "member_sha256": {rel: digest for rel, (_, digest) in members.items() if rel not in sidecars},
@@ -1185,6 +1255,7 @@ def create_save_backup(
         stamps={k: tuple(v) for k, v in stamps.items()},
         vehicle_sidecar_count=len(sidecars),
         created_seq=backup_seq,
+        mod_settings_count=len(mod_settings_items),
     )
 
 
@@ -1197,9 +1268,9 @@ def ensure_vanilla_baseline_backup(profile_dir: Path) -> LoaderBackupRecord | No
     root = _checked_backup_root(profile_dir)
     manifest = _load_backup_manifest(profile_dir)
     vb = manifest.get("vanilla_baseline")
-    if isinstance(vb, dict) and isinstance(vb.get("backup_id"), str):
+    if isinstance(vb, dict) and isinstance(vb.get("backup_id"), str) and _is_backup_id(vb["backup_id"]):
         existing_dir = root / vb["backup_id"]
-        if existing_dir.is_dir() and (existing_dir / BACKUP_META_NAME).is_file():
+        if _is_plain_directory(existing_dir) and (existing_dir / BACKUP_META_NAME).is_file():
             for rec in list_loader_backups(profile_dir):
                 if rec.backup_id == vb["backup_id"]:
                     return rec
@@ -1222,7 +1293,13 @@ def get_vanilla_baseline_info(profile_dir: Path) -> tuple[str | None, dict[str, 
     bid = vb.get("backup_id") if isinstance(vb.get("backup_id"), str) else None
     if bid is not None:
         bdir = _backup_root(profile_dir) / bid
-        if not (bdir.is_dir() and (bdir / BACKUP_META_NAME).is_file()):
+        meta_file = bdir / BACKUP_META_NAME
+        try:
+            minfo = meta_file.lstat()
+            valid_meta = stat.S_ISREG(minfo.st_mode) and not _is_link(minfo)
+        except OSError:
+            valid_meta = False
+        if not (_is_backup_id(bid) and _is_plain_directory(bdir) and valid_meta):
             bid = None
     stamps_out: dict[str, set[str]] = {}
     raw_stamps = vb.get("stamps")
@@ -1296,7 +1373,11 @@ def _backup_members(
 
 
 def _check_restore_target(path: Path) -> None:
-    _restore_directory(path.parent, allow_missing=True)
+    if _restore_directory(path.parent, allow_missing=True):
+        folded = path.name.casefold()
+        for entry in path.parent.iterdir():
+            if entry.name != path.name and entry.name.casefold() == folded:
+                raise ValueError(f"Live filename collides by case with restore target: {entry.name}")
     if os.path.lexists(path) and not _is_plain_sidecar(path.lstat()):
         raise ValueError(f"Restore target must be a regular, unlinked file: {path}")
 
@@ -1370,7 +1451,7 @@ def restore_game_backup(
     m = _GAME_BACKUP_RE.fullmatch(clean_name)
     if not m:
         raise ValueError(f"Unrecognized Dirt Town backup filename: {backup_filename!r}")
-    target_save_name = f"{m.group('stem')}.save"
+    target_save_name = f"{m.group('stem')}{m.group('ext')}"
     if not _SAFE_SAVE_NAME_RE.fullmatch(target_save_name):
         raise ValueError(f"Unsafe target save filename: {target_save_name!r}")
 
@@ -1468,6 +1549,15 @@ def restore_loader_backup(
         )
         if not restore_bindings:
             player_files = [path for path in player_files if path.name != "bindings.toml"]
+        mod_settings_files = (
+            _backup_members(
+                bdir / "settings",
+                MOD_CONTROL_SETTINGS_FILES.__contains__,
+                meta.get("mod_settings_count"),
+                sidecars=True,
+            )
+            if (restore_player_files and restore_bindings) else []
+        )
         vehicle_changes: dict[str, tuple[Path | None, str | None]] = {}
         if restore_vehicle_sidecars:
             vehicle_changes = _vehicle_restore_changes(profile_dir, bdir, meta)
@@ -1479,6 +1569,7 @@ def restore_loader_backup(
         changes: dict[str, tuple[Path | None, str | None]] = {
             **{f"saves/{path.name}": (path, None) for path in save_files},
             **{f"player/{path.name}": (path, None) for path in player_files},
+            **{path.name: (path, None) for path in mod_settings_files},
             **vehicle_changes,
         }
         if "member_sha256" in meta:
@@ -1491,6 +1582,12 @@ def restore_loader_backup(
                 if not isinstance(digest, str) or _sha256_file(path) != digest:
                     raise ValueError(f"Backup file hash mismatch: {relative}")
                 changes[relative] = (path, digest)
+            for path in mod_settings_files:
+                member_key = f"settings/{path.name}"
+                digest = digests.get(member_key)
+                if not isinstance(digest, str) or _sha256_file(path) != digest:
+                    raise ValueError(f"Backup file hash mismatch: {member_key}")
+                changes[path.name] = (path, digest)
         for relative in changes:
             _check_restore_target(profile_dir / relative)
 
@@ -1508,6 +1605,7 @@ def restore_loader_backup(
             "backup_id": backup_id,
             "restored_saves": [path.name for path in save_files],
             "restored_player_files": [path.name for path in player_files],
+            "restored_mod_settings": [path.name for path in mod_settings_files],
             "restored_vf_sidecars": [name for name in restored_vehicles if _VF_SIDECAR_RE.fullmatch(name)],
             "restored_vehicle_sidecars": restored_vehicles,
             "removed_vehicle_sidecars": [name for name, (source, _) in vehicle_changes.items() if source is None],

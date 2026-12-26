@@ -39,6 +39,7 @@ from core import (
     inspect_save_overview,
     sha256_file,
 )
+import saves
 import steam
 
 
@@ -934,6 +935,8 @@ def _collect_logs_and_configs(
     game_dir: Path,
     data_dir: Path,
     profile_dir: Path | None = None,
+    *,
+    include_settings_dirs: bool = True,
 ) -> tuple[dict[str, str], dict[str, str]]:
     logs: dict[str, str] = {}
     configs: dict[str, str] = {}
@@ -967,7 +970,7 @@ def _collect_logs_and_configs(
                     pass
 
     # Collect SettingsDir() plugin configs (AppData/Roaming/Dirt Town or Proton prefix).
-    for sdir in _discover_settings_dirs(game_dir, profile_dir):
+    for sdir in (_discover_settings_dirs(game_dir, profile_dir) if include_settings_dirs else ()):
         for sname in SETTINGS_DIR_CONFIG_FILES:
             spath = sdir / sname
             if spath.is_file() and not spath.is_symlink():
@@ -1103,9 +1106,8 @@ def export_diagnostics_bundle(
     resolved_profile: Path | None = None
     scrubber_profile: Path | None = None
     if raw_profile_dir is not None:
-        cand = raw_profile_dir.resolve()
-        if cand.is_dir() and not cand.is_symlink():
-            resolved_profile = cand
+        if saves._is_plain_directory(raw_profile_dir):
+            resolved_profile = raw_profile_dir.resolve()
             scrubber_profile = raw_profile_dir
     else:
         profs = steam.discover_profile_dirs(game_dir)
@@ -1125,8 +1127,12 @@ def export_diagnostics_bundle(
     cpu_info = _collect_cpu_and_memory()
     env_info = _collect_os_and_gpu()
     proton_info = _collect_proton_info(game_dir)
-    game_info = _collect_game_and_mods(game_dir, kit_dir, data_dir, loader_dir, profile_dir=resolved_profile)
-    raw_logs, raw_configs = _collect_logs_and_configs(game_dir, data_dir, profile_dir=resolved_profile)
+    invalid_explicit_profile = raw_profile_dir is not None and resolved_profile is None
+    inspect_profile = raw_profile_dir if invalid_explicit_profile else resolved_profile
+    game_info = _collect_game_and_mods(game_dir, kit_dir, data_dir, loader_dir, profile_dir=inspect_profile)
+    raw_logs, raw_configs = _collect_logs_and_configs(
+        game_dir, data_dir, profile_dir=resolved_profile, include_settings_dirs=not invalid_explicit_profile,
+    )
 
     scrubbed_logs = {name: scrubber.scrub(body) for name, body in raw_logs.items()}
     scrubbed_configs = {name: scrubber.scrub(body) for name, body in raw_configs.items()}
