@@ -130,6 +130,33 @@ constexpr TowBuildTable kBuild27267753 = {
     0x12DB183u, 0x1B55130u,
 };
 
+constexpr TowBuildTable kBuild27700264 = {
+    27700264u, 1u,
+    0x1B24CE0u, 0x1B24C80u,
+    // Gen-1 unused on Staging 27700264
+    0u, 0u, 0u,
+    {}, {}, {},
+    {0u}, {0u},
+    0u, 0u,
+    {},
+    0u, 0u,
+    {0u, 0u, 0u},
+    {0u, 0u, 0u},
+    {0u, 0u, 0u, 0u},
+    0u, 0u, 0u,
+    {0u, 0u},
+    0u, 0u,
+    {0u, 0u},
+    {0u, 0u},
+    0u,
+    // Gen-2 verified Staging 27700264 call sites (block4 factor is inlined; contact sort uses shared 0x1298720)
+    0u, 0u,
+    {0x12BB851u, 0x12BD12Eu}, 0x12B5E30u,
+    0u, 0u,
+    0u, 0u,
+    0u, 0u,
+};
+
 constexpr TowBuildTable kBuild27634278 = {
     27634278u, 1u,
     0x1C974D0u, 0x1C97470u,
@@ -530,16 +557,22 @@ uint32_t configure_tow_hooks(const DtHostApi* api, const TowBuildTable* tbl, Tow
                                     reinterpret_cast<void*>(&dt_gen2_block4_solve), nullptr),
                      "gen2_block4_solve");
         }
-        CHECK_OK(tow.hook_call(tbl->gen2_sort_buf_site, tbl->gen2_sort_buf_target,
-                                reinterpret_cast<void*>(&dt_gen2_skip_sort_temp_buf), nullptr),
-                 "gen2_sort_temp_buf");
-        CHECK_OK(tow.hook_call(tbl->gen2_sort_inplace_site, tbl->gen2_sort_inplace_target,
-                                reinterpret_cast<void*>(&dt_gen2_sort_node_contacts), nullptr),
-                 "gen2_sort_node_contacts");
-        CHECK_OK(tow.hook_call(tbl->gen2_sort_free_site, tbl->gen2_sort_free_target,
-                                reinterpret_cast<void*>(&dt_gen2_sort_temp_free),
-                                &dt_ptr_dt_gen2_stock_aligned_delete),
-                 "gen2_sort_temp_free");
+        if (tbl->gen2_sort_buf_site != 0u) {
+            CHECK_OK(tow.hook_call(tbl->gen2_sort_buf_site, tbl->gen2_sort_buf_target,
+                                    reinterpret_cast<void*>(&dt_gen2_skip_sort_temp_buf), nullptr),
+                     "gen2_sort_temp_buf");
+        }
+        if (tbl->gen2_sort_inplace_site != 0u) {
+            CHECK_OK(tow.hook_call(tbl->gen2_sort_inplace_site, tbl->gen2_sort_inplace_target,
+                                    reinterpret_cast<void*>(&dt_gen2_sort_node_contacts), nullptr),
+                     "gen2_sort_node_contacts");
+        }
+        if (tbl->gen2_sort_free_site != 0u) {
+            CHECK_OK(tow.hook_call(tbl->gen2_sort_free_site, tbl->gen2_sort_free_target,
+                                    reinterpret_cast<void*>(&dt_gen2_sort_temp_free),
+                                    &dt_ptr_dt_gen2_stock_aligned_delete),
+                     "gen2_sort_temp_free");
+        }
 
         return DT_MOD_OK;
     }
@@ -659,6 +692,7 @@ uint32_t init_tow_chain_opt(
         case GameBuild::Build27267753: tbl = &kBuild27267753; break;
         case GameBuild::Build27314317: tbl = &kBuild27314317; break;
         case GameBuild::Build27366926: tbl = &kBuild27366926; break;
+        case GameBuild::Build27700264: tbl = &kBuild27700264; break;
         case GameBuild::Build27634278: tbl = &kBuild27634278; break;
         case GameBuild::Build27601761: tbl = &kBuild27601761; break;
         case GameBuild::Build27489676: tbl = &kBuild27489676; break;

@@ -173,7 +173,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || !DT_HOST_HAS_FIELD(api, hook_jump))
         return DT_MOD_ERR_INVALID_ARG;
     dt_core_opt::GameBuild build = dt_core_opt::GameBuild::Build27184849;
-    if (dt_core_opt::str_eq(api->exe_sha256, dt_core_opt::kBuild27634278Sha)) {
+    if (dt_core_opt::str_eq(api->exe_sha256, dt_core_opt::kBuild27700264Sha)) {
+        build = dt_core_opt::GameBuild::Build27700264;
+    } else if (dt_core_opt::str_eq(api->exe_sha256, dt_core_opt::kBuild27634278Sha)) {
         build = dt_core_opt::GameBuild::Build27634278;
     } else if (dt_core_opt::str_eq(api->exe_sha256, dt_core_opt::kBuild27601761Sha)) {
         build = dt_core_opt::GameBuild::Build27601761;
@@ -197,7 +199,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         build = dt_core_opt::GameBuild::Build27140130;
     } else {
         if (api->log)
-            api->log(DT_LOG_WARN, "core-optimizations", "unsupported game build hash (requires 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping hooks.");
+            api->log(DT_LOG_WARN, "core-optimizations", "unsupported game build hash (requires 27700264, 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping hooks.");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
@@ -209,7 +211,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_core_opt::g_core_ctx.build = build;
     dt_core_opt::g_core_ctx.ground = dt_core_opt::ground_layout(build);
     dt_core_opt::g_core_ctx.vec_size_abi = (build == dt_core_opt::GameBuild::Build27601761
-                                         || build == dt_core_opt::GameBuild::Build27634278);
+                                         || build == dt_core_opt::GameBuild::Build27634278
+                                         || build == dt_core_opt::GameBuild::Build27700264);
 
     if (dt_core_opt::env_flag_disabled("DT_CORE_OPT")) {
         dt_core_opt::core_log("disabled via DT_CORE_OPT=off; no hooks installed.");

@@ -176,7 +176,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION)
         return DT_MOD_ERR_INVALID_ARG;
     dt_mp_opt::MpGameBuild build = dt_mp_opt::MpGameBuild::Build27184849;
-    if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27634278Sha)) {
+    if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27700264Sha)) {
+        build = dt_mp_opt::MpGameBuild::Build27700264;
+    } else if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27634278Sha)) {
         build = dt_mp_opt::MpGameBuild::Build27634278;
     } else if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27601761Sha)) {
         build = dt_mp_opt::MpGameBuild::Build27601761;
@@ -210,7 +212,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_mp_opt::g_mp_ctx.build = build;
     dt_mp_opt::g_mp_ctx.net_off = dt_mp_opt::net_offsets_for(build);
     dt_mp_opt::g_mp_ctx.vec_size_abi = (build == dt_mp_opt::MpGameBuild::Build27601761
-                                      || build == dt_mp_opt::MpGameBuild::Build27634278);
+                                      || build == dt_mp_opt::MpGameBuild::Build27634278
+                                      || build == dt_mp_opt::MpGameBuild::Build27700264);
     dt_mp_opt::detect_cpu_features(dt_mp_opt::g_mp_ctx.has_avx2, dt_mp_opt::g_mp_ctx.has_f16c);
     dt_mp_opt::g_mp_ctx.verbose = dt_mp_opt::env_flag_enabled("DT_MP_OPT_LOG");
     dt_mp_opt::g_mp_state.effective_send_rate_kbs = 8192u;

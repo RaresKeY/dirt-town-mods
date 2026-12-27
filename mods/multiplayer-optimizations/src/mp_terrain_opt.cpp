@@ -113,6 +113,47 @@ __attribute__((naked)) void dt_terrain_diff_backpressure_27601761_asm() {
         : "memory"
     );
 }
+
+// Build 27700264 variant: inflight bytes in %rbx, Peer** iterator in %r15, budget slot at 0x38(%rsp).
+__attribute__((naked)) void dt_terrain_diff_backpressure_27700264_asm() {
+    __asm__ __volatile__(
+        "movq (%%r15), %%rcx\n\t"
+        "movl 0xa8(%%rcx), %%edx\n\t"
+        // Hard limits: inflight >= 256 KiB (0x40000) or lag_ms >= 500 -> skip peer.
+        "cmpq $0x40000, %%rbx\n\t"
+        "jae 9f\n\t"
+        "cmpl $500, %%edx\n\t"
+        "jge 9f\n\t"
+        // Queue-pressure budget in bytes: <64 KiB -> 32 KiB, <192 KiB -> 12 KiB, else 4 KiB.
+        "movl $0x8000, %%ecx\n\t"
+        "cmpq $0x10000, %%rbx\n\t"
+        "jb 1f\n\t"
+        "movl $0x3000, %%ecx\n\t"
+        "cmpq $0x30000, %%rbx\n\t"
+        "jb 1f\n\t"
+        "movl $0x1000, %%ecx\n\t"
+        "1:\n\t"
+        // Lag budget in bytes (signed lag_ms): <150 ms -> 32 KiB, <300 ms -> 16 KiB, else 4 KiB.
+        "movl $0x8000, %%eax\n\t"
+        "cmpl $150, %%edx\n\t"
+        "jl 2f\n\t"
+        "movl $0x4000, %%eax\n\t"
+        "cmpl $300, %%edx\n\t"
+        "jl 2f\n\t"
+        "movl $0x1000, %%eax\n\t"
+        "2:\n\t"
+        // budget = min(q_budget, l_budget); write to per-peer budget slot [rsp + 0x38].
+        "cmpq %%rax, %%rcx\n\t"
+        "cmovaq %%rax, %%rcx\n\t"
+        "movq %%rcx, 0x38(%%rsp)\n\t"
+        "jmp *dt_terrain_diff_proceed_addr(%%rip)\n\t"
+        "9:\n\t"
+        "jmp *dt_terrain_diff_skip_addr(%%rip)\n\t"
+        :
+        :
+        : "memory"
+    );
+}
 } // extern "C"
 
 namespace dt_mp_opt {
@@ -167,6 +208,23 @@ struct MpTerrainProfile {
     size_t off_pkt0c_floats;
     size_t off_pkt0c_subvecs;
     size_t off_pkt0c_trailing;
+};
+
+constexpr MpTerrainProfile kMpTerrain27700264 = {
+    0x1B24CE0u, 0x1B24C60u,
+    0x17DB3D0u, 0x17E0C20u, 0x17E1460u, 0x17DB7C0u, 0x17DBA60u,
+    0x2440u, 0x881B00u,
+    0x129C1C0u, 0x129C1F0u, 0u,
+    0xB3C0F6u, 0xB3C523u, 0u,
+    0x89FBDDu,
+    0x8A4A80u, 0xB418AFu, 0xB72A74u, 0xB891DDu,
+    0x8A4260u, 0xB43075u, 0x8A467Au, 0xB87330u,
+    0x89FE80u, 0xB4403Cu, 0x8A001Au,
+    0xB413ECu, 0xB4157Bu, 0xB41572u, 0xB4158Au,
+    0xB3D150u, 0xB3D74Eu, 0xB3D84Au,
+    0xB4282Fu, 0xB428E4u,
+    0xD620u, 0xD624u,
+    17u, 0x18u, 0x30u, 0x48u, 0x60u,
 };
 
 constexpr MpTerrainProfile kMpTerrain27634278 = {
@@ -1259,7 +1317,8 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
     if (!api || !api->patch_bytes || !api->hook_call || !api->hook_jump)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const MpTerrainProfile& p = (g_mp_ctx.build == MpGameBuild::Build27634278) ? kMpTerrain27634278
+    const MpTerrainProfile& p = (g_mp_ctx.build == MpGameBuild::Build27700264) ? kMpTerrain27700264
+                              : (g_mp_ctx.build == MpGameBuild::Build27634278) ? kMpTerrain27634278
                               : (g_mp_ctx.build == MpGameBuild::Build27601761) ? kMpTerrain27601761
                               : (g_mp_ctx.build == MpGameBuild::Build27489676) ? kMpTerrain27489676
                               : (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpTerrain27427751
@@ -1424,16 +1483,23 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
         static constexpr uint8_t kExpectedStallGate27601761[9] = {
             0x48u, 0x81u, 0xFEu, 0xFFu, 0xFFu, 0x00u, 0x00u, 0x77u, 0x1Bu
         };
+        static constexpr uint8_t kExpectedStallGate27700264[9] = {
+            0x48u, 0x81u, 0xFBu, 0xFFu, 0xFFu, 0x00u, 0x00u, 0x77u, 0x0Fu
+        };
+        const bool is_27700264 = (g_mp_ctx.build == MpGameBuild::Build27700264);
         const bool is_vec_size_stall_gate = (g_mp_ctx.build == MpGameBuild::Build27601761
                                              || g_mp_ctx.build == MpGameBuild::Build27634278);
         void* cont_unused = nullptr;
         const uint32_t rc_gate = api->hook_jump(
             p.terrain_diff_stall_gate,
-            is_vec_size_stall_gate ? kExpectedStallGate27601761 : kExpectedStallGate,
-            is_vec_size_stall_gate ? sizeof(kExpectedStallGate27601761) : sizeof(kExpectedStallGate),
-            reinterpret_cast<void*>(is_vec_size_stall_gate
-                ? &dt_terrain_diff_backpressure_27601761_asm
-                : &dt_terrain_diff_backpressure_asm),
+            is_27700264 ? kExpectedStallGate27700264
+                : (is_vec_size_stall_gate ? kExpectedStallGate27601761 : kExpectedStallGate),
+            (is_27700264 || is_vec_size_stall_gate) ? 9u : sizeof(kExpectedStallGate),
+            reinterpret_cast<void*>(is_27700264
+                ? &dt_terrain_diff_backpressure_27700264_asm
+                : (is_vec_size_stall_gate
+                    ? &dt_terrain_diff_backpressure_27601761_asm
+                    : &dt_terrain_diff_backpressure_asm)),
             &cont_unused
         );
         if (rc_gate != DT_MOD_OK) {

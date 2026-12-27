@@ -65,6 +65,19 @@ constexpr CpuSimProfile kCpuSim27267753 = {
     {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC9u},
 };
 
+constexpr CpuSimProfile kCpuSim27700264 = {
+    0x01B5B000u, 0x001DCC00u,
+    0x01B24CE0u, 0x00542760u, 0x00545C58u,
+    0x005633E0u,
+    0x008B6410u, 0x008CA8F0u, 0x008CAA40u, 0x008CB5F0u,
+    0x008C6B30u, 0x008C7770u, 0x008B7D00u, 0x008B6C00u, 0x008CCF80u, 0x008B7100u,
+    // World::ridgeFactor takes a 5th-arg cache pointer on 27601761+; leave stock intact.
+    0x00DFB0B0u, 0x00FE6BA0u, 0x00FE6C70u, 0u,
+    0x1BB8u, 0x14A38u, 0x968u,
+    {0x48u, 0x83u, 0xECu, 0x28u, 0x89u, 0xD0u, 0x41u, 0x89u, 0xD1u, 0x31u},
+    {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC8u},
+};
+
 constexpr CpuSimProfile kCpuSim27634278 = {
     0x01CC8000u, 0x001E16C0u,
     0x01C974D0u, 0x005212C0u, 0x005247AEu,
@@ -190,6 +203,16 @@ constexpr CpuSimProfile kCpuSim27140130 = {
 size_t g_off_world_ground = kCpuSim27184849.off_world_ground;
 size_t g_off_world_floor_heights = kCpuSim27184849.off_world_floor_heights;
 size_t g_off_ground_terrain_revision = kCpuSim27184849.off_ground_terrain_revision;
+bool g_flat_edit_map = false;
+bool g_floor_heights_indirect = false;
+
+inline const float* world_floor_heights(const uint8_t* world) {
+    if (g_floor_heights_indirect) {
+        const uint8_t* hdr = *reinterpret_cast<const uint8_t* const*>(world + g_off_world_floor_heights);
+        return *reinterpret_cast<const float* const*>(hdr + 0x130u);
+    }
+    return *reinterpret_cast<const float* const*>(world + g_off_world_floor_heights);
+}
 
 // ============================================================================
 // Verified structure field offsets
@@ -332,7 +355,36 @@ inline void bump_terrain_epoch() {
 // ============================================================================
 // Exact stock edit_map lookup (fallback & new-node pointer capture)
 // ============================================================================
+// Flat open-addressed edit map lookup introduced on Build 27700264 (Ground+0x138).
+__attribute__((noinline)) GroundCell* find_in_stock_edit_map_flat(const uint8_t* ground, uint32_t cell) {
+    const uint8_t* map = ground_cells(ground) + kOffGroundEditMapBuckets;
+    const uint32_t size = rd_u32(map + 0x08u);
+    if (size == 0u)
+        return nullptr;
+    const uint32_t cap = rd_u32(map + 0x18u);
+    const uint32_t* table = rd_ptr<const uint32_t>(map + 0x10u);
+    const uint32_t* keys = rd_ptr<const uint32_t>(map + 0x00u);
+    GroundCell* values = rd_ptr<GroundCell>(map + 0x20u);
+    if (cap == 0u || !table || !keys || !values)
+        return nullptr;
+    const uint32_t mask = cap - 1u;
+    uint64_t h = static_cast<uint64_t>(cell) * 0x9E3779B97F4A7C15ULL;
+    uint32_t idx = static_cast<uint32_t>(h ^ (h >> 32u)) & mask;
+    for (uint32_t probes = 0u; probes < cap; ++probes) {
+        const uint32_t entry = table[idx];
+        if (entry == 0u)
+            return nullptr;
+        const uint32_t slot = entry - 1u;
+        if (keys[slot] == cell)
+            return values + slot;
+        idx = (idx + 1u) & mask;
+    }
+    return nullptr;
+}
+
 __attribute__((noinline)) GroundCell* find_in_stock_edit_map(const uint8_t* ground, uint32_t cell) {
+    if (g_flat_edit_map)
+        return find_in_stock_edit_map_flat(ground, cell);
     const uint64_t count = rd_u64(ground_cells(ground) + kOffGroundEditMapSize);
     if (count == 0u) {
         uint8_t* node = rd_ptr<uint8_t>(ground_cells(ground) + kOffGroundEditMapBeforeBegin);
@@ -390,6 +442,13 @@ inline GroundCell* read_cell_known(
 
     const uint32_t* blk_edits = rd_ptr<const uint32_t>(ground_blocks(ground) + kOffGroundBlockEditCount);
     if (blk_edits[block] != 0u) {
+        // Build 27700264 uses an O(1) flat open-addressed hash map in stock; query it directly
+        // so ShadowEditIndex never retains pointers across flat-values vector growth.
+        if (g_flat_edit_map) {
+            if (GroundCell* edited = find_in_stock_edit_map_flat(ground, cell))
+                return edited;
+            return rd_ptr<GroundCell>(ground_cells(ground) + kOffGroundBaseCells) + cell;
+        }
         // Restrict ShadowEditIndex fast path to the sim owner thread so worker threads
         // never race with writeCell / flushBlock / Ground::init mutations.
         if (is_sim_owner_strict(g_sim_owner_tid)) {
@@ -583,7 +642,7 @@ inline float read_surface_height_coords(
     }
 
     const float h = cell_top_height(*chosen);
-    const float floor_h = rd_ptr<const float>(world + g_off_world_floor_heights)[cell];
+    const float floor_h = world_floor_heights(world)[cell];
     return (h > floor_h) ? h : floor_h;
 }
 
@@ -618,7 +677,7 @@ float DT_WIN_ABI hook_world_read_surface_height(uint8_t* world, uint32_t cell, f
     }
 
     const float h = cell_top_height(*chosen);
-    const float floor_h = rd_ptr<const float>(world + g_off_world_floor_heights)[cell];
+    const float floor_h = world_floor_heights(world)[cell];
     return (h > floor_h) ? h : floor_h;
 }
 
@@ -819,7 +878,7 @@ void* DT_WIN_ABI hook_serialize_save(const uint8_t* save_data, StdVecU8* out) {
 // ============================================================================
 inline void sync_shadow_after_write(uint8_t* ground, uint32_t cell, uint64_t before_size) {
     bump_terrain_epoch();
-    if (!ground)
+    if (!ground || g_flat_edit_map)
         return;
     if (!is_sim_owner_strict(g_sim_owner_tid)) {
         // Non-owner thread mutated Ground: mark overflowed without touching non-atomic index state.
@@ -903,6 +962,36 @@ __attribute__((naked)) void DT_WIN_ABI dt_tramp_write_cell_quiet(
         "pushq %rdi\n\t"
         "pushq %rsi\n\t"
         "pushq %rbx\n\t"
+        "jmpq *dt_cont_write_cell_quiet(%rip)\n\t"
+    );
+}
+
+// Build 27700264 Ground::writeCell (0x8B6C00) & Ground::writeCellQuiet (0x8B7100)
+// share 12-byte prologue: push r15, r14, rbp, rdi, rsi, rbx; sub $0x58, %rsp.
+__attribute__((naked)) void DT_WIN_ABI dt_tramp_write_cell_27700264(
+    uint8_t* ground, uint32_t cell, const dt_core_opt::GroundCell* val) {
+    __asm__ __volatile__(
+        "pushq %r15\n\t"
+        "pushq %r14\n\t"
+        "pushq %rbp\n\t"
+        "pushq %rdi\n\t"
+        "pushq %rsi\n\t"
+        "pushq %rbx\n\t"
+        "subq $0x58, %rsp\n\t"
+        "jmpq *dt_cont_write_cell(%rip)\n\t"
+    );
+}
+
+__attribute__((naked)) void DT_WIN_ABI dt_tramp_write_cell_quiet_27700264(
+    uint8_t* ground, uint32_t cell, const dt_core_opt::GroundCell* val) {
+    __asm__ __volatile__(
+        "pushq %r15\n\t"
+        "pushq %r14\n\t"
+        "pushq %rbp\n\t"
+        "pushq %rdi\n\t"
+        "pushq %rsi\n\t"
+        "pushq %rbx\n\t"
+        "subq $0x58, %rsp\n\t"
         "jmpq *dt_cont_write_cell_quiet(%rip)\n\t"
     );
 }
@@ -1122,12 +1211,22 @@ namespace dt_core_opt {
 namespace {
 
 void DT_WIN_ABI hook_ground_write_cell(uint8_t* ground, uint32_t cell, const GroundCell* val) {
+    if (g_flat_edit_map) {
+        dt_tramp_write_cell_27700264(ground, cell, val);
+        bump_terrain_epoch();
+        return;
+    }
     const uint64_t before_size = ground ? rd_u64(ground_cells(ground) + kOffGroundEditMapSize) : 0u;
     dt_tramp_write_cell(ground, cell, val);
     sync_shadow_after_write(ground, cell, before_size);
 }
 
 void DT_WIN_ABI hook_ground_write_cell_quiet(uint8_t* ground, uint32_t cell, const GroundCell* val) {
+    if (g_flat_edit_map) {
+        dt_tramp_write_cell_quiet_27700264(ground, cell, val);
+        bump_terrain_epoch();
+        return;
+    }
     const uint64_t before_size = ground ? rd_u64(ground_cells(ground) + kOffGroundEditMapSize) : 0u;
     dt_tramp_write_cell_quiet(ground, cell, val);
     sync_shadow_after_write(ground, cell, before_size);
@@ -1145,6 +1244,8 @@ void DT_WIN_ABI hook_ground_flush_block(uint8_t* ground, uint32_t block) {
         return;
     if (had_edits)
         bump_terrain_epoch();
+    if (g_flat_edit_map)
+        return;
     const uint64_t after_size = rd_u64(ground_cells(ground) + kOffGroundEditMapSize);
     if (!is_sim_owner_strict(g_sim_owner_tid)) {
         __atomic_store_n(&g_shadow_index->overflowed, 1u, __ATOMIC_RELEASE);
@@ -1166,7 +1267,8 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     if (!api || !api->resolve_rva || !api->hook_jump || !api->hook_call)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27634278) ? kCpuSim27634278
+    const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27700264) ? kCpuSim27700264
+                           : (g_core_ctx.build == GameBuild::Build27634278) ? kCpuSim27634278
                            : (g_core_ctx.build == GameBuild::Build27601761) ? kCpuSim27601761
                            : (g_core_ctx.build == GameBuild::Build27489676) ? kCpuSim27489676
                            : (g_core_ctx.build == GameBuild::Build27427751) ? kCpuSim27427751
@@ -1180,6 +1282,8 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     g_off_world_ground = p.off_world_ground;
     g_off_world_floor_heights = p.off_world_floor_heights;
     g_off_ground_terrain_revision = p.off_ground_terrain_revision;
+    g_flat_edit_map = (g_core_ctx.build == GameBuild::Build27700264);
+    g_floor_heights_indirect = (g_core_ctx.build == GameBuild::Build27700264);
 
     const uintptr_t base = (g_core_ctx.game_base != 0u) ? g_core_ctx.game_base : api->exe_base;
     const uint32_t img_size = (g_core_ctx.image_size != 0u) ? g_core_ctx.image_size : api->exe_image_size;
@@ -1251,8 +1355,14 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
         return rc;
     }
 
+    static constexpr uint8_t kExpGroundWrite27700264[12] = {
+        0x41u, 0x57u, 0x41u, 0x56u, 0x55u, 0x57u, 0x56u, 0x53u,
+        0x48u, 0x83u, 0xECu, 0x58u
+    };
     rc = api->hook_jump(
-        p.ground_write_cell, kExpPush8, sizeof(kExpPush8),
+        p.ground_write_cell,
+        g_flat_edit_map ? kExpGroundWrite27700264 : kExpPush8,
+        sizeof(kExpPush8),
         reinterpret_cast<void*>(&hook_ground_write_cell), &dt_cont_write_cell
     );
     if (rc != DT_MOD_OK) {
@@ -1261,7 +1371,9 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     }
 
     rc = api->hook_jump(
-        p.ground_write_quiet, kExpGroundWriteQuiet, sizeof(kExpGroundWriteQuiet),
+        p.ground_write_quiet,
+        g_flat_edit_map ? kExpGroundWrite27700264 : kExpGroundWriteQuiet,
+        g_flat_edit_map ? sizeof(kExpGroundWrite27700264) : sizeof(kExpGroundWriteQuiet),
         reinterpret_cast<void*>(&hook_ground_write_cell_quiet), &dt_cont_write_cell_quiet
     );
     if (rc != DT_MOD_OK) {

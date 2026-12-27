@@ -69,6 +69,25 @@ constexpr GrainGpuProfile kGrainGpu27267753 = {
     },
 };
 
+constexpr GrainGpuProfile kGrainGpu27700264 = {
+    0x10A49ECu, 0x12B07B0u, 0x10A48CBu, 0xC18610u,
+    0x12A31A0u, 0x12A32B0u, 0x14642F0u,
+    0x12B40BBu, 0xC147F6u, 0x129EE70u,
+    0x2056880u, 0x20547E0u, 0x20547E1u, 0x20547E2u, 0x20547E4u,
+    0x20547F8u, 0x2054800u, 0x2054820u, 0x2056830u, 0x2056850u, 0x2056898u,
+    0xE0F4CDu, 0xB9E648u, 0x12AFC20u,
+    0x12B13BBu, 0x12ADEC0u, 0x1B24CE0u, 0x1B24C80u,
+    0xC13FDCu, 0xC14040u,
+    {0x48u, 0x83u, 0xECu, 0x38u, 0x48u, 0x83u, 0x3Du, 0xD4u, 0x36u, 0xDBu, 0x00u, 0x00u},
+    {
+        0x48u, 0x8Bu, 0xB3u, 0xC0u, 0x07u, 0x00u, 0x00u,
+        0x4Cu, 0x8Bu, 0x9Bu, 0xC0u, 0x04u, 0x00u, 0x00u,
+        0x4Cu, 0x8Bu, 0x93u, 0xF0u, 0x04u, 0x00u, 0x00u,
+        0x4Cu, 0x8Bu, 0xABu, 0x20u, 0x05u, 0x00u, 0x00u,
+        0x4Cu, 0x8Du, 0x44u, 0x15u,
+    },
+};
+
 constexpr GrainGpuProfile kGrainGpu27634278 = {
     0x11682E5u, 0x1388920u, 0x11681BEu, 0xC7B0C0u,
     0x137B320u, 0x137B430u, 0x153EAB0u,
@@ -283,6 +302,8 @@ constexpr size_t kGsCpuGrainsBegin = 0x4C8u;
 constexpr size_t kGsCpuGrainsEnd = 0x4D0u;
 constexpr size_t kGsHighWaterMark = 0xC60u;
 constexpr size_t kGsMirrorEnabled = 0xC65u;
+constexpr size_t kGsHighWaterMark27700264 = 0xCA8u;
+constexpr size_t kGsMirrorEnabled27700264 = 0xCADu;
 
 constexpr size_t kGsHullsBegin = 0x4F8u;
 constexpr size_t kGsHullsEnd = 0x500u;
@@ -455,8 +476,12 @@ void run_grain_wait_readback_with_shrink(void* gs, GrainWaitReadbackFn orig) {
     view.free_len = g_core_ctx.vec_size_abi
         ? static_cast<size_t>(reinterpret_cast<uintptr_t>(free_end))
         : ((free_begin && free_end >= free_begin) ? static_cast<size_t>(free_end - free_begin) : 0u);
-    view.hwm = *reinterpret_cast<const uint32_t*>(base + kGsHighWaterMark);
-    view.mirror_enabled = (*reinterpret_cast<const uint8_t*>(base + kGsMirrorEnabled) != 0u);
+    const size_t hwm_off = (g_core_ctx.build == GameBuild::Build27700264)
+        ? kGsHighWaterMark27700264 : kGsHighWaterMark;
+    const size_t mirror_off = (g_core_ctx.build == GameBuild::Build27700264)
+        ? kGsMirrorEnabled27700264 : kGsMirrorEnabled;
+    view.hwm = *reinterpret_cast<const uint32_t*>(base + hwm_off);
+    view.mirror_enabled = (*reinterpret_cast<const uint8_t*>(base + mirror_off) != 0u);
     view.bytes_dl = *reinterpret_cast<const uint32_t*>(base + kGsBytesDl);
     view.cpu_grains = cpu_begin;
     view.cpu_grains_count = g_core_ctx.vec_size_abi
@@ -478,7 +503,7 @@ void run_grain_wait_readback_with_shrink(void* gs, GrainWaitReadbackFn orig) {
 
     const GrainTailShrinkResult res = grain_maintain_and_tail_shrink(view);
     if (res.new_hwm < res.old_hwm) {
-        *reinterpret_cast<uint32_t*>(base + kGsHighWaterMark) = res.new_hwm;
+        *reinterpret_cast<uint32_t*>(base + hwm_off) = res.new_hwm;
         if (cpu_begin && view.cpu_grains_count > res.new_hwm) {
             if (g_core_ctx.vec_size_abi) {
                 *reinterpret_cast<size_t*>(base + kGsCpuGrainsEnd) = static_cast<size_t>(res.new_hwm);
@@ -674,6 +699,25 @@ __asm__(
     ".seh_endproc\n"
 );
 
+extern "C" void dt_ground_flag_pack_trampoline_27700264();
+__asm__(
+    ".text\n"
+    ".globl dt_ground_flag_pack_trampoline_27700264\n"
+    ".def dt_ground_flag_pack_trampoline_27700264; .scl 2; .type 32; .endef\n"
+    ".seh_proc dt_ground_flag_pack_trampoline_27700264\n"
+    "dt_ground_flag_pack_trampoline_27700264:\n"
+    "  subq $0x20, %rsp\n"
+    "  .seh_stackalloc 0x20\n"
+    "  .seh_endprologue\n"
+    "  movq %rbx, %rcx\n"
+    "  leaq (%rbp, %rdx, 1), %rdx\n"
+    "  movl %r9d, %r8d\n"
+    "  call dt_ground_flag_pack_dispatch\n"
+    "  addq $0x20, %rsp\n"
+    "  jmpq *dt_ground_flag_pack_continue(%rip)\n"
+    ".seh_endproc\n"
+);
+
 // ============================================================================
 // Module Initialization Entry Point
 // ============================================================================
@@ -683,6 +727,7 @@ uint32_t init_grain_gpu_opt(const DtHostApi* api, const CpuFeatures& cpu) {
         return DT_MOD_ERR_INVALID_ARG;
 
     switch (g_core_ctx.build) {
+        case GameBuild::Build27700264: g_gpu_prof = &kGrainGpu27700264; break;
         case GameBuild::Build27634278: g_gpu_prof = &kGrainGpu27634278; break;
         case GameBuild::Build27601761: g_gpu_prof = &kGrainGpu27601761; break;
         case GameBuild::Build27489676: g_gpu_prof = &kGrainGpu27489676; break;
@@ -799,10 +844,13 @@ uint32_t init_grain_gpu_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     }
 
     // 4. Branchless AVX2 / scalar ground flag packing.
+    const bool ground_pack_rbx_rbp = (g_core_ctx.build == GameBuild::Build27700264);
     rc = api->hook_jump(
         p.ground_flag_pack_site,
         p.exp_ground_flag_pack, sizeof(p.exp_ground_flag_pack),
-        reinterpret_cast<void*>(&dt_ground_flag_pack_trampoline),
+        reinterpret_cast<void*>(ground_pack_rbx_rbp
+            ? &dt_ground_flag_pack_trampoline_27700264
+            : &dt_ground_flag_pack_trampoline),
         nullptr
     );
     if (rc != DT_MOD_OK) {

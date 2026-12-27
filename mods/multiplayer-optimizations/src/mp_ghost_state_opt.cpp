@@ -66,6 +66,25 @@ struct MpGhostProfile {
     uint8_t exp_get_conn_info[6];
 };
 
+constexpr MpGhostProfile kMpGhost27700264 = {
+    0x1B24CE0u, 0x1B24C80u, 0x1154F20u, 0x1B5ADA0u, 0x1BF5D60u, 0x1A3E100u,
+    0x2070F08u, 0x2070F20u, 0x2070EE0u,
+    0x89FB60u, 0x8A1860u,
+    0x8A0B60u, 0xB3CAD1u, 0xB9E7D3u,
+    0x8A3760u, 0xB487B9u, 0xB899D5u,
+    0x89C720u, 0xB453B1u,
+    0x8A9A30u, 0xB5668Eu,
+    0x8AA450u, 0xB4B899u,
+    0x8A2E20u, 0xB464C3u,
+    0x8AB080u, 0xB7A49Au,
+    0xB482D0u, 0xB79761u,
+    0xB46130u, 0xB7A5EAu, 0xB461E7u, 0xB461AEu,
+    0xBA1F70u, 0xB3BD40u, 0xB3B53Fu,
+    0xBA371Au,
+    0xB40DB0u, 0xB44FD0u,
+    {0xFFu, 0x15u, 0xC0u, 0xD7u, 0x4Cu, 0x01u},
+};
+
 constexpr MpGhostProfile kMpGhost27634278 = {
     0x1C974D0u, 0x1C97470u, 0x1226360u, 0x1CC73A0u, 0x1D650A0u, 0x1B83680u,
     0x220FEC8u, 0x220FEE0u, 0x220FEA0u,
@@ -1046,7 +1065,8 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     if (!api)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27634278) ? kMpGhost27634278
+    const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27700264) ? kMpGhost27700264
+                            : (g_mp_ctx.build == MpGameBuild::Build27634278) ? kMpGhost27634278
                             : (g_mp_ctx.build == MpGameBuild::Build27601761) ? kMpGhost27601761
                             : (g_mp_ctx.build == MpGameBuild::Build27489676) ? kMpGhost27489676
                             : (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpGhost27427751
@@ -1167,7 +1187,8 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     static constexpr uint8_t kExpGhostCapCmp[6] = {0x48u, 0x83u, 0xF8u, 0x20u, 0x76u, 0xBBu};
     static constexpr uint8_t kExpGhostCapCmp27601761[6] = {0x48u, 0x83u, 0xF8u, 0x20u, 0x76u, 0xC1u};
     const uint8_t* exp_ghost_cap_cmp = (g_mp_ctx.build == MpGameBuild::Build27601761
-                                        || g_mp_ctx.build == MpGameBuild::Build27634278)
+                                        || g_mp_ctx.build == MpGameBuild::Build27634278
+                                        || g_mp_ctx.build == MpGameBuild::Build27700264)
         ? kExpGhostCapCmp27601761
         : kExpGhostCapCmp;
     DT_GSO_CHECK_OK(api->hook_jump(
