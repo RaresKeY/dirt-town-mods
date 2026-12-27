@@ -1,7 +1,7 @@
 /* Dirt Town Quartz QH-400 Utility Helicopter — Standalone Runtime Plugin (qh400_heli.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590, Builds 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
+ * Targets Steam App 5275590, Builds 27700264, 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  */
 
 #include "dt_avatar_tools.h"
@@ -108,6 +108,7 @@ namespace {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27700264Sha[] = "e657244cd510d797dbb0f9dce853051fdbb509ecb1f228be1060a4d8a7b14dcc";
 constexpr char kBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
@@ -213,7 +214,7 @@ struct Qh400BuildTable {
     uint32_t chain_endpoint_offset_count;
     uint32_t chain_endpoint_offset_sites[4];
     uint32_t chain_validate_target;
-    uint32_t chain_validate_sites[10];
+    uint32_t chain_validate_sites[12];
     uint32_t render_interp_alpha;
     uint32_t fixed_dt;
     uint32_t off_avatar_anim_timer;
@@ -225,6 +226,35 @@ struct Qh400BuildTable {
     uint32_t off_vtable_get_seat_pose;
     bool vec_size_abi;
     uint32_t off_world_chain_state;
+};
+
+constexpr Qh400BuildTable kBuild27700264 = {
+    0xBEA9B4u, 0xC372D0u, 0xC39170u, true, 0x4E5100u, 0x610540u, 0x7E56E0u, 0xABDBB0u, 0x14u, 0x1B5AD30u,
+    -0x51440, 0x665C0u, -0x50A00, 0x120DEA0u, 0x12885E0u, 0x1246060u, 0x120E050u,
+    0x922F74u, 0x907090u, 0xBFEAC1u, 0xBF69D0u,
+    {0x905A21u, 0x92560Au, 0x968265u, 0x984EC0u}, 0x17515B0u,
+    0x545C58u, 0x542760u, 0xFA4360u, 0x3F90u,
+    0x10A44ADu, 0xDAFA00u, 0x10A44B5u, 0xCB3010u, 0x10A4DEAu, 0xD8BA40u, 0x10A4690u, 0xC5C290u,
+    0xC5C413u, 0x61A15Du, 0x61B7E5u, 0x618AB0u, 0xC5C463u,
+    0x1183195u, 0x1174060u, 0x117459Du, 0x1176FD3u, 0x1174CB3u,
+    0x1179738u, 0x120EB80u, 0x118D87Fu, 0x125A8D0u,
+    0x1183870u, 0x1FE40u,
+    0x2C60u, 0xEF80u, 0x11750u, 0x11820u, 0x11A4Cu, 0x11A50u, 0x11A60u, 0x11C68u, 0x11B14u, 0x11B18u, 0x7260u,
+    0x1058u, 0x1140u, 0x1204u, 0x68u,
+    0x120u, 0x0u, 0x5E0u, 0xB8u, 0x1C0u, 0x420u,
+    0x4DE800u, 0x4FB5D0u, 0x4E0510u, 0x4EB500u, 0x4EE9D0u, 0x4ECEB0u,
+    0x1644720u, 0x1976760u, 0x194CA80u,
+    0x1CFA250u, 0x1CFA180u, 0x1CF9830u,
+    0x1B24D70u, 0x1B24C90u,
+    0xD222E5u, 0xD0F5F0u,
+    0xD09310u, 3u, {0xD0967Du, 0xD0976Du, 0xD34A14u, 0u},
+    0xD13AD0u, {0xD145FEu, 0xD14616u, 0xD1545Cu, 0xD15909u, 0xD21C1Au, 0xD353C9u, 0xD353E0u, 0xD36BD3u, 0xD3F6E2u, 0xD3F7A2u, 0xD406C6u, 0xD40787u},
+    0x1B4A7E0u, 0x1B5AD90u, 0x17D8u,
+    0x4E6FB0u, 0x15CECE0u,
+    0xC00BD7u, 0xC01248u, 0xBE26F0u,
+    0x160u,
+    true,
+    0xDF60u,
 };
 
 constexpr Qh400BuildTable kBuild27634278 = {
@@ -793,7 +823,7 @@ void* g_orig_controls_auto_showing = nullptr;
 void* g_orig_controls_reset_confirm = nullptr;
 void* g_orig_chain_gather = nullptr;
 void* g_orig_chain_endpoint_offset[4]{};
-void* g_orig_chain_validate[10]{};
+void* g_orig_chain_validate[12]{};
 
 PhysAddBodyFn g_phys_add_body = nullptr;
 PhysDestroyBodyFn g_phys_destroy_body = nullptr;
@@ -3831,7 +3861,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || !DT_HOST_HAS_FIELD(api, find_rdata_string_xref))
         return DT_MOD_ERR_INVALID_ARG;
 
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27634278Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27700264Sha)) {
+        g_build = &kBuild27700264;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27634278Sha)) {
         g_build = &kBuild27634278;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27601761Sha)) {
         g_build = &kBuild27601761;
@@ -3854,7 +3886,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         g_build = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping QH-400");
+        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27700264, 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping QH-400");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
@@ -3983,7 +4015,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_ui.pop_id              = reinterpret_cast<decltype(g_ui.pop_id)>(api->resolve_rva(0x1799CB0u + id));
     g_ui.dummy               = reinterpret_cast<decltype(g_ui.dummy)>(api->resolve_rva(0x17FED90u + id));
     g_ui.paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27634278 || g_build == &kBuild27601761 || g_build == &kBuild27489676 || g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
+        g_build == &kBuild27700264 || g_build == &kBuild27634278 || g_build == &kBuild27601761 || g_build == &kBuild27489676 || g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
         g_build == &kBuild27314317 || g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui.header              = reinterpret_cast<decltype(g_ui.header)>(api->resolve_rva(g_build->ui_header));
     g_ui.checkbox            = reinterpret_cast<decltype(g_ui.checkbox)>(api->resolve_rva(0x180F220u + id));
@@ -4046,7 +4078,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                                 reinterpret_cast<void*>(kEndpointOffsetHooks[i]), &g_orig_chain_endpoint_offset[i]),
                  "chain_endpoint_offset");
     }
-    constexpr ChainValidateTargetFn kValidateTargetHooks[10] = {
+    constexpr ChainValidateTargetFn kValidateTargetHooks[12] = {
         &hook_chain_validate_target<0>,
         &hook_chain_validate_target<1>,
         &hook_chain_validate_target<2>,
@@ -4057,8 +4089,10 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         &hook_chain_validate_target<7>,
         &hook_chain_validate_target<8>,
         &hook_chain_validate_target<9>,
+        &hook_chain_validate_target<10>,
+        &hook_chain_validate_target<11>,
     };
-    for (size_t i = 0; i < 10u; ++i) {
+    for (size_t i = 0; i < 12u; ++i) {
         if (g_build->chain_validate_sites[i] != 0u) {
             CHECK_OK(api->hook_call(g_build->chain_validate_sites[i], g_build->chain_validate_target,
                                     reinterpret_cast<void*>(kValidateTargetHooks[i]), &g_orig_chain_validate[i]),

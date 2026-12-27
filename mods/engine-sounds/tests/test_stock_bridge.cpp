@@ -51,7 +51,7 @@ int32_t DisableThreadLibraryCalls(void*) { std::abort(); }
 
 namespace {
 alignas(16) uint8_t manager[0xF000]{};
-alignas(16) uint8_t voices[48 * 0x1B60]{};
+alignas(16) uint8_t voices[48 * 0x1BA0]{};
 uint8_t* matched;
 uint8_t* matched2;
 float stock2;
@@ -185,7 +185,9 @@ void tick(bool skip_scene_post = false) {
 void exercise_stock_bridge(int build, const char* machine) {
     // Keep these fixture layouts independent of the DLL's build table.
     const bool size_abi = build >= 27601761;
-    if (build >= 27601761)
+    if (build >= 27700264)
+        layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1BA0, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1ABC};
+    else if (build >= 27601761)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B60, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A7C};
     else if (build >= 27290801)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B20, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A3C};
@@ -387,7 +389,9 @@ void exercise_stock_trucks_crowded_world(int build) {
     std::memset(voices, 0, sizeof(voices));
 
     const bool size_abi = build >= 27601761;
-    if (build >= 27601761)
+    if (build >= 27700264)
+        layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1BA0, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1ABC};
+    else if (build >= 27601761)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B60, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A7C};
     else if (build >= 27290801)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B20, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A3C};
@@ -540,7 +544,9 @@ void exercise_window_fullscreen_and_output_fallback(int build) {
     std::memset(voices, 0, sizeof(voices));
 
     const bool size_abi = build >= 27601761;
-    if (build >= 27601761)
+    if (build >= 27700264)
+        layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1BA0, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1ABC};
+    else if (build >= 27601761)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B60, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A7C};
     else if (build >= 27290801)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B20, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A3C};
@@ -783,6 +789,8 @@ int main(int argc, char** argv) {
     assert(dt_mod_init(&api) == DT_MOD_OK && calls == 7 && thunks == 2 && services == 1);
     assert(g_pool.settings.stock_mode == DT_ENG_STOCK_REPLACE);
     const auto build = std::atoi(argv[1]);
+    if (build == 27700264) assert(g_build == &kBuild27700264);
+    if (build == 27634278) assert(g_build == &kBuild27634278);
     if (build == 27601761) assert(g_build == &kBuild27601761);
     if (build == 27489676) assert(g_build == &kBuild27489676);
     if (build == 27427751) assert(g_build == &kBuild27427751);
