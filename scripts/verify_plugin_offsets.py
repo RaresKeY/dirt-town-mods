@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from release_policy import HELD_RELEASE_MOD_IDS
 
 BUILD_SHAS: dict[str, str] = {
+    "27634278": "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876",
     "27601761": "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6",
     "27535554": "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c",
     "27489676": "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970",
@@ -64,10 +65,10 @@ def audited_mods(build_id: str) -> tuple[str, ...]:
     return tuple(mod for mod in AUDITED_MODS if mod in PARTIAL_PROFILES.get(build_id, AUDITED_MODS))
 
 
-WORKSHOP_BUILDS = frozenset({"27601761", "27535554", "27489676", "27427751", "27397682", "27366926"})
+WORKSHOP_BUILDS = frozenset({"27634278", "27601761", "27535554", "27489676", "27427751", "27397682", "27366926"})
 SLOT_PATCH_BUILDS = {
     "patch_staging_slot_bytes": frozenset({"27314317", "27290801", "27267753"}),
-    "patch_v02_slot_bytes": WORKSHOP_BUILDS - {"27601761"},
+    "patch_v02_slot_bytes": WORKSHOP_BUILDS - {"27634278", "27601761"},
     "patch_27397682_slot_bytes": frozenset({"27397682"}),
     "patch_27427751_slot_bytes": frozenset({"27427751"}),
     "patch_27489676_slot_bytes": frozenset({"27489676"}),
@@ -76,8 +77,9 @@ EXPANDED_BUILDS = WORKSHOP_BUILDS | SLOT_PATCH_BUILDS["patch_staging_slot_bytes"
 
 # Share instruction boundaries with the porting tool so the next update
 # checks the same fields as the release audit.
-SET_TOOLS_BACKTRACK = {"27601761": 0x20, "27489676": 0x20, "27427751": 0x20, "27397682": 0x23, "27366926": 0x21}
+SET_TOOLS_BACKTRACK = {"27634278": 0x20, "27601761": 0x20, "27489676": 0x20, "27427751": 0x20, "27397682": 0x23, "27366926": 0x21}
 VOLUME_SLIDERS = {
+    "27634278": 0x12E19C2,
     "27601761": 0x12BF982,
     "27489676": 0x1397517,
     "27427751": 0x13818D7,
@@ -90,6 +92,7 @@ VOLUME_SLIDERS = {
     "27140130": 0x1266D60,
 }
 POST_CHAIN_STARTS = {
+    "27634278": 0xC4FCB0,
     "27601761": 0xC4A070,
     "27535554": 0xCA4230,
     "27489676": 0xCC9530,
@@ -103,6 +106,7 @@ POST_CHAIN_STARTS = {
     "27140130": 0xBCBC90,
 }
 BALANCE_READS = {
+    "27634278": 0x95DD16,
     "27601761": 0x96072F,
     "27489676": 0x990CA8,
     "27427751": 0x986577,
@@ -117,8 +121,10 @@ VOICE_WRITERS = {
     "27140130": 0xA0E2B0, "27184849": 0xA4AC70, "27267753": 0xA8BD70,
     "27290801": 0xAC5400, "27314317": 0xADD240, "27366926": 0xB317E0,
     "27397682": 0xB97A60, "27427751": 0xBA7180, "27489676": 0xBB1AE0, "27601761": 0xB3A6B0,
+    "27634278": 0xB41130,
 }
 MIX_WRAPPERS = {
+    "27634278": (0xB5FC63, 0xA0),
     "27601761": (0xB59153, 0xA0),
     "27489676": (0xBC18E3, 0xA0),
     "27427751": (0xBB6F43, 0xA0),
@@ -130,6 +136,7 @@ MIX_WRAPPERS = {
     "27184849": (0xA5C020, 0x80),
 }
 MUTED_READS = {
+    "27634278": 0xB5BA10,
     "27601761": 0xB54F00,
     "27489676": 0xBBD3DB,
     "27427751": 0xBB2A4B,
@@ -141,6 +148,7 @@ MUTED_READS = {
     "27184849": 0xA59000,
 }
 VOICE_SMOOTHING = {
+    "27634278": (0xB5D605, 0x68),
     "27601761": (0xB56AF5, 0x68),
     "27489676": (0xBBF16D, 0x68),
     "27427751": (0xBB47CD, 0x68),
@@ -153,6 +161,7 @@ VOICE_SMOOTHING = {
     "27184849": (0xA5A2DB, 0x38),
 }
 CHAIN_TABLES = {
+    "27634278": (0xD86BE0, 0x139C778),
     "27601761": (0xDAA4F0, 0x137A738),
     "27489676": (0xDDCC1A, 0x144A07A),
     "27427751": (0xDD109A, 0x143443A),
@@ -165,11 +174,11 @@ CHAIN_TABLES = {
 
 
 def roster_window(build_id: str) -> int:
-    return 0x470 if build_id in ("27601761", "27489676", "27427751", "27397682") else 0x350
+    return 0x470 if build_id in ("27634278", "27601761", "27489676", "27427751", "27397682") else 0x350
 
 
 def pose_window(build_id: str) -> int:
-    return 0x6800 if build_id in ("27601761", "27489676", "27427751", "27397682") else 0x5400
+    return 0x6800 if build_id in ("27634278", "27601761", "27489676", "27427751", "27397682") else 0x5400
 
 
 HOST_MAX_HOOKS = 1024
@@ -180,6 +189,7 @@ HOST_MAX_POST_INIT = 256
 HOST_MAX_TX_WRITES_PER_PLUGIN = 256
 
 HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
+    "27634278": (0x12E2287, 0x1321A10),
     "27601761": (0x12C0247, 0x12FF9D0),
     "27535554": (0x13391A7, 0x137C210),
     "27489676": (0x1398007, 0x13DCA50),
@@ -194,6 +204,14 @@ HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
 }
 
 HOST_MOD_SETTINGS_HOOKS: dict[str, tuple[tuple[str, int, int], ...]] = {
+    "27634278": (
+        ("render_site_0", 0x92A11E, 0x182BD70),
+        ("render_site_1", 0x95BB86, 0x182BD70),
+        ("render_site_2", 0x9A760E, 0x182BD70),
+        ("render_site_3", 0x9BFDC0, 0x182BD70),
+        ("title_site", 0x1286299, 0x17F8780),
+        ("pause_end_card_site", 0x1260199, 0x131F220),
+    ),
     "27601761": (
         ("render_site_0", 0x9222DE, 0x1809D30),
         ("render_site_1", 0x954066, 0x1809D30),
@@ -551,15 +569,54 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                     active_prof = pval
                     break
 
+            def _cond_is_true(cond_expr: str) -> bool:
+                c = cond_expr.strip()
+                m_flag = re.fullmatch(r"is_\w+", c)
+                if m_flag:
+                    m_b = re.fullmatch(r"is_(\d{8})", c)
+                    if m_b and build_id == m_b.group(1):
+                        return True
+                    # Honor local `const bool is_<name> = (...BuildX... || ...BuildY...);`
+                    m_decl = re.search(rf"const\s+bool\s+{re.escape(c)}\s*=\s*([^;]+);", clean)
+                    if m_decl:
+                        return bool(re.search(rf"Build{build_id}\b", m_decl.group(1)))
+                    return False
+                m_enum = re.fullmatch(
+                    r"(?:g_mp_ctx\.build\s*==\s*MpGameBuild::Build(\d+)|g_core_ctx\.build\s*==\s*GameBuild::Build(\d+))",
+                    c,
+                )
+                if m_enum:
+                    return build_id == (m_enum.group(1) or m_enum.group(2))
+                if "||" in c:
+                    return any(_cond_is_true(part) for part in c.split("||"))
+                return False
+
+            def _split_ternary(expr: str) -> tuple[str, str, str] | None:
+                depth = 0
+                q_idx = -1
+                for i, ch in enumerate(expr):
+                    if ch in "([{":
+                        depth += 1
+                    elif ch in ")]}":
+                        depth -= 1
+                    elif depth == 0:
+                        if ch == "?" and q_idx == -1:
+                            q_idx = i
+                        elif ch == ":" and q_idx != -1:
+                            return expr[:q_idx].strip(), expr[q_idx + 1 : i].strip(), expr[i + 1 :].strip()
+                return None
+
             def resolve_scalar(expr: str) -> int:
                 e = expr.strip()
-                tern = re.fullmatch(
-                    r"(?:is_(\d+)|g_mp_ctx\.build\s*==\s*MpGameBuild::Build(\d+)|g_core_ctx\.build\s*==\s*GameBuild::Build(\d+))\s*\?\s*([^:]+?)\s*:\s*(.+)",
-                    e,
-                )
-                if tern:
-                    target_b = tern[1] or tern[2] or tern[3]
-                    e = (tern[4] if build_id == target_b else tern[5]).strip()
+                while e.startswith("(") and e.endswith(")"):
+                    inner, end_i = _extract_balanced(e, 0, "(", ")")
+                    if end_i != len(e) - 1:
+                        break
+                    e = inner.strip()
+                parts = _split_ternary(e)
+                if parts:
+                    cond, true_expr, false_expr = parts
+                    return resolve_scalar(true_expr if _cond_is_true(cond) else false_expr)
                 if e.startswith(_PROF_PREFIXES):
                     field = e.split(".")[-1].split("->")[-1]
                     val = active_prof[field]
@@ -629,19 +686,21 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                 clean,
             ):
                 ptr_name, cond, true_arr, false_arr = pm.group(1), pm.group(2).strip(), pm.group(3), pm.group(4)
-                cm = re.search(r"(?:is_|Build)(\d{8})", cond)
-                if cm and true_arr in byte_arrays and false_arr in byte_arrays:
-                    byte_arrays[ptr_name] = byte_arrays[true_arr if build_id == cm.group(1) else false_arr]
+                cond_builds = re.findall(r"(?:is_|Build)(\d{8})", cond)
+                if cond_builds and true_arr in byte_arrays and false_arr in byte_arrays:
+                    byte_arrays[ptr_name] = byte_arrays[true_arr if build_id in cond_builds else false_arr]
 
             def resolve_bytes(expr: str, pos: int = -1) -> bytes:
                 e = expr.strip()
-                selector = re.fullmatch(
-                    r"(?:is_(\d+)|g_core_ctx\.build\s*==\s*GameBuild::Build(\d+)|g_mp_ctx\.build\s*==\s*MpGameBuild::Build(\d+))\s*\?\s*(\w+)\s*:\s*(\w+)",
-                    e,
-                )
-                if selector:
-                    target_b = selector[1] or selector[2] or selector[3]
-                    e = selector[4] if build_id == target_b else selector[5]
+                while e.startswith("(") and e.endswith(")"):
+                    inner, end_i = _extract_balanced(e, 0, "(", ")")
+                    if end_i != len(e) - 1:
+                        break
+                    e = inner.strip()
+                parts = _split_ternary(e)
+                if parts:
+                    cond, true_expr, false_expr = parts
+                    return resolve_bytes(true_expr if _cond_is_true(cond) else false_expr, pos)
                 if e.startswith("&"):
                     e = e[1:].strip()
                 if e.startswith(_PROF_PREFIXES):
@@ -736,9 +795,9 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                             if rva == 0:
                                 if staging_slot_patch:
                                     raise ValueError("Staging slot patch is missing its profile address")
-                                # Only allow the verified 27601761 omitted steam_dial dirty-cap site.
+                                # Only allow the verified 27601761/27634278 omitted steam_dial dirty-cap site.
                                 if (
-                                    build_id == "27601761"
+                                    build_id in ("27634278", "27601761")
                                     and mod == "multiplayer-optimizations"
                                     and fname == "mp_terrain_opt.cpp"
                                     and rva_expr.strip() == "rva"
@@ -765,7 +824,7 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                     elif kind == "hook_jump":
                         rva_expr, exp_expr, len_expr, _rep_expr, _cont_expr = args
                         # Staging 3 & 4 fold the standalone Steam ID lookup into read2.
-                        if (mod == "multiplayer-optimizations" and build_id in ("27601761", "27489676", "27427751", "27397682")
+                        if (mod == "multiplayer-optimizations" and build_id in ("27634278", "27601761", "27489676", "27427751", "27397682")
                                 and rva_expr.strip() == "p.steam_id_lookup_guard"
                                 and resolve_scalar(rva_expr) == 0):
                             continue
@@ -777,9 +836,9 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                         exp_b = exp_b[:n]
                         for rva in resolve_rvas(rva_expr, m.start()):
                             if rva == 0:
-                                # Only allow the verified 27601761 omitted world_ridge_factor hook.
+                                # Only allow the verified 27601761/27634278 omitted world_ridge_factor hook.
                                 if (
-                                    build_id == "27601761"
+                                    build_id in ("27634278", "27601761")
                                     and mod == "core-optimizations"
                                     and fname == "cpu_sim_opt.cpp"
                                     and rva_expr.strip() == "p.world_ridge_factor"
@@ -1049,6 +1108,7 @@ def verify_disassembly_struct_contracts(
         )
 
     renderer_checks = {
+        "27634278": (0xC61320, 0xC611D8, 0xC46AF0),
         "27601761": (0xC5B690, 0xC5B548, 0xC40EB0),
         "27535554": (0xCB4860, 0xCB46FA, 0xC9BDDD),
         "27489676": (0xCDE5C6, 0xCDE451, 0xCC0B9D),
@@ -1157,7 +1217,7 @@ def verify_disassembly_struct_contracts(
     p0c_subvecs = int(terr["off_pkt0c_subvecs"])  # type: ignore[arg-type]
     p0c_trail = int(terr["off_pkt0c_trailing"])  # type: ignore[arg-type]
     staging = build_id in EXPANDED_BUILDS
-    p0c_reg = "%rdi" if build_id == "27601761" else ("%r14" if staging else "%r12")
+    p0c_reg = "%rdi" if build_id in ("27634278", "27601761") else ("%r14" if staging else "%r12")
     p0c_checks = [
         (f"cells +0x{p0c_cells:x}", rf"0x{p0c_cells:x}\({p0c_reg}\)"),
         (f"floats +0x{p0c_floats:x}", rf"0x{p0c_floats:x}\({p0c_reg}\)"),
@@ -1165,12 +1225,12 @@ def verify_disassembly_struct_contracts(
         (f"trailing +0x{p0c_trail:x}", rf"0x{p0c_trail:x}\({p0c_reg}\)"),
     ]
     if int(terr["pkt0c_hdr_bytes"]) == 17:  # type: ignore[arg-type]
-        hdr_op = r"(?:leaq|movl)" if build_id == "27601761" else r"leaq"
+        hdr_op = r"(?:leaq|movl)" if build_id in ("27634278", "27601761") else r"leaq"
         p0c_checks.append(("extra u32 header field +0x10", rf"{hdr_op}\s+0x10\({p0c_reg}\)"))
     expect_dis(
         f"SerializePkt0C hdr={terr['pkt0c_hdr_bytes']}B cells=+0x{p0c_cells:X} trail=+0x{p0c_trail:X}",
         int(terr["serialize_pkt0c"]),  # type: ignore[arg-type]
-        0x360 if build_id == "27601761" else 0x2B0,
+        0x360 if build_id in ("27634278", "27601761") else 0x2B0,
         p0c_checks,
     )
 
@@ -1313,7 +1373,7 @@ def verify_disassembly_struct_contracts(
 
     # 10. QH-400 Controls confirmed Reset-All site clears 0x138 (27267753..27397682) / 0x130 (27601761, 27489676, 27427751, 27184849, 27140130) after reset call
     qh_prof = profiles[f"qh400-helicopter:kBuild{build_id}"]
-    reset_flag_off = 0x138 if (staging and build_id not in ("27427751", "27489676", "27601761")) else 0x130
+    reset_flag_off = 0x138 if (staging and build_id not in ("27427751", "27489676", "27601761", "27634278")) else 0x130
     expect_dis(
         f"Controls confirmed reset-all call site (+0x{reset_flag_off:X})",
         int(qh_prof["controls_reset_confirm_site"]),  # type: ignore[arg-type]
@@ -1435,12 +1495,24 @@ def verify_disassembly_struct_contracts(
     if (staging or build_id == "27184849") and vf_prof and es_prof:
         bal_off = int(vf_prof["off_world_credits"])  # type: ignore[arg-type]
         bal_rva = BALANCE_READS[build_id]
-        expect_dis(
-            f"World::balance UI +0x{bal_off:X} (not Rb_tree)",
-            bal_rva,
-            0x28,
-            [(f"vmovsd balance +0x{bal_off:x}", rf"vmovsd\s+0x{bal_off:x}\(")],
-        )
+        if build_id == "27634278":
+            cred_ptr = int(vf_prof["off_world_credits_ptr"])  # type: ignore[arg-type]
+            expect_dis(
+                f"World::balance UI *(World+0x{cred_ptr:X})+0x{bal_off:X} (not Rb_tree)",
+                bal_rva,
+                0x28,
+                [
+                    (f"credits ptr +0x{cred_ptr:x}", rf"movq\s+0x{cred_ptr:x}\("),
+                    (f"vmovsd balance +0x{bal_off:x}", rf"vmovsd\s+0x{bal_off:x}\("),
+                ],
+            )
+        else:
+            expect_dis(
+                f"World::balance UI +0x{bal_off:X} (not Rb_tree)",
+                bal_rva,
+                0x28,
+                [(f"vmovsd balance +0x{bal_off:x}", rf"vmovsd\s+0x{bal_off:x}\(")],
+            )
         mtx_off = int(es_prof["off_audio_mutex"])  # type: ignore[arg-type]
         muted_off = int(es_prof["off_audio_muted"])  # type: ignore[arg-type]
         mix_wrap_rva, mix_wrap_len = MIX_WRAPPERS[build_id]
@@ -1488,7 +1560,7 @@ def verify_disassembly_struct_contracts(
         )
         expect_dis(
             "SerializeSave SaveData site std::string +0x00/+0x08/+0x20",
-            int(vf_prof["serialize_save_target"]) + (0x70 if build_id == "27601761" else 0xB0),  # type: ignore[operator]
+            int(vf_prof["serialize_save_target"]) + (0x70 if build_id in ("27634278", "27601761") else 0xB0),  # type: ignore[operator]
             0x60,
             [("site_uid +0x20", r"0x20\(%r(?:ax|13)\)"), ("site_len +0x8", r"0x8\(%r(?:ax|13)\)")],
         )
@@ -1530,7 +1602,7 @@ def verify_disassembly_struct_contracts(
         expect_dis(
             f"MeshDraw Renderer LOD +0x{near:X}/+0x{far:X}/+0x{shadow:X}/+0x{preset:X}/+0x{dbg_off:X} & World::draws +0x{wd_off:X}",
             int(vopt_prof["mesh_draw_target"]),  # type: ignore[arg-type]
-            0x560,
+            0xB00 if build_id == "27634278" else 0x560,
             [
                 (f"quality_preset +0x{preset:x}", rf"0x{preset:x}\("),
                 (f"debug_flags +0x{dbg_off:x}", rf"0x{dbg_off:x}\("),
@@ -1597,6 +1669,7 @@ def verify_disassembly_struct_contracts(
         errors.append(f"Rideable mods disagree on render_interp_alpha RVA: {[hex(x) for x in sorted(alpha_rvas)]}")
     elif staging or build_id == "27184849":
         alpha_ref_rva = {
+            "27634278": 0x1E6B430,
             "27601761": 0x1E43F30,
             "27489676": 0x1F1C3C0,
             "27427751": 0x1F04100,
@@ -1664,13 +1737,13 @@ def verify_disassembly_struct_contracts(
         expect_dis(
             "GrainSystem::spawnGrainDedup dedup table +0x2C8/+0x2D0",
             dedup_rva,
-            0xE0 if build_id == "27601761" else 0x40,
+            0xE0 if build_id in ("27634278", "27601761") else 0x40,
             [("dedup_end +0x2d0", r"0x2d0\("), ("dedup_begin +0x2c8", r"0x2c8\(")],
         )
         expect_dis(
             "GrainSystem::spawnGrainRaw pending_spawns +0x310/+0x318 & free_stack +0x300",
             raw_rva,
-            0x90 if build_id == "27601761" else 0x48,
+            0x90 if build_id in ("27634278", "27601761") else 0x48,
             [("spawns_end +0x318", r"0x318\("), ("spawns_begin +0x310", r"0x310\("), ("free_end +0x300", r"0x300\(")],
         )
         core_prof = profiles.get(f"core-optimizations:kGrainGpu{build_id}")
@@ -1817,7 +1890,7 @@ def verify_disassembly_struct_contracts(
         expect_dis(
             f"Renderer::buildLightClusters cluster_lamps=+0x{lamps_off:X} Lights_0=+0x{cbuf_off:X}",
             int(vf_prof["build_light_clusters_target"]),  # type: ignore[arg-type]
-            0xA20 if build_id == "27601761" else 0x140,
+            0xA20 if build_id in ("27634278", "27601761") else 0x140,
             cluster_checks,
         )
 
@@ -1825,7 +1898,7 @@ def verify_disassembly_struct_contracts(
     if vf_prof and "cut_tree_roots_through" in vf_prof:
         wt_off = int(vf_prof["off_world_trees"])  # type: ignore[arg-type]
         ws_off = int(vf_prof["off_world_species"])  # type: ignore[arg-type]
-        tree_v2 = (build_id == "27601761")
+        tree_v2 = build_id in ("27634278", "27601761")
         tree_stride_lbl = "Tree stride 0x300" if tree_v2 else "Tree stride 0x2e0"
         tree_stride_pat = r"(?:\$0x300|shlq\s+\$0x8,)" if tree_v2 else r"\$0x2e0"
         t_torn = 0x114 if tree_v2 else 0xF4
@@ -1898,17 +1971,31 @@ def verify_disassembly_struct_contracts(
         gs_off = int(vf_prof["off_world_grade_surfaces"])  # type: ignore[arg-type]
         gc_off = int(vf_prof["off_world_grade_cfg"])  # type: ignore[arg-type]
         tol_off = int(vf_prof["off_world_on_grade_tol"])  # type: ignore[arg-type]
-        expect_dis(
-            f"World::sampleGradeArea areas=+0x{ga_off:X} surf=+0x{gs_off:X} cfg=+0x{gc_off:X} tol=+0x{tol_off:X}",
-            int(vf_prof["world_sample_grade_area"]),  # type: ignore[arg-type]
-            0x460,
-            [
-                (f"grade_areas.sticks +0x{ga_off + 8:x}", rf"0x{ga_off + 8:x}\("),
-                (f"grade_surfaces +0x{gs_off:x}", rf"0x{gs_off:x}\("),
-                (f"grade_cfg +0x{gc_off:x}", rf"0x{gc_off:x}\("),
-                (f"on_grade_tol +0x{tol_off:x}", rf"0x{tol_off:x}\("),
-            ],
-        )
+        gp_off = int(vf_prof.get("off_world_grade_ptr", 0))  # type: ignore[arg-type]
+        if gp_off:
+            expect_dis(
+                f"World::sampleGradeArea ptr=+0x{gp_off:X} areas=+0x{ga_off:X} surf=+0x{gs_off:X} cfg=+0x{gc_off:X} tol=+0x{tol_off:X}",
+                int(vf_prof["world_sample_grade_area"]),  # type: ignore[arg-type]
+                0x60,
+                [
+                    (f"grade_ptr +0x{gp_off:x}", rf"movq\s+0x{gp_off:x}\(%rcx\)"),
+                    (f"grade_areas +0x{ga_off:x}", rf"0x{ga_off:x}\(%rax"),
+                    (f"grade_surfaces +0x{gs_off:x}", rf"0x{gs_off:x}\(%rax"),
+                    (f"grade_cfg +0x{gc_off:x}", rf"0x{gc_off:x}\(%rax\)"),
+                ],
+            )
+        else:
+            expect_dis(
+                f"World::sampleGradeArea areas=+0x{ga_off:X} surf=+0x{gs_off:X} cfg=+0x{gc_off:X} tol=+0x{tol_off:X}",
+                int(vf_prof["world_sample_grade_area"]),  # type: ignore[arg-type]
+                0x460,
+                [
+                    (f"grade_areas.sticks +0x{ga_off + 8:x}", rf"0x{ga_off + 8:x}\("),
+                    (f"grade_surfaces +0x{gs_off:x}", rf"0x{gs_off:x}\("),
+                    (f"grade_cfg +0x{gc_off:x}", rf"0x{gc_off:x}\("),
+                    (f"on_grade_tol +0x{tol_off:x}", rf"0x{tol_off:x}\("),
+                ],
+            )
 
     # 28. Vehicle Framework Wave 4 Main/Cab Shadow MeshDraw call-site stack ABI contract
     if vf_prof and "main_shadow_draw_site" in vf_prof and "cab_shadow_draw_site" in vf_prof:
@@ -1953,17 +2040,35 @@ def verify_disassembly_struct_contracts(
         if staging:
             world_chains_rva, solver_entries_rva = CHAIN_TABLES[build_id]
             wc_off = int(vf_prof["off_world_chains"])  # type: ignore[arg-type]
-            if wc_off != chain["off_world_chains_beg"]:
+            wc_ptr = int(vf_prof.get("off_world_chains_ptr", 0))  # type: ignore[arg-type]
+            if (wc_ptr if wc_ptr else wc_off) != chain["off_world_chains_beg"]:
                 errors.append("World::chains offset differs between vehicle and multiplayer profiles")
-            expect_dis(
-                f"World::chains TowRecord stride 0x{mp_stride:X} @ +0x{wc_off:X}",
-                world_chains_rva,
-                0x58,
-                [
-                    (f"World::chains +0x{wc_off:x}", rf"0x{wc_off:x}\("),
-                    (f"TowRecord stride 0x{mp_stride:x}", rf"0x{mp_stride:x}"),
-                ],
-            )
+            if wc_ptr:
+                expect_dis(
+                    f"World::chains *(World+0x{wc_ptr:X})+0x{wc_off:X} TowRecord stride 0x{mp_stride:X}",
+                    world_chains_rva,
+                    0x28,
+                    [
+                        ("chains ptr deref", r"addq\s+\(%rcx\),\s*%rax"),
+                        (f"TowRecord stride 0x{mp_stride:x}", rf"0x{mp_stride:x}"),
+                    ],
+                )
+                expect_dis(
+                    f"World::chains heap ptr World+0x{wc_ptr:X}",
+                    0xD933F0,
+                    0x20,
+                    [(f"chains ptr +0x{wc_ptr:x}", rf"0x{wc_ptr:x}\(")],
+                )
+            else:
+                expect_dis(
+                    f"World::chains TowRecord stride 0x{mp_stride:X} @ +0x{wc_off:X}",
+                    world_chains_rva,
+                    0x58,
+                    [
+                        (f"World::chains +0x{wc_off:x}", rf"0x{wc_off:x}\("),
+                        (f"TowRecord stride 0x{mp_stride:x}", rf"0x{mp_stride:x}"),
+                    ],
+                )
             expect_dis(
                 f"ChainSolver entry stride 0x{vf_cs_stride:X} & entries +0x{vf_cs_off:X}",
                 solver_entries_rva,
@@ -1977,8 +2082,8 @@ def verify_disassembly_struct_contracts(
     if tow_prof and int(tow_prof.get("is_gen2", 0)) == 1:  # type: ignore[arg-type]
         gen2_factor_rva = int(tow_prof.get("gen2_factor_target", 0))  # type: ignore[arg-type]
         if gen2_factor_rva == 0:
-            if build_id == "27601761":
-                passed.append("Tow Gen-2 block4_factor intentionally absent/inlined on build 27601761")
+            if build_id in ("27634278", "27601761"):
+                passed.append(f"Tow Gen-2 block4_factor intentionally absent/inlined on build {build_id}")
             else:
                 errors.append(f"core-optimizations missing gen2_factor_target in kBuild{build_id}")
         else:
@@ -1991,7 +2096,7 @@ def verify_disassembly_struct_contracts(
         expect_dis(
             "Tow Gen-2 block4_solve Mat4d 128B stride",
             int(tow_prof["gen2_solve_target"]),  # type: ignore[arg-type]
-            0x150 if build_id == "27601761" else 0x60,
+            0x150 if build_id in ("27634278", "27601761") else 0x60,
             [("Mat4d 128B stride shift $0x7", r"(?:sarq|shlq)\s+\$0x7,")],
         )
         expect_dis(
@@ -2065,6 +2170,7 @@ def verify_disassembly_struct_contracts(
                 "27140130": (0x79A827, 0x36F0, 0x10A12B2),
                 "27184849": (0x7CC107, 0x2880, 0x10FF4EA),
                 "27267753": (0x86C84F, 0x2DA0, 0x1077142),
+                "27634278": (0x95E4CF, 0x2870, 0x1121262),
                 "27601761": (0x9565A8, 0x2CB0, 0x10FAB0E),
                 "27489676": (0x99146F, 0x2C70, 0x11D3956),
                 "27427751": (0x986D3F, 0x2C60, 0x11BED1D),
@@ -2079,7 +2185,7 @@ def verify_disassembly_struct_contracts(
             expect_dis(
                 "RIDGE 10 active WalkerInput record and movement pair",
                 writer_rva,
-                0xC0 if build_id == "27601761" else 0x80,
+                0xE0 if build_id in ("27634278", "27601761") else 0x80,
                 [
                     ("World input vector", rf"movq?\s+0x{inputs_offset:x}\(%[a-z0-9]+\),"),
                     ("World active machine index", rf"movslq\s+0x{active_offset:x}\(%[a-z0-9]+\),"),
@@ -2322,7 +2428,7 @@ def run_self_test() -> int:
             )
         r10_prof = profiles.get(f"ridge10-glider:kBuild{build_id}")
         if r10_prof:
-            walker_input_stride = 0xE8 if build_id == "27601761" else (0xE4 if build_id in EXPANDED_BUILDS else 0x68)
+            walker_input_stride = 0xE8 if build_id in ("27634278", "27601761") else (0xE4 if build_id in EXPANDED_BUILDS else 0x68)
             if r10_prof.get("walker_input_stride") != walker_input_stride:
                 errs.append(f"Expected RIDGE 10 walker_input_stride=0x{walker_input_stride:X} for {build_id}")
             sc_off = int(r10_prof.get("off_vtable_get_seat_count", 0))  # type: ignore[arg-type]

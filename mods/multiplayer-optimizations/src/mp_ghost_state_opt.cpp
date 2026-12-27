@@ -1166,7 +1166,8 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
 
     static constexpr uint8_t kExpGhostCapCmp[6] = {0x48u, 0x83u, 0xF8u, 0x20u, 0x76u, 0xBBu};
     static constexpr uint8_t kExpGhostCapCmp27601761[6] = {0x48u, 0x83u, 0xF8u, 0x20u, 0x76u, 0xC1u};
-    const uint8_t* exp_ghost_cap_cmp = (g_mp_ctx.build == MpGameBuild::Build27601761)
+    const uint8_t* exp_ghost_cap_cmp = (g_mp_ctx.build == MpGameBuild::Build27601761
+                                        || g_mp_ctx.build == MpGameBuild::Build27634278)
         ? kExpGhostCapCmp27601761
         : kExpGhostCapCmp;
     DT_GSO_CHECK_OK(api->hook_jump(

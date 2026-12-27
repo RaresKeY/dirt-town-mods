@@ -1424,14 +1424,14 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
         static constexpr uint8_t kExpectedStallGate27601761[9] = {
             0x48u, 0x81u, 0xFEu, 0xFFu, 0xFFu, 0x00u, 0x00u, 0x77u, 0x1Bu
         };
-        const bool is_27601761 = (g_mp_ctx.build == MpGameBuild::Build27601761
-                               || g_mp_ctx.build == MpGameBuild::Build27634278);
+        const bool is_vec_size_stall_gate = (g_mp_ctx.build == MpGameBuild::Build27601761
+                                             || g_mp_ctx.build == MpGameBuild::Build27634278);
         void* cont_unused = nullptr;
         const uint32_t rc_gate = api->hook_jump(
             p.terrain_diff_stall_gate,
-            is_27601761 ? kExpectedStallGate27601761 : kExpectedStallGate,
-            is_27601761 ? sizeof(kExpectedStallGate27601761) : sizeof(kExpectedStallGate),
-            reinterpret_cast<void*>(is_27601761
+            is_vec_size_stall_gate ? kExpectedStallGate27601761 : kExpectedStallGate,
+            is_vec_size_stall_gate ? sizeof(kExpectedStallGate27601761) : sizeof(kExpectedStallGate),
+            reinterpret_cast<void*>(is_vec_size_stall_gate
                 ? &dt_terrain_diff_backpressure_27601761_asm
                 : &dt_terrain_diff_backpressure_asm),
             &cont_unused
