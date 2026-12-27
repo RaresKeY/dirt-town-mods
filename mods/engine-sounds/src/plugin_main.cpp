@@ -1,7 +1,7 @@
 /* Dirt Town Engine Sounds Mod — Standalone Native Runtime Plugin (engine_sounds.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Supports Steam App 5275590 Builds 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Loads 12 original clean-room 48 kHz mono PCM16 engine WAV banks (204 WAVs + 5 shared
@@ -102,6 +102,7 @@ using dt_eng_mod::SettingsField;
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
@@ -164,6 +165,24 @@ struct EngineSoundsBuildTable {
     uint32_t off_voice_cab_res_a;
     uint32_t off_voice_cab_res_b;
     bool vec_size_abi;
+};
+
+constexpr EngineSoundsBuildTable kBuild27634278 = {
+    0x95AA07u, 0x92B620u,
+    0xC676B8u, 0xC4FCB0u,
+    0xB7FB17u, 0x13E8160u,
+    0xB5FC93u, 0xB5B910u,
+    0xB49B50u, {0xB5D080u, 0xB5D2F7u, 0xB5D692u},
+    0x1980DF0u, 0x1981020u,
+    0x7E7BE0u, 0xB2E100u, 0x14u, 0x1CC7330u,
+    0x893A0, 0x1D2B80u,
+    0x12E5540u, 0x13202F0u, 0x17F8780u,
+    0x17F8850u, 0x17F8870u, 0x17F3470u,
+    0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B60u,
+    0xEFCCu, 0xEFD0u,
+    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu, 0x84u, 0x2B0u,
+    0x1A7Cu, 0x1A80u,
+    true,
 };
 
 constexpr EngineSoundsBuildTable kBuild27601761 = {
@@ -1911,7 +1930,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
     g_api = api;
 
-    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27601761Sha)) {
+    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27634278Sha)) {
+        g_build = &kBuild27634278;
+    } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27601761Sha)) {
         g_build = &kBuild27601761;
     } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27489676Sha)) {
         g_build = &kBuild27489676;
