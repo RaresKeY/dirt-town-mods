@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import dataclasses
 import io
 import json
 import os
@@ -416,10 +417,31 @@ class SaveMigrationReleaseTests(unittest.TestCase):
         self.assertFalse((pre_dir / "saves" / ".hidden.save").exists())
 
         # Case-colliding live save filenames are rejected fail-closed on backup and restore.
-        _write(self.steam_p1, "saves/flower hill.save", _save_bytes(_VANILLA_STAMP, b"duplicate-case"))
-        with self.assertRaisesRegex(ValueError, "collide by case"):
-            saves.create_save_backup(self.steam_p1, reason="collision", kind="manual", dedupe=False)
-        (self.steam_p1 / "saves" / "Flower Hill.SAVE").unlink()
+        duplicate_bytes = _save_bytes(_VANILLA_STAMP, b"duplicate-case")
+        _write(self.steam_p1, "saves/flower hill.save", duplicate_bytes)
+        collision_entries = [
+            entry for entry in (self.steam_p1 / "saves").iterdir()
+            if entry.name.casefold() == "flower hill.save"
+        ]
+        if len(collision_entries) >= 2:
+            with self.assertRaisesRegex(ValueError, "collide by case"):
+                saves.create_save_backup(self.steam_p1, reason="collision", kind="manual", dedupe=False)
+            (self.steam_p1 / "saves" / "Flower Hill.SAVE").unlink()
+        else:
+            # Case-insensitive filesystem (e.g. Windows NTFS) overwrote the existing entry in place.
+            real_saves = saves.list_active_saves(self.steam_p1)
+            real_entry = next(info for info in real_saves if info.filename.casefold() == "flower hill.save")
+            alt_name = "flower hill.save" if real_entry.filename != "flower hill.save" else "Flower Hill.SAVE"
+            with patch.object(
+                saves,
+                "list_active_saves",
+                return_value=[*real_saves, dataclasses.replace(real_entry, filename=alt_name)],
+            ):
+                with self.assertRaisesRegex(ValueError, "collide by case"):
+                    saves.create_save_backup(self.steam_p1, reason="collision", kind="manual", dedupe=False)
+            for entry in collision_entries:
+                entry.unlink()
+            _write(self.steam_p1, "saves/flower hill.save", duplicate_bytes)
         with self.assertRaisesRegex(ValueError, "collides by case"):
             saves.restore_game_backup(self.steam_p1, "Flower Hill-20260401-120000.SAVE")
 
