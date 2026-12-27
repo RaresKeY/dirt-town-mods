@@ -1409,6 +1409,56 @@ def verify_disassembly_struct_contracts(
             [("world->tick +0x14e44 -> %ebp", r"movl\s+0x14e44\(%rcx\),\s*%ebp"), ("bed_seq -> %edi", r"movl\s+\(%r8,%rax,4\),\s*%edi")],
         )
 
+    # 7e. mp_cap_16p bed_reconcile_cont_hi must land AFTER the stock deposit_seq load
+    # so the extended slot's deposit_seq is not clobbered and %rax (heap pointer) is
+    # not dereferenced as an array index.
+    bed_lo = int(cap["bed_reconcile_stock_lo"])  # type: ignore[arg-type]
+    bed_hi = int(cap["bed_reconcile_cont_hi"])  # type: ignore[arg-type]
+    bed_seq_reg = "%edi" if build_id in ("27601761", "27634278", "27700264") else "%ebp"
+    if bed_hi <= bed_lo:
+        errors.append(
+            f"DISASM CONTRACT FAIL mp_cap_16p bed_reconcile_cont_hi=0x{bed_hi:X} "
+            f"<= bed_reconcile_stock_lo=0x{bed_lo:X}"
+        )
+    else:
+        bed_pre_dis = dis(bed_lo, bed_hi - bed_lo)
+        bed_hi_dis = dis(bed_hi, 0x10)
+        if not re.search(rf"movl?\s+\(%r8,%rax,4\),\s*{re.escape(bed_seq_reg)}\b", bed_pre_dis, re.I):
+            errors.append(
+                f"DISASM CONTRACT FAIL mp_cap_16p bed_reconcile_cont_hi @ 0x{bed_hi:X}: "
+                f"missing stock deposit_seq load into {bed_seq_reg} in [0x{bed_lo:X}, 0x{bed_hi:X})"
+            )
+        elif re.search(r"\(%r8,%rax,4\)", bed_hi_dis, re.I):
+            errors.append(
+                f"DISASM CONTRACT FAIL mp_cap_16p bed_reconcile_cont_hi @ 0x{bed_hi:X}: "
+                "lands on or before stock deposit_seq load (%r8,%rax,4)"
+            )
+        else:
+            passed.append(
+                f"mp_cap_16p bed_reconcile_cont_hi @ 0x{bed_hi:X} (after {bed_seq_reg} deposit_seq load)"
+            )
+
+    # 7f. mp_cap_16p hold_hp2_match must land at the matched continuation, NOT a slot-0 cmp branch.
+    hp2_match = int(cap["hold_hp2_match"])  # type: ignore[arg-type]
+    hp2_dis = dis(hp2_match, 0x18)
+    hp2_lines = [ln.strip() for ln in hp2_dis.splitlines() if re.search(r"^\s*[0-9a-f]+:\s", ln, re.I)]
+    hp2_first = hp2_lines[0] if hp2_lines else ""
+    if not hp2_first or re.search(r"\bcmp[blqw]?\b", hp2_first, re.I):
+        errors.append(
+            f"DISASM CONTRACT FAIL mp_cap_16p hold_hp2_match @ 0x{hp2_match:X}: "
+            f"lands on comparison branch ({hp2_first or 'empty'}) instead of matched continuation"
+        )
+    elif build_id in ("27601761", "27634278", "27700264") and (
+        not re.search(r"addq?\s+\$0x1,\s*%rsi\b", hp2_first, re.I)
+        or not re.search(r"movq?\s+(?:0x0)?\(%r13\),\s*%rax\b", hp2_dis, re.I)
+    ):
+        errors.append(
+            f"DISASM CONTRACT FAIL mp_cap_16p hold_hp2_match @ 0x{hp2_match:X}: "
+            "expected matched continuation (add $0x1, %rsi; mov (%r13), %rax)"
+        )
+    else:
+        passed.append(f"mp_cap_16p hold_hp2_match @ 0x{hp2_match:X}")
+
     # 8. sim_hz float == 60.0f
     hz_bytes = pe.read_rva(int(ghost["sim_hz_float"]), 4)  # type: ignore[arg-type]
     if hz_bytes is None or struct.unpack("<f", hz_bytes)[0] != 60.0:
