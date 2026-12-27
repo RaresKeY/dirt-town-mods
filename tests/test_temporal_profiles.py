@@ -37,16 +37,17 @@ class TemporalProfiles(unittest.TestCase):
                 if line.startswith("DT_TOW_RANGE_VARIANTS "):
                     suffix, _, _, _, tick, begin, end, *_ = line.split(maxsplit=1)[1].split(", ")
                     tow[suffix.removeprefix("_") or "27140130"] = tuple(int(v, 0) for v in (tick, begin, end))
-            # Build 27601761 uses a standalone {data, size, cap} tow-range stub.
-            m_276 = re.search(
-                r"dt_begin_tow_range_27601761:.*?movl (0x[0-9a-fA-F]+)\(%rbp\), %ecx.*?"
-                r"movq (0x[0-9a-fA-F]+)\(%rbp\), %rcx",
-                rigid_text,
-                re.S,
-            )
-            if m_276:
-                size_off = int(m_276.group(2), 16)
-                tow["27601761"] = (int(m_276.group(1), 16), size_off - 8, size_off)
+            # Builds 27601761+ use standalone {data, size, cap} tow-range stubs.
+            for vec_build in ("27601761", "27634278"):
+                m_vec = re.search(
+                    rf"dt_begin_tow_range_{vec_build}:.*?movl (0x[0-9a-fA-F]+)\(%rbp\), %ecx.*?"
+                    r"movq (0x[0-9a-fA-F]+)\(%rbp\), %rcx",
+                    rigid_text,
+                    re.S,
+                )
+                if m_vec:
+                    size_off = int(m_vec.group(2), 16)
+                    tow[vec_build] = (int(m_vec.group(1), 16), size_off - 8, size_off)
             for build, digest in builds.items():
                 with self.subTest(mod=mod, build=build):
                     self.assertEqual(digest, offsets.BUILD_SHAS[build])
