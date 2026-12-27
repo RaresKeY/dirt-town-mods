@@ -1,7 +1,7 @@
 /* Dirt Town Vehicle Framework Mod — Standalone Native Runtime Plugin (vehicle_framework.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590 Builds 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Targets Steam App 5275590 Builds 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Zero non-chainable hook_jump sites — 100% composable with multiplayer-optimizations (16p),
  * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
@@ -130,6 +130,7 @@ struct BssStorage {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
@@ -340,6 +341,58 @@ struct VehicleFrameworkBuildTable {
     uint32_t tree_off_pushed;
     uint32_t tree_off_owner;
     uint32_t tree_off_body_id;
+    /* Optional heap-pointer indirections for World sub-structs moved out-of-line on 27634278+. */
+    uint32_t off_world_grade_ptr;          /* World+ptr -> grade_areas/surfaces/revision/cfg block */
+    uint32_t off_world_chains_ptr;         /* World+ptr -> chains vector header */
+    uint32_t off_world_credits_ptr;        /* World+ptr -> economy block (+0x70 flag ? +0xA8 : +0x68) */
+};
+
+constexpr VehicleFrameworkBuildTable kBuild27634278 = {
+    0xC473F4u,
+    0xCA3830u, 0xCA56D0u, true, 0x7E7BE0u, 0xB2E100u, 0x14u,
+    0x95AA07u, 0x92B620u,
+    0xC676B8u, 0xC4FCB0u, 0x68u,
+    {0x92A11Eu, 0x95BB86u, 0x9A760Eu, 0x9BFDC0u}, 0x182BD70u,
+    0x5247AEu, 0x5212C0u,
+    {0xBC336Bu, 0xBC4A64u, 0xBCAE0Fu, 0xBCCD9Bu}, 0x121AF30u,
+    0x964C7Fu, 0x131ABE0u, 0x13134DDu,
+    {0xBD6A27u, 0xBD6A91u, 0u}, 0xBCA8F0u,
+    0xD93674u, 0xD8CEB0u,
+    0xD79A80u, 3u, {0xD79DEDu, 0xD79EDDu, 0xDA5A55u, 0u},
+    0xD83AB0u, {0xD8551Cu, 0xD859CBu, 0xD84670u, 0xD84688u, 0xD92FEEu, 0xDA7468u, 0xDA747Fu, 0xDA8D13u, 0xDB11EBu, 0xDB1262u},
+    0x4BA730u, 0x4D7240u, 0x4BC440u, 0x4C2D10u, 0x4C8290u,
+    0x171EEE0u, 0x1A982D0u, 0x1A6E1D0u,
+    0x1E6BDB0u, 0x1E6BCE0u, 0x1E6B210u,
+    0x1C97560u, 0x1C97480u,
+    0x893A0, 0x1D2B80u,
+    0x12E5540u, 0x13202F0u, 0x17F8780u, 0x17F8850u, 0x17F8870u, 0x17F93B0u, 0x17F3470u,
+    0x181A1D0u, 0x1826AF0u, 0x1826F80u, 0x1888B50u, 0x131E340u, 0x131F200u, 0x12E56F0u, 0x17F3280u,
+    0x17EF7A0u, 0x17F3210u, 0x1CC7330u, 0x10660B0u, 0x3FF8u,
+    0x2D10u, 0x0u, 0x11B34u, 0x68u,
+    0xEFD0u, 0x117A0u, 0x11870u, 0x11A84u, 0x11A88u, 0x11B38u, 0x7260u, 0x1060u, 0x1140u, 0x1200u,
+    0x1460u, 0x1468u, 0x5E0u, 0xB8u, 0x1C0u, 0x420u,
+    0x4C08B0u, 0x5EF060u,
+    0x1167D75u, 0xE263D0u, 0x1167D7Du, 0xD1FA50u, 0x11686EAu, 0xDFF050u,
+    0x1167F76u, 0xCC1E60u, 0xCC1FDFu, 0x5F873Fu, 0x5FA076u, 0x5F7380u, 0xCC2033u,
+    0x89DC0, 0x1321A30u, 0x16C2D70u, 0x4C3D80u,
+    0x1C48u, 0x121E2u, 0x122C0u, 0x48u, 0x30u,
+    0x8DD630u, 0x8F7CA0u, 0x1210D10u, 0x1AA51A0u, 0xCF6C10u,
+    0x1CB68C0u, 0x1CC7390u, 0x17D8u,
+    0x116DC36u, 0x1383900u, 0x137E680u, 0x137DFE0u, 0x2DB8u, 0x12400u, 0x15C60u, 0x11A98u,
+    0x4C0CD0u, 0x16A94A0u,
+    0x16A9AE0u, 0x16AB0E0u, 0x16AD250u, 0x16ADC90u,
+    0x16AE760u, 0x16AEB20u, 0x16B1830u, 0x16B1D80u, 0x17033D0u,
+    0xC6531Au, 0xC444F0u, 0x9068u, 0x90D0u,
+    0xDA70u, 0xD930u, 0x11E5480u, 0x11E6080u, 0x11D9D20u, 0x11D9990u,
+    0x11C88u,
+    0x1259A7Eu, 0x1249DF0u, 0x124A336u, 0x124A412u, 0x124A7A9u,
+    0x1250657u, 0x12E6260u, 0x1264DBFu, 0x132E390u, 0x125A190u, 0x21FE0u,
+    0xCB37B0u, 0x008u, 0x100u, 0x400u, 0x42Cu, 0xE37Cu,
+    0xC40790u, 0xC6959Cu, 0xC699D5u,
+    0x160u, 0x1488u, 0x9Cu, 0x88u, 0x290u,
+    true, 0x1Cu, 0x178u, 0xE0u,
+    0x300u, 0xE0u, 0x100u, 0x101u, 0x104u, 0x108u, 0x110u, 0x114u, 0x164u, 0x165u, 0x168u, 0x2E4u,
+    0x950u, 0xDFA0u, 0xE058u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27601761 = {
@@ -387,6 +440,7 @@ constexpr VehicleFrameworkBuildTable kBuild27601761 = {
     0x160u, 0x29D8u, 0x9Cu, 0x88u, 0x290u,
     true, 0x1Cu, 0x178u, 0xE0u,
     0x300u, 0xE0u, 0x100u, 0x101u, 0x104u, 0x108u, 0x110u, 0x114u, 0x164u, 0x165u, 0x168u, 0x2E4u,
+    0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27489676 = {
@@ -434,6 +488,7 @@ constexpr VehicleFrameworkBuildTable kBuild27489676 = {
     0x158u, 0x3238u, 0x9Cu, 0x88u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
+    0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27427751 = {
@@ -481,6 +536,7 @@ constexpr VehicleFrameworkBuildTable kBuild27427751 = {
     0x158u, 0x3218u, 0x9Cu, 0x88u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
+    0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27397682 = {
@@ -528,6 +584,7 @@ constexpr VehicleFrameworkBuildTable kBuild27397682 = {
     0x158u, 0x3218u, 0x9Cu, 0x88u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
+    0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27366926 = {
@@ -575,6 +632,7 @@ constexpr VehicleFrameworkBuildTable kBuild27366926 = {
     0x148u, 0x31D8u, 0xB4u, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
+    0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27314317 = {
@@ -622,6 +680,7 @@ constexpr VehicleFrameworkBuildTable kBuild27314317 = {
     0x128u, 0x31D8u, 0xB4u, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
+    0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27290801 = {
@@ -669,6 +728,7 @@ constexpr VehicleFrameworkBuildTable kBuild27290801 = {
     0x120u, 0x31D8u, 0x9Cu, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
+    0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27267753 = {
@@ -716,6 +776,7 @@ constexpr VehicleFrameworkBuildTable kBuild27267753 = {
     0x118u, 0x31B8u, 0x9Cu, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
+    0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27184849 = {
@@ -763,6 +824,7 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0x118u, 0x3090u, 0x9Cu, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
+    0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27140130 = {
@@ -810,10 +872,12 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0x118u, 0x3090u, 0x9Cu, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
+    0u, 0u, 0u,
 };
 
 const VehicleFrameworkBuildTable* select_vehicle_build(const char* exe_sha256) {
     if (!exe_sha256) return nullptr;
+    if (dt_vf::cstr_eq(exe_sha256, kBuild27634278Sha)) return &kBuild27634278;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27601761Sha)) return &kBuild27601761;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27489676Sha)) return &kBuild27489676;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27427751Sha)) return &kBuild27427751;
@@ -842,7 +906,7 @@ static_assert([] {
         return terrain_chunk_protected(build, metadata, 2u, 31u, 32u) == left_protected
             && terrain_chunk_protected(build, metadata, 2u, 32u, 32u) != left_protected;
     };
-    return check(kBuild27601761, true) && check(kBuild27489676, true) && check(kBuild27427751, true) && check(kBuild27397682, true) && check(kBuild27366926, true)
+    return check(kBuild27634278, true) && check(kBuild27601761, true) && check(kBuild27489676, true) && check(kBuild27427751, true) && check(kBuild27397682, true) && check(kBuild27366926, true)
         && check(kBuild27314317, true) && check(kBuild27290801, true) && check(kBuild27267753, true)
         && check(kBuild27184849, false) && check(kBuild27140130, false);
 }());
@@ -2106,10 +2170,32 @@ void live_terrain_deposit_cb(double x, double z, float radius_m, uint32_t mat_id
                            dt_vf::clampf(radius_m, 0.62f, 1.40f), mat_id, dt_vf::clampf(volume_m3, 0.001f, 0.16f));
 }
 
+inline double* world_credits_ptr(void* world) {
+    if (!world || !g_build) return nullptr;
+    auto* w = static_cast<uint8_t*>(world);
+    if (g_build->off_world_credits_ptr != 0u) {
+        auto* econ = *reinterpret_cast<uint8_t**>(w + g_build->off_world_credits_ptr);
+        if (!dt_vf::is_canonical_user_ptr(reinterpret_cast<uintptr_t>(econ))) return nullptr;
+        const bool alt = (econ[0x70u] != 0u);
+        return reinterpret_cast<double*>(econ + (alt ? 0xA8u : 0x68u));
+    }
+    return reinterpret_cast<double*>(w + g_build->off_world_credits);
+}
+
+inline const uint8_t* world_chains_vec_ptr(const uint8_t* wbytes) {
+    if (!wbytes || !g_build) return nullptr;
+    if (g_build->off_world_chains_ptr != 0u) {
+        const auto* blk = *reinterpret_cast<const uint8_t* const*>(wbytes + g_build->off_world_chains_ptr);
+        if (!dt_vf::is_canonical_user_ptr(reinterpret_cast<uintptr_t>(blk))) return nullptr;
+        return blk + g_build->off_world_chains;
+    }
+    return wbytes + g_build->off_world_chains;
+}
+
 bool live_host_economy_charge_cb(int32_t /*player_slot*/, double cost_credits, void*) {
     if (!g_active_world || !dt_vf::isfinite_d(cost_credits) || cost_credits < 0.0) return false;
-    auto* credits_ptr = reinterpret_cast<double*>(static_cast<uint8_t*>(g_active_world) + g_build->off_world_credits);
-    if (!dt_vf::isfinite_d(*credits_ptr) || *credits_ptr + 1e-6 < cost_credits) return false;
+    double* credits_ptr = world_credits_ptr(g_active_world);
+    if (!credits_ptr || !dt_vf::isfinite_d(*credits_ptr) || *credits_ptr + 1e-6 < cost_credits) return false;
     *credits_ptr -= cost_credits;
     return true;
 }
@@ -2745,11 +2831,13 @@ void apply_live_chain_solver_forces(void* world) {
     const bool size_abi = g_build->vec_size_abi;
     const size_t chain_stride = g_build->world_chain_stride;
     const auto* wbytes = static_cast<const uint8_t*>(world);
+    const uint8_t* chains_hdr = world_chains_vec_ptr(wbytes);
+    if (!chains_hdr) return;
     const uint8_t* chains_data = nullptr;
     size_t num_chains = 0u;
     if (!resolve_raw_vec_bytes(
-            *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_chains),
-            *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_chains + 8u),
+            *reinterpret_cast<const uintptr_t*>(chains_hdr),
+            *reinterpret_cast<const uintptr_t*>(chains_hdr + 8u),
             chain_stride, 4096u, size_abi, chains_data, num_chains)
         || !chains_data || num_chains == 0u) {
         return;
@@ -3967,6 +4055,7 @@ dt_vf::GradeLookupOffsets make_grade_lookup_offsets() {
     off.off_world_grade_cfg      = g_build->off_world_grade_cfg;
     off.off_world_on_grade_tol   = g_build->off_world_on_grade_tol;
     off.vec_size_abi             = g_build->vec_size_abi;
+    off.off_world_grade_ptr      = g_build->off_world_grade_ptr;
     return off;
 }
 
@@ -7070,8 +7159,8 @@ void draw_trailer_shop_attachments_section(float width, float unit) {
     const float row_h = unit * 2.05f;
     g_ui_header("CUSTOM ATTACHMENTS", width, "Buy custom buckets, forks, and tools once; equip them from Attachments.", 0u, unit * 0.9f, 4u);
 
-    auto* credits_ptr = reinterpret_cast<double*>(static_cast<uint8_t*>(g_active_world) + g_build->off_world_credits);
-    const double cur_credits = dt_vf::isfinite_d(*credits_ptr) ? *credits_ptr : 0.0;
+    double* credits_ptr = world_credits_ptr(g_active_world);
+    const double cur_credits = (credits_ptr && dt_vf::isfinite_d(*credits_ptr)) ? *credits_ptr : 0.0;
 
     const UiVec2 list_origin = g_ui_cursor();
     float row_y = list_origin.y;
@@ -7155,7 +7244,7 @@ void draw_trailer_shop_machines_section(float width, float unit) {
 
     g_ui_header("CUSTOM MACHINES", width, "Buy shop-locked custom vehicles once; deploy them from Vehicles.", 0u, unit * 0.85f, 4u);
 
-    auto* credits_ptr = reinterpret_cast<double*>(static_cast<uint8_t*>(g_active_world) + g_build->off_world_credits);
+    double* credits_ptr = world_credits_ptr(g_active_world);
     void* dl = g_ui_get_win_drawlist ? g_ui_get_win_drawlist() : nullptr;
     if (!dl || !g_ui_add_rect_filled || !g_ui_add_rect || !g_ui_add_text || !g_ui_invisible_button || !g_ui_is_item_hovered) {
         return;
@@ -7190,7 +7279,7 @@ void draw_trailer_shop_machines_section(float width, float unit) {
             dl, i, short_card_title(bp), cx, cy, card_w, img_h, foot_h, unit,
             owned, false, g_ui_btn);
 
-        if (act.card_clicked && !owned && dt_vf::isfinite_d(*credits_ptr)) {
+        if (act.card_clicked && !owned && credits_ptr && dt_vf::isfinite_d(*credits_ptr)) {
             double local_cr = *credits_ptr;
             bool sent_host = false;
             const auto res = g_vf.request_buy_blueprint(pslot, bp.id, local_cr, &sent_host);
@@ -7215,7 +7304,8 @@ void draw_trailer_shop_machines_section(float width, float unit) {
 void try_buy_vehicle_paint(uint32_t uid, uint32_t area, DtVfColorRgb rgb, bool is_custom) {
     if (!g_active_world) return;
     const int32_t pslot = g_vf.local_player_slot;
-    auto* credits_ptr = reinterpret_cast<double*>(static_cast<uint8_t*>(g_active_world) + g_build->off_world_credits);
+    double* credits_ptr = world_credits_ptr(g_active_world);
+    if (!credits_ptr) return;
     double cr = dt_vf::isfinite_d(*credits_ptr) ? *credits_ptr : 0.0;
     bool sent_host = false;
     if (g_vf.request_buy_paint(uid, area, rgb, is_custom, pslot, cr, &sent_host)) {
@@ -7410,20 +7500,24 @@ void on_mod_settings_ui(float row_height, void*) {
             if (!spawnable) {
                 set_toast("Vehicle plugin not loaded!");
             } else {
-                auto* credits_ptr = reinterpret_cast<double*>(static_cast<uint8_t*>(g_active_world) + g_build->off_world_credits);
-                double local_cr = dt_vf::isfinite_d(*credits_ptr) ? *credits_ptr : 0.0;
-                bool sent_host = false;
-                const auto res = g_vf.request_buy_blueprint(pslot, bp.id, local_cr, &sent_host);
-                if (sent_host) {
-                    set_toast("Purchase request sent to Host...");
-                } else if (res.status == dt_vf::PurchaseStatus::Ok) {
-                    *credits_ptr = local_cr;
-                    if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
-                    set_toast("Vehicle blueprint purchased!");
-                } else if (res.status == dt_vf::PurchaseStatus::InsufficientCredits) {
-                    set_toast("Insufficient credits!");
+                double* credits_ptr = world_credits_ptr(g_active_world);
+                if (!credits_ptr) {
+                    set_toast("Credits unavailable");
                 } else {
-                    set_toast("Purchase failed");
+                    double local_cr = dt_vf::isfinite_d(*credits_ptr) ? *credits_ptr : 0.0;
+                    bool sent_host = false;
+                    const auto res = g_vf.request_buy_blueprint(pslot, bp.id, local_cr, &sent_host);
+                    if (sent_host) {
+                        set_toast("Purchase request sent to Host...");
+                    } else if (res.status == dt_vf::PurchaseStatus::Ok) {
+                        *credits_ptr = local_cr;
+                        if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
+                        set_toast("Vehicle blueprint purchased!");
+                    } else if (res.status == dt_vf::PurchaseStatus::InsufficientCredits) {
+                        set_toast("Insufficient credits!");
+                    } else {
+                        set_toast("Purchase failed");
+                    }
                 }
             }
         }
@@ -8399,7 +8493,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
     g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27601761 || g_build == &kBuild27489676 || g_build == &kBuild27427751 ||
+        g_build == &kBuild27634278 || g_build == &kBuild27601761 || g_build == &kBuild27489676 || g_build == &kBuild27427751 ||
         g_build == &kBuild27397682 || g_build == &kBuild27366926 || g_build == &kBuild27314317 ||
         g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(g_build->ui_same_line));

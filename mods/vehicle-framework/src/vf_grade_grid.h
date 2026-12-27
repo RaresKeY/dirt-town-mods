@@ -84,6 +84,7 @@ struct GradeLookupOffsets {
     uint32_t off_world_grade_cfg      = 0u;
     uint32_t off_world_on_grade_tol   = 0u;
     bool     vec_size_abi             = false;
+    uint32_t off_world_grade_ptr      = 0u; // Non-zero when grade block lives behind a World heap pointer (27634278+)
 };
 
 /* Win64 game evaluator callback signature supplied by plugin_main.cpp. */
@@ -134,6 +135,19 @@ inline bool safe_field_addr(const void* base, uint32_t offset, size_t size, uint
     return true;
 }
 
+inline const void* grade_block_ptr(const void* world, const GradeLookupOffsets& off) {
+    if (!is_aligned_user_ptr(world)) return nullptr;
+    if (off.off_world_grade_ptr == 0u) return world;
+    uintptr_t slot_addr = 0u;
+    if (!safe_field_addr(world, off.off_world_grade_ptr, sizeof(uintptr_t), slot_addr)) {
+        return nullptr;
+    }
+    uintptr_t blk = 0u;
+    __builtin_memcpy(&blk, reinterpret_cast<const void*>(slot_addr), sizeof(blk));
+    if (!is_aligned_user_ptr(blk)) return nullptr;
+    return reinterpret_cast<const void*>(blk);
+}
+
 inline bool safe_read_area_sticks(
     const void* world,
     const GradeLookupOffsets& off,
@@ -141,9 +155,11 @@ inline bool safe_read_area_sticks(
     AreaStickSlice& out) {
     out = {};
     if (area_idx >= kGradeAreaCount) return false;
+    const void* grade_base = grade_block_ptr(world, off);
+    if (!grade_base) return false;
 
     uintptr_t areas_addr = 0u;
-    if (!safe_field_addr(world, off.off_world_grade_areas,
+    if (!safe_field_addr(grade_base, off.off_world_grade_areas,
                          static_cast<size_t>(kGradeAreaCount) * sizeof(DtGradeArea), areas_addr)) {
         return false;
     }
@@ -271,8 +287,9 @@ inline void finalize_grade_result(
 
 /* Read World's monotonic grade-surface rebuild counter (0 if unavailable). */
 inline uint32_t safe_read_grade_revision(const void* world, const GradeLookupOffsets& off) {
+    const void* grade_base = detail_grade::grade_block_ptr(world, off);
     uintptr_t rev_addr = 0u;
-    if (!detail_grade::safe_field_addr(world, off.off_world_grade_revision, sizeof(uint32_t), rev_addr)) {
+    if (!grade_base || !detail_grade::safe_field_addr(grade_base, off.off_world_grade_revision, sizeof(uint32_t), rev_addr)) {
         return 0u;
     }
     uint32_t rev = 0u;
@@ -297,8 +314,9 @@ inline float safe_read_on_grade_tol(const void* world, const GradeLookupOffsets&
 
 /* Read World's configured grade step size in meters from grade_cfg +0x00 (default 0.05 m if invalid/0). */
 inline float safe_read_grade_step_m(const void* world, const GradeLookupOffsets& off) {
+    const void* grade_base = detail_grade::grade_block_ptr(world, off);
     uintptr_t cfg_addr = 0u;
-    if (!detail_grade::safe_field_addr(world, off.off_world_grade_cfg, sizeof(float), cfg_addr)) {
+    if (!grade_base || !detail_grade::safe_field_addr(grade_base, off.off_world_grade_cfg, sizeof(float), cfg_addr)) {
         return kDefaultGradeStepM;
     }
     float raw = 0.0f;

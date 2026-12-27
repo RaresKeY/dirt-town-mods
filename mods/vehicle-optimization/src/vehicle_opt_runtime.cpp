@@ -122,6 +122,7 @@ namespace {
 using namespace dt_vopt;
 
 constexpr char kTag[] = "vehicle-opt";
+constexpr char kBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
@@ -350,6 +351,20 @@ struct VehicleOptBuildTable {
     uint32_t ui_selectable;
     uint32_t ui_default_focus;
     bool vec_size_abi;
+};
+
+constexpr VehicleOptBuildTable kBuild27634278 = {
+    0x90E9AAu, 0xE9F772u, 0xECF072u, 0x1358D90u,
+    0xECF04Au, 0x13560B0u,
+    0xC52619u, 0x1376520u,
+    0xC6959Cu, 0xC6919Fu, 0xC506D8u, 0xC40790u,
+    0xB80u, 0x8D30u, 0x124D8u,
+    0x61Cu, 0x62Cu, 0x63Cu, 0x878u,
+    0x1378427u, 0x137855Du, 0x1377AD0u,
+    0x893A0, 0x1D2B80u,
+    0x1369100u, 0x17F8850u, 0x17F8870u, 0x17F93B0u, 0x12E5540u,
+    0x17F8AF0u, 0x188A3E0u, 0x188AA40u, 0x18998D0u, 0x17F9D20u,
+    true,
 };
 
 constexpr VehicleOptBuildTable kBuild27601761 = {
@@ -2382,7 +2397,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const VehicleOptBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27601761Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27634278Sha)) {
+        tbl = &kBuild27634278;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27601761Sha)) {
         tbl = &kBuild27601761;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
         tbl = &kBuild27489676;
