@@ -65,6 +65,19 @@ constexpr CpuSimProfile kCpuSim27267753 = {
     {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC9u},
 };
 
+constexpr CpuSimProfile kCpuSim27634278 = {
+    0x01CC8000u, 0x001E16C0u,
+    0x01C974D0u, 0x005212C0u, 0x005247AEu,
+    0x0053D520u,
+    0x008DD630u, 0x008EEDB0u, 0x008EEEF0u, 0x008EF660u,
+    0x008ECBC0u, 0x008F51E0u, 0x008F6ED0u, 0x008F7CA0u, 0x008F0CE0u, 0x008F87B0u,
+    // World::ridgeFactor takes a 5th-arg cache pointer on 27601761+; leave stock intact.
+    0x00E81E90u, 0x010988A0u, 0x01098960u, 0u,
+    0x1C48u, 0x158C8u, 0x980u,
+    {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x58u, 0x08u, 0x00u, 0x00u},
+    {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC8u},
+};
+
 constexpr CpuSimProfile kCpuSim27601761 = {
     0x01CA3000u, 0x001DEEC0u,
     0x01C73E10u, 0x0051ADC0u, 0x0051E2AEu,
@@ -1153,7 +1166,8 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     if (!api || !api->resolve_rva || !api->hook_jump || !api->hook_call)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27601761) ? kCpuSim27601761
+    const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27634278) ? kCpuSim27634278
+                           : (g_core_ctx.build == GameBuild::Build27601761) ? kCpuSim27601761
                            : (g_core_ctx.build == GameBuild::Build27489676) ? kCpuSim27489676
                            : (g_core_ctx.build == GameBuild::Build27427751) ? kCpuSim27427751
                            : (g_core_ctx.build == GameBuild::Build27397682) ? kCpuSim27397682

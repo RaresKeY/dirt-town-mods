@@ -22,6 +22,8 @@
 
 namespace dt_mp_opt {
 
+constexpr char kBuild27634278Sha[] =
+    "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] =
     "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27489676Sha[] =
@@ -54,6 +56,7 @@ enum class MpGameBuild : uint8_t {
     Build27427751 = 7,
     Build27489676 = 8,
     Build27601761 = 9,
+    Build27634278 = 10,
 };
 
 constexpr uint32_t kMaxPlayers = 16u;
@@ -133,6 +136,7 @@ struct MpNetOffsets {
 
 constexpr MpNetOffsets net_offsets_for(MpGameBuild build) {
     switch (build) {
+        case MpGameBuild::Build27634278:
         case MpGameBuild::Build27601761:
         case MpGameBuild::Build27489676:
         case MpGameBuild::Build27427751:

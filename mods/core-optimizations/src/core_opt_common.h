@@ -19,6 +19,8 @@
 
 namespace dt_core_opt {
 
+constexpr char kBuild27634278Sha[] =
+    "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] =
     "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27489676Sha[] =
@@ -51,6 +53,7 @@ enum class GameBuild : uint8_t {
     Build27427751 = 7,
     Build27489676 = 8,
     Build27601761 = 9,
+    Build27634278 = 10,
 };
 
 // The dimension, cell storage, block, and GPU flag-pack fields moved independently on Staging 3/4.
@@ -67,6 +70,7 @@ struct GroundLayout {
 
 constexpr GroundLayout ground_layout(GameBuild build) {
     switch (build) {
+        case GameBuild::Build27634278:
         case GameBuild::Build27601761:
             return {0u, 0x08u, 0x40u, 0x7D8u, 0x4D8u, 0x508u, 0x538u};
         case GameBuild::Build27489676:

@@ -66,6 +66,25 @@ struct MpGhostProfile {
     uint8_t exp_get_conn_info[6];
 };
 
+constexpr MpGhostProfile kMpGhost27634278 = {
+    0x1C974D0u, 0x1C97470u, 0x1226360u, 0x1CC73A0u, 0x1D650A0u, 0x1B83680u,
+    0x220FEC8u, 0x220FEE0u, 0x220FEA0u,
+    0x8BEB90u, 0x8C0A20u,
+    0x8BFBE0u, 0xB980C9u, 0xC03C08u,
+    0x8C2940u, 0xBA8904u, 0xBEB195u,
+    0x8BB3F0u, 0xB9B2B1u,
+    0x8C8610u, 0xBBFB8Cu,
+    0x8C8FB0u, 0xBA037Du,
+    0x8C1FE0u, 0xB9C503u,
+    0x8C9890u, 0xBC7BB5u,
+    0xB9DF80u, 0xBC84F1u,
+    0xB9C140u, 0xBC91D6u, 0xB9C22Eu, 0xB9C1F5u,
+    0xC07660u, 0xB97C90u, 0xB977C3u,
+    0xC09452u,
+    0xB9A8F0u, 0xB9AEC0u,
+    {0xFFu, 0x15u, 0x48u, 0x6Au, 0x60u, 0x01u},
+};
+
 constexpr MpGhostProfile kMpGhost27601761 = {
     0x1C73E10u, 0x1C73DB0u, 0x1203FE0u, 0x1CA23A0u, 0x1D3FF60u, 0x1B5FF80u,
     0x21E7EC8u, 0x21E7EE0u, 0x21E7EA0u,
@@ -565,7 +584,8 @@ void DT_WIN_ABI hook_serialize_mach_05(const uint8_t* msg, StdVecU8* out, int32_
         || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27397682
         || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27427751
         || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27489676
-        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27601761) {
+        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27601761
+        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27634278) {
         ensure_vec_append_capacity(out, dt_mp_opt::kMachPkt05ReserveBytes, dt_mp_opt::kMachPkt05ReserveBytes);
         if (g_stock_serialize_mach05)
             g_stock_serialize_mach05(msg, out, full_precision);
@@ -1026,7 +1046,8 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     if (!api)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27601761) ? kMpGhost27601761
+    const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27634278) ? kMpGhost27634278
+                            : (g_mp_ctx.build == MpGameBuild::Build27601761) ? kMpGhost27601761
                             : (g_mp_ctx.build == MpGameBuild::Build27489676) ? kMpGhost27489676
                             : (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpGhost27427751
                             : (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpGhost27397682
@@ -1057,7 +1078,8 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
                         || g_mp_ctx.build == MpGameBuild::Build27397682
                         || g_mp_ctx.build == MpGameBuild::Build27427751
                         || g_mp_ctx.build == MpGameBuild::Build27489676
-                        || g_mp_ctx.build == MpGameBuild::Build27601761;
+                        || g_mp_ctx.build == MpGameBuild::Build27601761
+                        || g_mp_ctx.build == MpGameBuild::Build27634278;
     void* deflater = api->resolve_rva(p.deflate_wrapper);
     g_deflate_span = uses_span ? reinterpret_cast<DeflateSpanFn>(deflater) : nullptr;
     g_deflate_wrapper = uses_span ? nullptr : reinterpret_cast<DeflateWrapperFn>(deflater);
@@ -1076,7 +1098,8 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     // 2. 1 Hz Steam GetConnectionInfo cadence gate + outbound queue caching (6 bytes).
     DT_GSO_CHECK_OK(api->hook_jump(
         p.site_get_conn_info_call, p.exp_get_conn_info, sizeof(p.exp_get_conn_info),
-        reinterpret_cast<void*>(g_mp_ctx.build == MpGameBuild::Build27601761
+        reinterpret_cast<void*>((g_mp_ctx.build == MpGameBuild::Build27601761
+                                 || g_mp_ctx.build == MpGameBuild::Build27634278)
             ? &dt_gso_conn_info_gate_27601761_asm
             : &dt_gso_conn_info_gate_asm),
         &dt_gso_conn_info_continue), "get_conn_info_gate");

@@ -169,6 +169,23 @@ struct MpTerrainProfile {
     size_t off_pkt0c_trailing;
 };
 
+constexpr MpTerrainProfile kMpTerrain27634278 = {
+    0x1C974D0u, 0x1C97450u,
+    0x18B5B90u, 0x18BB3E0u, 0x18BBC20u, 0x18B5F80u, 0x18B6220u,
+    0x891100u, 0x89C490u,
+    0x1BF50C0u, 0x1BF4CA0u, 0u,
+    0xBAA722u, 0xBB1C35u, 0u,
+    0x8BEC0Du,
+    0x8D1050u, 0xBB8BD6u, 0xBD389Fu, 0xBF4DF9u,
+    0x8C3440u, 0xBB3A68u, 0x8C387Au, 0xBE76D8u,
+    0x8BEEE0u, 0xBB45C6u, 0x8BF09Au,
+    0xBB7CFEu, 0xBB7D97u, 0xBB80B7u, 0xBB80DBu,
+    0xBB5FB0u, 0xBB6785u, 0xBB686Cu,
+    0xBB2B07u, 0xBB2BE5u,
+    0xD658u, 0xD65Cu,
+    17u, 0x18u, 0x30u, 0x48u, 0x60u,
+};
+
 constexpr MpTerrainProfile kMpTerrain27601761 = {
     0x1C73E10u, 0x1C73D90u,
     0x1893B50u, 0x18993A0u, 0x1899BE0u, 0x1893F40u, 0x18941E0u,
@@ -1242,7 +1259,8 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
     if (!api || !api->patch_bytes || !api->hook_call || !api->hook_jump)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const MpTerrainProfile& p = (g_mp_ctx.build == MpGameBuild::Build27601761) ? kMpTerrain27601761
+    const MpTerrainProfile& p = (g_mp_ctx.build == MpGameBuild::Build27634278) ? kMpTerrain27634278
+                              : (g_mp_ctx.build == MpGameBuild::Build27601761) ? kMpTerrain27601761
                               : (g_mp_ctx.build == MpGameBuild::Build27489676) ? kMpTerrain27489676
                               : (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpTerrain27427751
                               : (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpTerrain27397682
@@ -1406,7 +1424,8 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
         static constexpr uint8_t kExpectedStallGate27601761[9] = {
             0x48u, 0x81u, 0xFEu, 0xFFu, 0xFFu, 0x00u, 0x00u, 0x77u, 0x1Bu
         };
-        const bool is_27601761 = (g_mp_ctx.build == MpGameBuild::Build27601761);
+        const bool is_27601761 = (g_mp_ctx.build == MpGameBuild::Build27601761
+                               || g_mp_ctx.build == MpGameBuild::Build27634278);
         void* cont_unused = nullptr;
         const uint32_t rc_gate = api->hook_jump(
             p.terrain_diff_stall_gate,
