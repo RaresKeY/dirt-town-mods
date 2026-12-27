@@ -2,7 +2,8 @@
 
 ## Status & Scope
 
-- **Version**: `0.7.6`
+- **Version**: `0.7.7`
+- Staging 5 [27700264](../loader/stock-files-27700264.sha256) uses game commit `d92831bb5c11`. Full verification checks 139 files. The runtime and all 20 audited native plugins have build-specific profiles (using the `{data, size, cap}` engine vector ABI, heap-pointer indirections for `World+0x910` grade, `World+0xDF58` hold pairs, `World+0xDF60` chains, `World+0xE018` credits, and `World+0x14A38` tool scratch/floor heights, cloned `read_entry` wrapper coverage in Asset Overlay, 12 `chain_validate` sites, flat `Ground+0x138` edit map, and inlined `save_machine_settings` in upscalers) and standard Win64 PE metadata.
 - Staging 4 [27634278](../loader/stock-files-27634278.sha256) uses game commit `778e4f870e24`. Full verification checks 139 files. The runtime and all 20 audited native plugins have build-specific profiles (using the `{data, size, cap}` engine vector ABI and heap-pointer indirections for `World+0x950` grade, `World+0xDF98` hold pairs, `World+0xDFA0` chains, and `World+0xE058` credits where applicable) and standard Win64 PE metadata.
 - Staging 4 [27601761](../loader/stock-files-27601761.sha256) uses game commit `c0b48cb517ec`. Full verification checks 139 files. The runtime and all 20 audited native plugins have build-specific profiles (using the `{data, size, cap}` engine vector ABI where applicable) and standard Win64 PE metadata.
 - Public and Staging 3 [27535554](../loader/stock-files-27535554.sha256) share game commit `8bc760ee0dcf` and 139 stock files. The verified native profiles cover 8 entries (built-in host menu plus Asset Overlay, Flowing Water, Outlines, Visual Overhaul, standalone Materials and Heavy Shaders, and the legacy In-Game Control menu). Other plugins retain their earlier build restrictions on `27535554`.

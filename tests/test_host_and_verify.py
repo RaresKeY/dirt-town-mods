@@ -263,6 +263,19 @@ class TestHostAndVerify(unittest.TestCase):
                 self.assertFalse(any("cetcompat" in a.lower() for a in args))
                 self.assertTrue(Path(args[-1]).is_file())
 
+    def test_staging5_27700264_manifest_registered(self):
+        self.assertEqual(verify.STAGING_BUILD_27700264, "27700264")
+        self.assertEqual(
+            verify.KNOWN_STOCK_BUILDS[verify.STOCK_EXE_27700264_SHA256],
+            ("27700264", "stock-files-27700264.sha256"),
+        )
+        self.assertEqual(verify.format_build_label("27700264"), "Staging5 27700264")
+        manifest = core.load_stock_manifest(ROOT / "loader", "stock-files-27700264.sha256")
+        self.assertEqual(len(manifest), 139)
+        self.assertEqual(manifest["dirttown.exe"], verify.STOCK_EXE_27700264_SHA256)
+        self.assertIn(verify.STOCK_EXE_27700264_SHA256, core._EXPANDED_AVATAR_EXES)
+        self.assertEqual(core._GAME_COMMITS.get(verify.STOCK_EXE_27700264_SHA256), "d92831bb5c11")
+
     def test_staging4_27634278_manifest_registered(self):
         self.assertEqual(verify.STAGING_BUILD_27634278, "27634278")
         self.assertEqual(
@@ -708,10 +721,12 @@ class TestHostAndVerify(unittest.TestCase):
             self.assertIn("No matching entry", cov["beta"].detail)
 
             # Confirm shipped catalog omits unported plugins on partial build 27535554
-            # and includes all non-held audited plugins on full builds 27634278 and 27601761.
+            # and includes all non-held audited plugins on full builds 27700264, 27634278 and 27601761.
             shipped = json.loads((ROOT / "loader" / native_hooks.CATALOG_FILENAME).read_text(encoding="utf-8"))
-            self.assertEqual(len(shipped["builds"]), 12)
+            self.assertEqual(len(shipped["builds"]), 13)
             expected_full = {"<host>", *(set(vpo.AUDITED_MODS) - vpo.HELD_RELEASE_MOD_IDS)}
+            entry_27700264 = shipped["builds"][verify.STOCK_EXE_27700264_SHA256]
+            self.assertEqual(set(entry_27700264["mods"]), expected_full)
             entry_27634278 = shipped["builds"][verify.STOCK_EXE_27634278_SHA256]
             self.assertEqual(set(entry_27634278["mods"]), expected_full)
             entry_27601761 = shipped["builds"][verify.STOCK_EXE_27601761_SHA256]

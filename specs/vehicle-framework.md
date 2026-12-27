@@ -1,6 +1,6 @@
 # Vehicle Framework Mod (`mods/vehicle-framework/`)
 
-Vehicle Framework targets Staging 4 `27634278` and `27601761`, Staging 3 `27489676`, `27427751` and `27397682`, Public `27366926`, plus `27314317`, `27290801`, `27267753`, `27184849` and `27140130`. The DLL selects an exact SHA-256 profile before resolving game functions or registering its service. An unknown executable (including `27535554`) returns `DT_MOD_ERR_UNSUPPORTED_BUILD`. The Baja Buggy, S70 Skidsteer and TX240 Trencher packs register through the shared vehicle service. QH-400 also uses its own native profile.
+Vehicle Framework targets Staging 5 `27700264`, Staging 4 `27634278` and `27601761`, Staging 3 `27489676`, `27427751` and `27397682`, Public `27366926`, plus `27314317`, `27290801`, `27267753`, `27184849` and `27140130`. The DLL selects an exact SHA-256 profile before resolving game functions or registering its service. An unknown executable (including `27535554`) returns `DT_MOD_ERR_UNSUPPORTED_BUILD`. The Baja Buggy, S70 Skidsteer and TX240 Trencher packs register through the shared vehicle service. QH-400 also uses its own native profile.
 
 The [build tables](../mods/vehicle-framework/src/plugin_main.cpp) define every address and offset that varies between profiles. The following differences affect boarding, towing, terrain work and save identity.
 

@@ -51,7 +51,7 @@ constexpr MpChainNetProfile kMpChainNet27267753 = {
 };
 
 constexpr MpChainNetProfile kMpChainNet27700264 = {
-    0xB7AE16u, 0xB7AE37u,
+    0xB7AE16u, 0xB7AE34u,
     0xD074AFu, 0xD074F0u, 0xD074B8u,
     0x129E4u, 0xDF60u, 0x1064u,
     0x420u, 0x28Cu, 0x294u,
@@ -421,10 +421,10 @@ __asm__(
     "emit_dt_chain_host_lease dt_chain_host_lease_27267753_asm, %r12\n"
     "emit_dt_chain_host_lease dt_chain_host_lease_27397682_asm, %rdi\n"
 
-    // Build 27700264 32-byte soft-take lease timeout comparison (@ 0xB7AE16).
+    // Build 27700264 30-byte soft-take lease timeout comparison (@ 0xB7AE16).
     // Entry: %r12 = World*, %rbx = Machine*, %edx = stock_timeout_ticks, %eax = lease_tick.
-    // Outputs: %eax = new_lease_tick, %ecx = keep_flag (0/1), %edx = 0xC0000000.
-    // Note: original byte 32 is `setg %cl` (0x0F 0x9F 0xC1, 33 bytes total -> `0xB7AE37`).
+    // Outputs: %eax = new_lease_tick, %ecx = keep_flag (0/1), %edx = 0xC0000000, ZF/SF/OF for `setg %cl`.
+    // Stops before `setg %cl` at 0xB7AE34 (30 bytes <= 32-byte host hook_jump/tx limit).
     ".globl dt_chain_host_lease_27700264_asm\n"
     ".def dt_chain_host_lease_27700264_asm; .scl 2; .type 32; .endef\n"
     ".seh_proc dt_chain_host_lease_27700264_asm\n"
@@ -467,6 +467,7 @@ __asm__(
     "  movzbl %cl, %ecx\n"
     "  movl %eax, %eax\n"
     "  movl $0xc0000000, %edx\n"
+    "  testl %ecx, %ecx\n"
     "  jmp *dt_chain_lease_cont(%rip)\n"
     ".seh_endproc\n"
 
@@ -747,10 +748,10 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
     dt_chain_line_pull_accept = reinterpret_cast<void*>(game_va(p.line_pull_accept));
     dt_chain_line_pull_reject = reinterpret_cast<void*>(game_va(p.line_pull_reject));
 
-    static constexpr uint8_t kExpHostLease27700264[33] = {
+    static constexpr uint8_t kExpHostLease27700264[30] = {
         0x85u, 0xD2u, 0xB9u, 0x01u, 0x00u, 0x00u, 0x00u, 0x0Fu, 0x4Eu, 0xD1u, 0x41u,
         0x8Bu, 0x8Cu, 0x24u, 0xE4u, 0x29u, 0x01u, 0x00u, 0x29u, 0xC1u, 0x39u, 0xCAu,
-        0xBAu, 0x00u, 0x00u, 0x00u, 0xC0u, 0x0Fu, 0x4Eu, 0xC2u, 0x0Fu, 0x9Fu, 0xC1u,
+        0xBAu, 0x00u, 0x00u, 0x00u, 0xC0u, 0x0Fu, 0x4Eu, 0xC2u,
     };
     void* cont_unused = nullptr;
     uint32_t rc = api->hook_jump(

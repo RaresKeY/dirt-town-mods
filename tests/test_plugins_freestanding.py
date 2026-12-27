@@ -208,17 +208,17 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             heavy_shaders["heavy_post_apply"].write_bytes(make_stub_dxil(0))
 
             checks = (
-                ("asset-overlay", "asset_overlay.dll", "none", 96 * 1024),
+                ("asset-overlay", "asset_overlay.dll", "none", 128 * 1024),
                 ("baja-buggy", "baja_buggy.dll", "none", 64 * 1024),
                 ("core-optimizations", "core_optimizations.dll", "none", 384 * 1024),
                 ("dlss", "dlss.dll", "motion", 256 * 1024),
-                ("engine-sounds", "engine_sounds.dll", "none", 256 * 1024),
+                ("engine-sounds", "engine_sounds.dll", "none", 288 * 1024),
                 ("flowing-water", "flowing_water.dll", "none", 96 * 1024),
                 ("fsr", "fsr.dll", "motion", 256 * 1024),
                 ("heavy-shaders", "heavy_shaders.dll", "heavy", 192 * 1024),
                 ("ingame-control", "ingame_control.dll", "none", 64 * 1024),
                 ("materials", "materials.dll", "none", 96 * 1024),
-                ("multiplayer-optimizations", "multiplayer_optimizations.dll", "none", 128 * 1024),
+                ("multiplayer-optimizations", "multiplayer_optimizations.dll", "none", 160 * 1024),
                 ("outlines", "outlines.dll", "outlines", 96 * 1024),
                 ("qh400-helicopter", "qh400_heli.dll", "qh400", 320 * 1024),
                 ("resolution-picker", "resolution_picker.dll", "none", 64 * 1024),

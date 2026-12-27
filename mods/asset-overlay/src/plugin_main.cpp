@@ -2399,7 +2399,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         g_game_delete = reinterpret_cast<GameOpDeleteFn>(api->resolve_rva(p.op_delete));
         g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(p.ui_draw_label));
         g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(p.ui_paper_button),
-            g_profile == &kOverlay27700264 || g_profile == &kOverlay27601761 || g_profile == &kOverlay27535554 || g_profile == &kOverlay27489676 || g_profile == &kOverlay27427751 || g_profile == &kOverlay27397682 || g_profile == &kOverlay27366926 || g_profile == &kOverlay27314317 || g_profile == &kOverlay27290801 || g_profile == &kOverlay27267753);
+            g_profile == &kOverlay27700264 || g_profile == &kOverlay27634278 || g_profile == &kOverlay27601761 || g_profile == &kOverlay27535554 || g_profile == &kOverlay27489676 || g_profile == &kOverlay27427751 || g_profile == &kOverlay27397682 || g_profile == &kOverlay27366926 || g_profile == &kOverlay27314317 || g_profile == &kOverlay27290801 || g_profile == &kOverlay27267753);
         g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(p.ui_same_line));
         g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(p.ui_cursor));
         g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(p.ui_set_cursor));

@@ -57,7 +57,7 @@ class VehiclesReleaseQualificationTests(unittest.TestCase):
         self.assertEqual(vf2760["off_world_credits"], 0xFC10)
         self.assertEqual(vf2760["off_shop_on_site"], 0x290)
         for build, prof in self.vf.items():
-            if build not in ("27601761", "27634278"):
+            if build not in ("27601761", "27634278", "27700264"):
                 self.assertEqual(prof["off_shop_on_site"], 0, build)
 
         # Shared Avatar::seat_sync across VF, QH-400, and RIDGE 10 (never Walker::step 0x5EF910)
