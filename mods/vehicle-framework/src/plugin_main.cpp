@@ -1,7 +1,7 @@
 /* Dirt Town Vehicle Framework Mod — Standalone Native Runtime Plugin (vehicle_framework.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590 Builds 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Targets Steam App 5275590 Builds 27700264, 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Zero non-chainable hook_jump sites — 100% composable with multiplayer-optimizations (16p),
  * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
@@ -130,6 +130,7 @@ struct BssStorage {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27700264Sha[] = "e657244cd510d797dbb0f9dce853051fdbb509ecb1f228be1060a4d8a7b14dcc";
 constexpr char kBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
@@ -173,7 +174,7 @@ struct VehicleFrameworkBuildTable {
     uint32_t chain_endpoint_offset_count;
     uint32_t chain_endpoint_offset_sites[4];
     uint32_t chain_validate_target;
-    uint32_t chain_validate_sites[10];
+    uint32_t chain_validate_sites[12];
     uint32_t phys_add_body;
     uint32_t phys_destroy_body;
     uint32_t phys_set_body_xform;
@@ -345,6 +346,55 @@ struct VehicleFrameworkBuildTable {
     uint32_t off_world_grade_ptr;          /* World+ptr -> grade_areas/surfaces/revision/cfg block */
     uint32_t off_world_chains_ptr;         /* World+ptr -> chains vector header */
     uint32_t off_world_credits_ptr;        /* World+ptr -> economy block (+0x70 flag ? +0xA8 : +0x68) */
+    uint32_t off_world_tool_owners_ptr;    /* World+ptr -> scratch/tool_owners block (27700264+) */
+};
+
+constexpr VehicleFrameworkBuildTable kBuild27700264 = {
+    0xBEA9B4u,
+    0xC372D0u, 0xC39170u, true, 0x7E56E0u, 0xABDBB0u, 0x14u,
+    0x922F74u, 0x907090u,
+    0xBFEAC1u, 0xBF69D0u, 0x68u,
+    {0x905A21u, 0x92560Au, 0x968265u, 0x984EC0u}, 0x17515B0u,
+    0x545C58u, 0x542760u,
+    {0xB59CDCu, 0xB6101Au, 0xB67BDFu, 0xB6A302u}, 0x114E3C0u,
+    0x92E4D4u, 0x1240A80u, 0x123AE53u,
+    {0xB739C8u, 0xB73A26u, 0u}, 0xB67640u,
+    0xD222E5u, 0xD0F5F0u,
+    0xD09310u, 3u, {0xD0967Du, 0xD0976Du, 0xD34A14u, 0u},
+    0xD13AD0u, {0xD145FEu, 0xD14616u, 0xD1545Cu, 0xD15909u, 0xD21C1Au, 0xD353C9u, 0xD353E0u, 0xD36BD3u, 0xD3F6E2u, 0xD3F7A2u, 0xD406C6u, 0xD40787u},
+    0x4DE800u, 0x4FB5D0u, 0x4E0510u, 0x4EB500u, 0x4EE9D0u,
+    0x1644720u, 0x1976850u, 0x194CA80u,
+    0x1CFA250u, 0x1CFA180u, 0x1CF9830u,
+    0x1B24D70u, 0x1B24C90u,
+    -0x51440, 0x665C0u,
+    0x120DEA0u, 0x1246060u, 0x171DFC0u, 0x171E090u, 0x171E0B0u, 0x171EBF0u, 0x1718CB0u,
+    0x173FA10u, 0x174C330u, 0x174C7C0u, 0x17AE390u, 0x1244100u, 0x1246040u, 0x120E050u, 0x1718AC0u,
+    0x1714FE0u, 0x1718A50u, 0x1B5AD30u, 0xFA4360u, 0x3F90u,
+    0x2C60u, 0x0u, 0x11B14u, 0x68u,
+    0xEF80u, 0x11750u, 0x11820u, 0x11A4Cu, 0x11A50u, 0x11B18u, 0x7260u, 0x1058u, 0x1140u, 0x1204u,
+    0x1460u, 0x1468u, 0x5E0u, 0xB8u, 0x1C0u, 0x420u,
+    0x4E5100u, 0x610540u,
+    0x10A44ADu, 0xDAFA00u, 0x10A44B5u, 0xCB3010u, 0x10A4DEAu, 0xD8BA40u,
+    0x10A4690u, 0xC5C290u, 0xC5C413u, 0x61A15Du, 0x61B7E5u, 0x618AB0u, 0xC5C463u,
+    -0x50A00, 0x12478B0u, 0x15E85B0u, 0x4EC4A0u,
+    0x1BB8u, 0x121C2u, 0x12288u, 0x48u, 0x30u,
+    0x8B6410u, 0x8B6C00u, 0x113CE50u, 0x1982840u, 0xC9DE90u,
+    0x1B4A7E0u, 0x1B5AD90u, 0x17D8u,
+    0x10A7141u, 0x12AC060u, 0x12A6E90u, 0x12A67F0u, 0x2D08u, 0x123C8u, 0x4E8u, 0x11A60u,
+    0x4E6FB0u, 0x15CECE0u,
+    0x15CF320u, 0x15D0920u, 0x15D2A90u, 0x15D34D0u,
+    0x15D3FA0u, 0x15D4360u, 0x15D7070u, 0x15D75C0u, 0x1628C10u,
+    0xBFC77Fu, 0xBE7AE0u, 0x9068u, 0x90D0u,
+    0xDA38u, 0xD8F8u, 0x111AD50u, 0x1104960u, 0x110F510u, 0x110E930u,
+    0x11C68u,
+    0x1183195u, 0x1174060u, 0x117459Du, 0x1176FD3u, 0x1174CB3u,
+    0x1179738u, 0x120EB80u, 0x118D87Fu, 0x125A8D0u, 0x1183870u, 0x1FE40u,
+    0xC48A90u, 0x008u, 0x100u, 0x400u, 0x42Cu, 0xE33Cu,
+    0xBE26F0u, 0xC00BD7u, 0xC01248u,
+    0x160u, 0x13E8u, 0x9Cu, 0x88u, 0x290u,
+    true, 0x1Cu, 0x178u, 0xE0u,
+    0x300u, 0xE0u, 0x100u, 0x101u, 0x104u, 0x108u, 0x110u, 0x114u, 0x164u, 0x165u, 0x168u, 0x2E4u,
+    0x910u, 0xDF60u, 0xE018u, 0x14A38u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27634278 = {
@@ -392,7 +442,7 @@ constexpr VehicleFrameworkBuildTable kBuild27634278 = {
     0x160u, 0x1488u, 0x9Cu, 0x88u, 0x290u,
     true, 0x1Cu, 0x178u, 0xE0u,
     0x300u, 0xE0u, 0x100u, 0x101u, 0x104u, 0x108u, 0x110u, 0x114u, 0x164u, 0x165u, 0x168u, 0x2E4u,
-    0x950u, 0xDFA0u, 0xE058u,
+    0x950u, 0xDFA0u, 0xE058u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27601761 = {
@@ -440,7 +490,7 @@ constexpr VehicleFrameworkBuildTable kBuild27601761 = {
     0x160u, 0x29D8u, 0x9Cu, 0x88u, 0x290u,
     true, 0x1Cu, 0x178u, 0xE0u,
     0x300u, 0xE0u, 0x100u, 0x101u, 0x104u, 0x108u, 0x110u, 0x114u, 0x164u, 0x165u, 0x168u, 0x2E4u,
-    0u, 0u, 0u,
+    0u, 0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27489676 = {
@@ -488,7 +538,7 @@ constexpr VehicleFrameworkBuildTable kBuild27489676 = {
     0x158u, 0x3238u, 0x9Cu, 0x88u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
-    0u, 0u, 0u,
+    0u, 0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27427751 = {
@@ -536,7 +586,7 @@ constexpr VehicleFrameworkBuildTable kBuild27427751 = {
     0x158u, 0x3218u, 0x9Cu, 0x88u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
-    0u, 0u, 0u,
+    0u, 0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27397682 = {
@@ -584,7 +634,7 @@ constexpr VehicleFrameworkBuildTable kBuild27397682 = {
     0x158u, 0x3218u, 0x9Cu, 0x88u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
-    0u, 0u, 0u,
+    0u, 0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27366926 = {
@@ -632,7 +682,7 @@ constexpr VehicleFrameworkBuildTable kBuild27366926 = {
     0x148u, 0x31D8u, 0xB4u, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
-    0u, 0u, 0u,
+    0u, 0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27314317 = {
@@ -680,7 +730,7 @@ constexpr VehicleFrameworkBuildTable kBuild27314317 = {
     0x128u, 0x31D8u, 0xB4u, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
-    0u, 0u, 0u,
+    0u, 0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27290801 = {
@@ -728,7 +778,7 @@ constexpr VehicleFrameworkBuildTable kBuild27290801 = {
     0x120u, 0x31D8u, 0x9Cu, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
-    0u, 0u, 0u,
+    0u, 0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27267753 = {
@@ -776,7 +826,7 @@ constexpr VehicleFrameworkBuildTable kBuild27267753 = {
     0x118u, 0x31B8u, 0x9Cu, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
-    0u, 0u, 0u,
+    0u, 0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27184849 = {
@@ -824,7 +874,7 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0x118u, 0x3090u, 0x9Cu, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
-    0u, 0u, 0u,
+    0u, 0u, 0u, 0u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27140130 = {
@@ -872,11 +922,12 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0x118u, 0x3090u, 0x9Cu, 0x80u, 0u,
     false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
-    0u, 0u, 0u,
+    0u, 0u, 0u, 0u,
 };
 
 const VehicleFrameworkBuildTable* select_vehicle_build(const char* exe_sha256) {
     if (!exe_sha256) return nullptr;
+    if (dt_vf::cstr_eq(exe_sha256, kBuild27700264Sha)) return &kBuild27700264;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27634278Sha)) return &kBuild27634278;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27601761Sha)) return &kBuild27601761;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27489676Sha)) return &kBuild27489676;
@@ -906,7 +957,7 @@ static_assert([] {
         return terrain_chunk_protected(build, metadata, 2u, 31u, 32u) == left_protected
             && terrain_chunk_protected(build, metadata, 2u, 32u, 32u) != left_protected;
     };
-    return check(kBuild27634278, true) && check(kBuild27601761, true) && check(kBuild27489676, true) && check(kBuild27427751, true) && check(kBuild27397682, true) && check(kBuild27366926, true)
+    return check(kBuild27700264, true) && check(kBuild27634278, true) && check(kBuild27601761, true) && check(kBuild27489676, true) && check(kBuild27427751, true) && check(kBuild27397682, true) && check(kBuild27366926, true)
         && check(kBuild27314317, true) && check(kBuild27290801, true) && check(kBuild27267753, true)
         && check(kBuild27184849, false) && check(kBuild27140130, false);
 }());
@@ -1154,7 +1205,7 @@ void* g_orig_shop_end_child = nullptr;
 void* g_orig_net_recv[3]{};
 void* g_orig_chain_gather = nullptr;
 void* g_orig_chain_endpoint_offset[4]{};
-void* g_orig_chain_validate[10]{};
+void* g_orig_chain_validate[12]{};
 void* g_orig_avatar_draw_prep = nullptr;
 void* g_orig_avatar_tool_draw_prep = nullptr;
 void* g_orig_avatar_pose_prep = nullptr;
@@ -3414,19 +3465,25 @@ void WIN_ABI hook_grain_set_tools(void* gs, DtRawVec<dt_vf::DtGrainTool>* tools_
             memcpy(g_grain_tools_scratch, t_raw, static_cast<size_t>(stock_n) * sizeof(dt_vf::DtGrainTool));
         }
         if (raw_n > max_stock && g_build->off_world_tool_owners != 0u) {
-            auto* o_base = static_cast<uint8_t*>(world) + g_build->off_world_tool_owners;
-            const uint32_t o_stride = g_build->tool_owner_stride ? g_build->tool_owner_stride : 0x18u;
-            const uint8_t* o_raw = nullptr;
-            size_t own_n = 0u;
-            if (resolve_raw_vec_bytes(
-                    *reinterpret_cast<const uintptr_t*>(o_base),
-                    *reinterpret_cast<const uintptr_t*>(o_base + 8u),
-                    o_stride, 65536u, size_abi, o_raw, own_n)
-                && o_raw && own_n > max_stock) {
-                const uintptr_t new_second = size_abi
-                    ? static_cast<uintptr_t>(max_stock)
-                    : (reinterpret_cast<uintptr_t>(o_raw) + static_cast<size_t>(max_stock) * o_stride);
-                *reinterpret_cast<uintptr_t*>(o_base + 8u) = new_second;
+            auto* o_parent = static_cast<uint8_t*>(world);
+            if (g_build->off_world_tool_owners_ptr != 0u) {
+                o_parent = *reinterpret_cast<uint8_t* const*>(o_parent + g_build->off_world_tool_owners_ptr);
+            }
+            if (o_parent) {
+                auto* o_base = o_parent + g_build->off_world_tool_owners;
+                const uint32_t o_stride = g_build->tool_owner_stride ? g_build->tool_owner_stride : 0x18u;
+                const uint8_t* o_raw = nullptr;
+                size_t own_n = 0u;
+                if (resolve_raw_vec_bytes(
+                        *reinterpret_cast<const uintptr_t*>(o_base),
+                        *reinterpret_cast<const uintptr_t*>(o_base + 8u),
+                        o_stride, 65536u, size_abi, o_raw, own_n)
+                    && o_raw && own_n > max_stock) {
+                    const uintptr_t new_second = size_abi
+                        ? static_cast<uintptr_t>(max_stock)
+                        : (reinterpret_cast<uintptr_t>(o_raw) + static_cast<size_t>(max_stock) * o_stride);
+                    *reinterpret_cast<uintptr_t*>(o_base + 8u) = new_second;
+                }
             }
         }
     }
@@ -8493,7 +8550,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
     g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27634278 || g_build == &kBuild27601761 || g_build == &kBuild27489676 || g_build == &kBuild27427751 ||
+        g_build == &kBuild27700264 || g_build == &kBuild27634278 || g_build == &kBuild27601761 || g_build == &kBuild27489676 || g_build == &kBuild27427751 ||
         g_build == &kBuild27397682 || g_build == &kBuild27366926 || g_build == &kBuild27314317 ||
         g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(g_build->ui_same_line));
@@ -8622,7 +8679,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         if (rc != DT_MOD_OK) return rc;
     }
 
-    void* val_hooks[10] = {
+    void* val_hooks[12] = {
         reinterpret_cast<void*>(&hook_chain_validate<0>),
         reinterpret_cast<void*>(&hook_chain_validate<1>),
         reinterpret_cast<void*>(&hook_chain_validate<2>),
@@ -8633,8 +8690,10 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         reinterpret_cast<void*>(&hook_chain_validate<7>),
         reinterpret_cast<void*>(&hook_chain_validate<8>),
         reinterpret_cast<void*>(&hook_chain_validate<9>),
+        reinterpret_cast<void*>(&hook_chain_validate<10>),
+        reinterpret_cast<void*>(&hook_chain_validate<11>),
     };
-    for (size_t i = 0; i < 10u; ++i) {
+    for (size_t i = 0; i < 12u; ++i) {
         if (g_build->chain_validate_sites[i] != 0u) {
             rc = api->hook_call(g_build->chain_validate_sites[i], g_build->chain_validate_target,
                                 val_hooks[i], &g_orig_chain_validate[i]);
