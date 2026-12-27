@@ -1,7 +1,7 @@
 /* Dirt Town Heavy Shaders & Materials — Standalone Runtime Plugin (heavy_shaders.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 38).
- * Supports Steam App 5275590 Builds 27601761, 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27634278, 27601761, 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Pass A: On-the-fly CPU geometry analyzer hooked at UploadMeshToGPU (VB + IB) baking
@@ -116,6 +116,7 @@ using namespace dt_heavy;
 #endif
 
 constexpr char kTag[] = "heavy-shaders";
+constexpr char kBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27535554Sha[] = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
@@ -442,6 +443,18 @@ struct HeavyBuildTable {
     uint32_t ui_selectable;
     uint32_t ui_default_focus;
     uint32_t renderer_look_delta;
+};
+
+constexpr HeavyBuildTable kBuild27634278 = {
+    0xC24860u, 0x893A0, 0x1D2B80u, 0x68u,
+    0xB2E100u, 0x28u, 0x93Cu,
+    0xC52619u, 0xC52646u, 0x1376520u,
+    0x1378427u, 0x137855Du, 0x1377AD0u,
+    0xC676B8u, 0xC4FCB0u,
+    {0x92A11Eu, 0x95BB86u, 0x9A760Eu, 0x9BFDC0u}, 0x182BD70u,
+    0x1369100u, 0x17F8850u, 0x17F8870u, 0x17F93B0u, 0x12E5540u,
+    0x17F8AF0u, 0x188A3E0u, 0x188AA40u, 0x18998D0u, 0x17F9D20u,
+    0x8u,
 };
 
 constexpr HeavyBuildTable kBuild27601761 = {
@@ -3132,7 +3145,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const HeavyBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27601761Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27634278Sha)) {
+        tbl = &kBuild27634278;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27601761Sha)) {
         tbl = &kBuild27601761;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27535554Sha)) {
         tbl = &kBuild27535554;

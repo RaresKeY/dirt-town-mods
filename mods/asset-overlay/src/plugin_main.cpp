@@ -2,7 +2,7 @@
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
  *
  * Clean-room freestanding Win64 C++20 DLL (kernel32.dll-only imports, dt_mod_init-only export):
- *   - Known builds (27601761, 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130): hooks Dirt Town's 6 central data.pack reader/query
+ *   - Known builds (27634278, 27601761, 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130): hooks Dirt Town's 6 central data.pack reader/query
  *     call sites (readEntry, findEntry x2, isDir x2, listDir) with full in-memory loose-file
  *     overrides, ordered overlay roots (dt_overlays/order.toml), full-.toml key-level merging
  *     (including multiline arrays/strings, subtables, and explicit deletions), in-memory
@@ -184,6 +184,7 @@ struct AssetOverlayProfile {
     bool vec_size_abi;
 };
 
+constexpr char kBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27535554Sha[] = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
@@ -192,6 +193,17 @@ constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be7
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
 constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
+
+constexpr AssetOverlayProfile kOverlay27634278 = {
+    0x1358DF9u, 0x1354770u,
+    0x1355F56u, 0x135610Eu, 0x1354290u,
+    0x1355DB6u, 0x135620Bu, 0x13543B0u,
+    0x1357BBAu, 0x1356290u,
+    0x1C974D0u, 0x1C97470u,
+    0x12E5540u, 0x13202F0u, 0x17F8780u,
+    0x17F8850u, 0x17F8870u, 0x17F3470u,
+    true,
+};
 
 constexpr AssetOverlayProfile kOverlay27601761 = {
     0x1336DB9u, 0x1332730u,
@@ -2300,13 +2312,15 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_api = api;
 
     const bool has_sha = api->exe_sha256 && *api->exe_sha256;
-    if (has_sha && str_eq(api->exe_sha256, kBuild27601761Sha))
+    if (has_sha && str_eq(api->exe_sha256, kBuild27634278Sha))
+        g_profile = &kOverlay27634278;
+    else if (has_sha && str_eq(api->exe_sha256, kBuild27601761Sha))
         g_profile = &kOverlay27601761;
     else if (has_sha && str_eq(api->exe_sha256, kBuild27535554Sha))
         g_profile = &kOverlay27535554;
     else if (has_sha && str_eq(api->exe_sha256, kBuild27489676Sha))
         g_profile = &kOverlay27489676;
-    else if (str_eq(api->build_id, "27601761") || str_eq(api->build_id, "27535554") || str_eq(api->build_id, "27489676"))
+    else if (str_eq(api->build_id, "27634278") || str_eq(api->build_id, "27601761") || str_eq(api->build_id, "27535554") || str_eq(api->build_id, "27489676"))
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     else if (has_sha && str_eq(api->exe_sha256, kBuild27427751Sha))
         g_profile = &kOverlay27427751;

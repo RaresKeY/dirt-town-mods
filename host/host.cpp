@@ -196,12 +196,15 @@ constexpr const char* kVersionNames[17] = {
     "VerQueryValueW",
 };
 
+constexpr uint32_t kGraphicsTailCall27634278Rva = 0x12E2287u;
 constexpr uint32_t kGraphicsTailCall27601761Rva = 0x12C0247u;
 constexpr uint32_t kGraphicsTailCall27535554Rva = 0x13391A7u;
 constexpr uint32_t kGraphicsTailCall27489676Rva = 0x1398007u;
+constexpr uint32_t kGraphicsTailTarget27634278Rva = 0x1321A10u;
 constexpr uint32_t kGraphicsTailTarget27601761Rva = 0x12FF9D0u;
 constexpr uint32_t kGraphicsTailTarget27535554Rva = 0x137C210u;
 constexpr uint32_t kGraphicsTailTarget27489676Rva = 0x13DCA50u;
+constexpr uint32_t kGraphicsRowHeightOff27634278 = 0x188u;
 constexpr uint32_t kGraphicsRowHeightOff27601761 = 0x188u;
 constexpr uint32_t kGraphicsRowHeightOff27535554 = 0x188u;
 constexpr uint32_t kGraphicsRowHeightOff27489676 = 0xBCu;
@@ -276,6 +279,21 @@ struct ModSettingsBuildTable {
     uint32_t add_text;
     uint32_t calc_text_size;
     uint32_t dummy;
+};
+
+constexpr ModSettingsBuildTable kModSettings27634278 = {
+    0x182BD70u,
+    {0x92A11Eu, 0x95BB86u, 0x9A760Eu, 0x9BFDC0u},
+    0x1286299u, 0x17F8780u,
+    0x1260199u, 0x131F220u,
+    0x220F8F0u,
+    0x17F8850u, 0x17F8870u, 0x17F93B0u, 0x17F3470u,
+    0x12E5540u, 0x13202F0u,
+    0x12E09C0u, 0x181A1D0u, 0x1826AF0u,
+    0x131E340u, 0x131F200u, 0x12E56F0u, 0x1320D50u,
+    0x17F3280u,
+    0x1898FE0u, 0x17EF7A0u, 0x17F3410u, 0x18528A0u,
+    0x1852790u, 0x18680C0u, 0x17EFD40u, 0x1888B50u,
 };
 
 constexpr ModSettingsBuildTable kModSettings27601761 = {
@@ -1765,7 +1783,12 @@ uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
         uint32_t row_off = 0;
         bool indirect = false;
         bool use_rbx = false;
-        if (cstr_eq(g_build_id, "27601761")) {
+        if (cstr_eq(g_build_id, "27634278")) {
+            call_rva = kGraphicsTailCall27634278Rva;
+            target_rva = kGraphicsTailTarget27634278Rva;
+            row_off = kGraphicsRowHeightOff27634278;
+            indirect = true;
+        } else if (cstr_eq(g_build_id, "27601761")) {
             call_rva = kGraphicsTailCall27601761Rva;
             target_rva = kGraphicsTailTarget27601761Rva;
             row_off = kGraphicsRowHeightOff27601761;
@@ -1828,7 +1851,7 @@ uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
             host_log(DT_LOG_WARN, "host", "Unsupported build for register_graphics_row (signature scan did not uniquely match)");
             return DT_MOD_ERR_UNSUPPORTED_BUILD;
         }
-        if (cstr_eq(g_build_id, "27601761") || cstr_eq(g_build_id, "27535554") || cstr_eq(g_build_id, "27489676") || cstr_eq(g_build_id, "27427751") || cstr_eq(g_build_id, "27397682") || cstr_eq(g_build_id, "27366926")) {
+        if (cstr_eq(g_build_id, "27634278") || cstr_eq(g_build_id, "27601761") || cstr_eq(g_build_id, "27535554") || cstr_eq(g_build_id, "27489676") || cstr_eq(g_build_id, "27427751") || cstr_eq(g_build_id, "27397682") || cstr_eq(g_build_id, "27366926")) {
             const auto* base = reinterpret_cast<const uint8_t*>(g_exe_base);
             if (!detect_graphics_settings_reg(base + call_rva - 3u, use_rbx) || !use_rbx)
                 return DT_MOD_ERR_BYTES_MISMATCH;
@@ -2194,6 +2217,7 @@ void mod_settings_render_hook() {
 }
 
 const ModSettingsBuildTable* ui_profile(const char* id) {
+    if (cstr_eq(id, "27634278")) return &kModSettings27634278;
     if (cstr_eq(id, "27601761")) return &kModSettings27601761;
     if (cstr_eq(id, "27535554")) return &kModSettings27535554;
     if (cstr_eq(id, "27489676")) return &kModSettings27489676;
@@ -2242,7 +2266,7 @@ uint32_t ensure_host_ui_hooks_installed() {
     ui.font_size = reinterpret_cast<decltype(ui.font_size)>(resolve_rva(tbl->font_size));
     ui.draw_label = reinterpret_cast<decltype(ui.draw_label)>(resolve_rva(tbl->draw_label));
     ui.paper_button = DtPaperButton::resolve(resolve_rva(tbl->paper_button),
-        tbl == &kModSettings27601761 || tbl == &kModSettings27535554 || tbl == &kModSettings27489676 || tbl == &kModSettings27427751 || tbl == &kModSettings27397682 || tbl == &kModSettings27366926 || tbl == &kModSettings27314317 || tbl == &kModSettings27290801 || tbl == &kModSettings27267753);
+        tbl == &kModSettings27634278 || tbl == &kModSettings27601761 || tbl == &kModSettings27535554 || tbl == &kModSettings27489676 || tbl == &kModSettings27427751 || tbl == &kModSettings27397682 || tbl == &kModSettings27366926 || tbl == &kModSettings27314317 || tbl == &kModSettings27290801 || tbl == &kModSettings27267753);
     ui.modal_setup = reinterpret_cast<decltype(ui.modal_setup)>(resolve_rva(tbl->modal_setup));
     ui.begin_window = reinterpret_cast<decltype(ui.begin_window)>(resolve_rva(tbl->begin_window));
     ui.end_window = reinterpret_cast<decltype(ui.end_window)>(resolve_rva(tbl->end_window));

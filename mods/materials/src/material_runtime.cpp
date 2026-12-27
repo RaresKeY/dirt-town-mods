@@ -186,6 +186,7 @@ struct SdlGpuTextureSamplerBinding {
 };
 static_assert(sizeof(SdlGpuTextureSamplerBinding) == 16);
 
+constexpr char kBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
 constexpr char kBuild27535554Sha[] = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
@@ -225,6 +226,18 @@ struct MaterialBuildTable {
     uint32_t imgui_render_target;
     uint32_t renderer_gpu_ctx_off;
     uint32_t renderer_look_delta;
+};
+
+constexpr MaterialBuildTable kBuild27634278 = {
+    0xC24860u, 0x893A0, 0x1D2B80u,
+    0xB2E100u, 0x28u, 0x93Cu,
+    0x7E7BE0u, 0x1369100u, 0x17F8850u, 0x17F8870u, 0x17F93B0u, 0x12E5540u,
+    0x17F8AF0u, 0x188A3E0u, 0x188AA40u, 0x18998D0u, 0x17F9D20u,
+    0x1378427u, 0x137855Du, 0x1377AD0u,
+    0xC676B8u, 0xC4FCB0u,
+    {0x92A11Eu, 0x95BB86u, 0x9A760Eu, 0x9BFDC0u}, 0x182BD70u,
+    0xB90u,
+    0x8u,
 };
 
 constexpr MaterialBuildTable kBuild27601761 = {
@@ -2049,7 +2062,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         || api->struct_size < offsetof(DtHostApi, register_graphics_row) + sizeof(api->register_graphics_row))
         return DT_MOD_ERR_INVALID_ARG;
     const MaterialBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27601761Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27634278Sha)) {
+        tbl = &kBuild27634278;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27601761Sha)) {
         tbl = &kBuild27601761;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27535554Sha)) {
         tbl = &kBuild27535554;
