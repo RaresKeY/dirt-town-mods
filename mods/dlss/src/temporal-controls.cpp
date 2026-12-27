@@ -28,6 +28,7 @@ extern uint32_t dt_off_settings_render_scale;
 extern void* dt_ptr_dt_stock_toml_find;
 extern void* dt_ptr_dt_stock_toml_bool;
 extern void* dt_ptr_dt_stock_toml_integer;
+extern void* dt_ptr_dt_stock_save_machine_settings;
 GAME_ABI const void* dt_stock_toml_find(const void* table, const TomlKey* key);
 GAME_ABI bool dt_stock_toml_bool(const void* value, const bool* fallback);
 GAME_ABI uint64_t dt_stock_toml_integer(const void* value);
@@ -78,7 +79,7 @@ const char* preset_label(const TemporalPreset& preset) {
 }
 
 void persist_settings_now() {
-    if (void* settings = dt_stock_get_settings())
+    if (void* settings = dt_stock_get_settings(); settings && dt_ptr_dt_stock_save_machine_settings)
         dt_stock_save_machine_settings(settings);
 }
 

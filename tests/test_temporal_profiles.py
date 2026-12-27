@@ -38,10 +38,10 @@ class TemporalProfiles(unittest.TestCase):
                     suffix, _, _, _, tick, begin, end, *_ = line.split(maxsplit=1)[1].split(", ")
                     tow[suffix.removeprefix("_") or "27140130"] = tuple(int(v, 0) for v in (tick, begin, end))
             # Builds 27601761+ use standalone {data, size, cap} tow-range stubs.
-            for vec_build in ("27601761", "27634278"):
+            for vec_build in ("27601761", "27634278", "27700264"):
                 m_vec = re.search(
-                    rf"dt_begin_tow_range_{vec_build}:.*?movl (0x[0-9a-fA-F]+)\(%rbp\), %ecx.*?"
-                    r"movq (0x[0-9a-fA-F]+)\(%rbp\), %rcx",
+                    rf"dt_begin_tow_range_{vec_build}:.*?movl (0x[0-9a-fA-F]+)\(%(?:rbp|r14)\), %ecx.*?"
+                    r"movq (0x[0-9a-fA-F]+)\(%(?:rbp|r14)\), %rcx",
                     rigid_text,
                     re.S,
                 )

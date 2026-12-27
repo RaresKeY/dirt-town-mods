@@ -336,3 +336,78 @@ dt_end_tow_range_27634278:
     popq %r10
     addq $1, 0x90(%rsp)
     jmp dt_tow_end_continue
+
+/* Build 27700264: World vectors use {data, count, cap} and tow vector lives behind World+0xDF60.
+ * tow_begin hooks `imul rdx, r13, 0x420` (7B) at 0xD18A08, uses live RBX ([rsp+0xa8]),
+ * R13 (loop index), and R14 (World*), leaves rdx = r13*0x420, and continues at `add rdx, [rbx]` (0xD18A0F).
+ * tow_end hooks `add r13, 1; cmp r13, rax` (7B) at 0xD190D9, preserves rax (tow count) and r8..r11,
+ * converts draw count deltas to byte offsets (* 0x120), resets the sentinel to avoid double-recording
+ * when the `rsi <= 1` shortcut jumps directly to 0xD190D9, and restores CF before `jb 0xD18A00`. */
+.globl dt_begin_tow_range_27700264, dt_end_tow_range_27700264
+dt_begin_tow_range_27700264:
+    imulq $0x420, %r13, %rdx
+    pushq %r10
+    pushq %r11
+    pushq %rcx
+    movq (%rbx), %r11
+    addq %rdx, %r11
+    leaq dt_tow_ranges(%rip), %r10
+    testq %r13, %r13
+    jne .Ltow_start_27700264
+    movq %r14, (%r10)
+    movl $0, 24(%r10)
+    movl 0x129e4(%r14), %ecx
+    movl %ecx, 28(%r10)
+.Ltow_start_27700264:
+    movq 0x124a8(%r14), %rcx
+    movq %rcx, 8(%r10)
+    movl 0xd0(%r11), %ecx
+    movl %ecx, 16(%r10)
+    movl %r13d, %ecx
+    shll $8, %ecx
+    movb (%r11), %cl
+    cmpb $2, (%r11)
+    jne .Ltow_store_source_27700264
+    cmpb $4, 8(%r11)
+    jne .Ltow_store_source_27700264
+    orl $0x80000000, %ecx
+.Ltow_store_source_27700264:
+    movl %ecx, 20(%r10)
+    popq %rcx
+    popq %r11
+    popq %r10
+    jmp dt_tow_begin_continue
+
+dt_end_tow_range_27700264:
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    leaq dt_tow_ranges(%rip), %r10
+    movl 24(%r10), %r11d
+    cmpl $64, %r11d
+    jae .Ltow_continue_27700264
+    movq 0x124a8(%r14), %r8
+    movq 8(%r10), %r9
+    cmpq %r9, %r8
+    jbe .Ltow_continue_27700264
+    leaq (%r11,%r11,2), %r11
+    leaq 32(%r10,%r11,8), %r11
+    leaq (%r9,%r9,8), %r9
+    shlq $5, %r9
+    leaq (%r8,%r8,8), %r8
+    shlq $5, %r8
+    movq %r9, 0(%r11)
+    movq %r8, 8(%r11)
+    movq 16(%r10), %r8
+    movq %r8, 16(%r11)
+    incl 24(%r10)
+.Ltow_continue_27700264:
+    movq $-1, 8(%r10)
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    addq $1, %r13
+    cmpq %rax, %r13
+    jmp dt_tow_end_continue

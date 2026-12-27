@@ -1,8 +1,8 @@
 .text
 .globl dt_temporal_graphics_hook, dt_temporal_read_settings_hook, dt_temporal_write_settings_hook
 .globl dt_temporal_graphics_hook_27184849, dt_temporal_read_settings_hook_27184849, dt_temporal_write_settings_hook_27184849
-.globl dt_temporal_graphics_hook_27267753, dt_temporal_graphics_hook_27601761
-.globl dt_temporal_read_settings_hook_27601761, dt_temporal_write_settings_hook_27601761
+.globl dt_temporal_graphics_hook_27267753, dt_temporal_graphics_hook_27601761, dt_temporal_graphics_hook_27700264
+.globl dt_temporal_read_settings_hook_27601761, dt_temporal_write_settings_hook_27601761, dt_temporal_write_settings_hook_27700264
 
 dt_temporal_graphics_hook:
 .seh_proc dt_temporal_graphics_hook
@@ -51,6 +51,19 @@ dt_temporal_graphics_hook_27601761:
     .seh_endprologue
     leaq 0x2c(%rbx), %rcx
     vmovss 0xec(%rsp), %xmm1
+    call dt_temporal_graphics
+    addq $0x20, %rsp
+    jmp dt_temporal_graphics_continue
+.seh_endproc
+
+dt_temporal_graphics_hook_27700264:
+.seh_proc dt_temporal_graphics_hook_27700264
+    /* Build 27700264: RBX points to settings (+0x2C = render_scale), 0xD4(%rsp) -> 0xF4(%rsp) = row_height. */
+    subq $0x20, %rsp
+    .seh_stackalloc 32
+    .seh_endprologue
+    leaq 0x2c(%rbx), %rcx
+    vmovss 0xf4(%rsp), %xmm1
     call dt_temporal_graphics
     addq $0x20, %rsp
     jmp dt_temporal_graphics_continue
@@ -116,4 +129,9 @@ dt_temporal_read_settings_hook_27601761:
 dt_temporal_write_settings_hook_27601761:
     /* Build 27601761: stock machine-settings writer keeps open FILE* in RDI. */
     movq %rdi, %rdx
+    jmp dt_temporal_write_settings
+
+dt_temporal_write_settings_hook_27700264:
+    /* Build 27700264: inlined machine-settings writer keeps open FILE* in RSI. */
+    movq %rsi, %rdx
     jmp dt_temporal_write_settings
