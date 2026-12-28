@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.7.7`
+- **Version**: `0.7.8`
 - Staging 5 [27700264](../loader/stock-files-27700264.sha256) uses game commit `d92831bb5c11`. Full verification checks 139 files. The runtime and all 20 audited native plugins have build-specific profiles (using the `{data, size, cap}` engine vector ABI, heap-pointer indirections for `World+0x910` grade, `World+0xDF58` hold pairs, `World+0xDF60` chains, `World+0xE018` credits, and `World+0x14A38` tool scratch/floor heights, cloned `read_entry` wrapper coverage in Asset Overlay, 12 `chain_validate` sites, flat `Ground+0x138` edit map, and inlined `save_machine_settings` in upscalers) and standard Win64 PE metadata.
 - Staging 4 [27634278](../loader/stock-files-27634278.sha256) uses game commit `778e4f870e24`. Full verification checks 139 files. The runtime and all 20 audited native plugins have build-specific profiles (using the `{data, size, cap}` engine vector ABI and heap-pointer indirections for `World+0x950` grade, `World+0xDF98` hold pairs, `World+0xDFA0` chains, and `World+0xE058` credits where applicable) and standard Win64 PE metadata.
 - Staging 4 [27601761](../loader/stock-files-27601761.sha256) uses game commit `c0b48cb517ec`. Full verification checks 139 files. The runtime and all 20 audited native plugins have build-specific profiles (using the `{data, size, cap}` engine vector ABI where applicable) and standard Win64 PE metadata.
@@ -225,6 +225,7 @@ releases.
     `last_backup_suffixes` high-water mark in `manifest.json`, so pruned lower
     suffixes are never reused.
   - Apply, Uninstall, and `inspect_game()` retain the receipt-owned profile when multiple Steam profiles exist (while rejecting linked or reparse-point profile directories before resolving them). Reapply keeps player-modified and added map files in place while updating untouched package files. Uninstall validates preconditions and preserves edited managed map files before mutating live saves during **Swap to Vanilla Saves** or recording pending foreign DLL recovery; a failed preservation copy aborts removal and leaves the receipt available for retry.
+  - Apply, Uninstall and interrupted Apply recovery check each supplied profile directory before path resolution. A missing or linked selection or a stale deployment profile stops the operation before writes. A vanilla swap with no explicit or recorded profile requires exactly one discovered Steam account. Refused-save notices never read files through a linked backup directory.
   - Restore protects the chosen snapshot during creation and pruning of the pre-restore backup. It checks available file counts for the selected categories before copying into the live profile.
   - Before removing a managed custom map from `<profile>/sites/<map>/`,
     Apply and Uninstall stage player edits under `<profile>/dt_save_backups/`.

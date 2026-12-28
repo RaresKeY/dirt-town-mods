@@ -255,6 +255,72 @@ class SaveMigrationReleaseTests(unittest.TestCase):
         self.assertFalse(any("settings.vehicle_framework.toml" in n for n in names))
         self._assert_stock_unchanged()
 
+    def test_apply_and_uninstall_reject_linked_profiles_before_resolving(self) -> None:
+        native = self._make_native_mod("core-opt")
+        _seed_profile(self.steam_p1, tag="unselected")
+        linked = self.root / "linked-profile"
+        linked.symlink_to(self.steam_p1, target_is_directory=True)
+        before = _snapshot_tree(self.profiles_root)
+        game = _snapshot_tree(self.game)
+        with self.assertRaisesRegex(ValueError, "profile"):
+            core.deploy_to_steam(self.game, [native], self.kit, self.data, self.kit, profile_dir=linked)
+        self.assertEqual(_snapshot_tree(self.game), game)
+        with self.assertRaisesRegex(ValueError, "profile"):
+            core.uninstall_from_steam(self.game, self.data, profile_dir=linked)
+        self.assertEqual(_snapshot_tree(self.profiles_root), before)
+
+    def test_missing_explicit_uninstall_profile_cannot_restore_the_recorded_account(self) -> None:
+        native = self._make_native_mod("core-opt")
+        _seed_profile(self.steam_p2, tag="baseline")
+        core.deploy_to_steam(self.game, [native], self.kit, self.data, self.kit, profile_dir=self.steam_p2)
+        _seed_profile(self.steam_p2, tag="current", stamp=_MODDED_STAMP)
+        game = _snapshot_tree(self.game)
+        before = _snapshot_tree(self.profiles_root)
+        with self.assertRaisesRegex(ValueError, "profile"):
+            core.uninstall_from_steam(
+                self.game, self.data, profile_dir=self.root / "missing", restore_vanilla_saves=True,
+            )
+        self.assertEqual(_snapshot_tree(self.profiles_root), before)
+        self.assertEqual(_snapshot_tree(self.game), game)
+
+    def test_stale_deployment_profile_does_not_redirect_to_discovered_account(self) -> None:
+        native = self._make_native_mod("core-opt")
+        _seed_profile(self.steam_p1, tag="other")
+        _seed_profile(self.steam_p2, tag="deployed")
+        core.deploy_to_steam(self.game, [native], self.kit, self.data, self.kit, profile_dir=self.steam_p2)
+        self.steam_p2.rename(self.root / "moved")
+        game = _snapshot_tree(self.game)
+        before = _snapshot_tree(self.steam_p1)
+        with patch.object(core.steam, "discover_profile_dirs", return_value=[self.steam_p1]):
+            with self.assertRaisesRegex(ValueError, "profile"):
+                core.deploy_to_steam(self.game, [native], self.kit, self.data, self.kit)
+            with self.assertRaisesRegex(ValueError, "profile"):
+                core.uninstall_from_steam(self.game, self.data)
+        self.assertEqual(_snapshot_tree(self.game), game)
+        self.assertEqual(_snapshot_tree(self.steam_p1), before)
+
+    def test_vanilla_restore_requires_an_unambiguous_account(self) -> None:
+        _seed_profile(self.steam_p1, tag="baseline")
+        saves.ensure_vanilla_baseline_backup(self.steam_p1)
+        _seed_profile(self.steam_p1, tag="current", stamp=_MODDED_STAMP)
+        before = _snapshot_tree(self.profiles_root)
+        for discovered in ([], [self.steam_p1, self.steam_p2]):
+            with self.subTest(count=len(discovered)), patch.object(
+                core.steam, "discover_profile_dirs", return_value=discovered,
+            ):
+                with self.assertRaisesRegex(ValueError, "profile"):
+                    core.uninstall_from_steam(self.game, self.data, restore_vanilla_saves=True)
+                self.assertEqual(_snapshot_tree(self.profiles_root), before)
+
+    def test_refused_save_does_not_follow_linked_backup_directory(self) -> None:
+        name = "flower-20261228-010203.save"
+        foreign = self.root / "unrelated"
+        _write(foreign, name, _save_bytes(_VANILLA_STAMP, b"other account"))
+        (self.steam_p1 / "backup").symlink_to(foreign, target_is_directory=True)
+        _write(self.steam_p1, "log/run.1.log", f"save: refused set flower.save aside as {name}".encode())
+        notice, = saves.discover_refused_saves(self.steam_p1)
+        self.assertIsNone(notice.backup_path)
+
     def test_controls_and_mod_settings_survive_apply_upgrade_rollback_and_full_restore(self) -> None:
         seed = _seed_profile(self.steam_p1, tag="controls")
         mod_v1 = self._make_native_mod(

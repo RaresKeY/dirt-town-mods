@@ -722,6 +722,7 @@ def discover_refused_saves(profile_dir: Path) -> list[RefusedSaveNotice]:
 
     backup_dir = profile_dir / "backup"
     saves_dir = profile_dir / "saves"
+    has_backup_dir = _is_plain_directory(backup_dir)
     notices: list[RefusedSaveNotice] = []
     seen_keys: set[tuple[str | None, str | None]] = set()
     for line in text.splitlines():
@@ -740,7 +741,7 @@ def discover_refused_saves(profile_dir: Path) -> list[RefusedSaveNotice]:
                 backup_name = Path(raw_dst.strip('"\'').replace("\\", "/")).name
                 cand = backup_dir / backup_name
                 try:
-                    cinfo = cand.lstat()
+                    cinfo = cand.lstat() if has_backup_dir else None
                 except OSError:
                     cinfo = None
                 if cinfo is not None and stat.S_ISREG(cinfo.st_mode) and not _is_link(cinfo):

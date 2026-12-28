@@ -1,4 +1,4 @@
-"""Core operations for the Dirt Town Native Mod Loader (v0.7.7 desktop and CLI loader).
+"""Core operations for the Dirt Town Native Mod Loader (v0.7.8 desktop and CLI loader).
 
 Manages the version.dll runtime plugin host and multiple simultaneous standalone
 plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on disk.
@@ -91,7 +91,7 @@ from verify import (
 )
 
 
-LOADER_VERSION = "0.7.7"
+LOADER_VERSION = "0.7.8"
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
 FOREIGN_RESTORE_FILENAME = ".dt-foreign-proxy-restore.json"
@@ -7322,7 +7322,10 @@ def _check_no_pending_apply(data_dir: Path, game_dir: Path) -> None:
 
 
 def _resolve_deployment_profile(game: Path, supplied: Path, *, explicit: bool) -> Path:
-    candidate = expand_windows_short_path(supplied.expanduser().absolute())
+    raw = supplied.expanduser().absolute()
+    if not saves._is_plain_directory(raw):
+        raise ValueError(f"Choose an existing, regular Dirt Town profile folder: {supplied}")
+    candidate = expand_windows_short_path(raw)
     if not candidate.is_relative_to(game):
         resolved = candidate.resolve()
         if not resolved.is_relative_to(game):
@@ -7394,9 +7397,10 @@ def _check_profile_recovery(
 def _receipt_deployment_profile(game: Path, value: Any, selected: Path | None) -> Path | None:
     if not isinstance(value, str) or not value:
         return None
-    candidate = Path(value).expanduser().absolute()
-    profile = _resolve_deployment_profile(game, candidate, explicit=candidate == selected)
-    return profile if saves._is_plain_directory(candidate) else None
+    candidate = Path(value).expanduser()
+    if not candidate.is_absolute():
+        raise ValueError("The last Apply has an invalid profile folder record.")
+    return _resolve_deployment_profile(game, candidate, explicit=candidate == selected)
 
 
 def _check_offline_backup_folder(profile: Path) -> None:
@@ -7464,8 +7468,6 @@ def deploy_to_steam(
     if switch_saves:
         if not verify_depot:
             raise ValueError("Separate save sets require full stock verification.")
-        if profile_dir is not None and profile_dir.expanduser().is_symlink():
-            raise ValueError("Choose a regular Dirt Town profile folder for save set switching.")
         full_verify = True
 
     if data_dir.is_relative_to(game_dir) or game_dir.is_relative_to(data_dir):
@@ -7474,8 +7476,6 @@ def deploy_to_steam(
     selected_profile = None
     if profile_dir is not None:
         selected_profile = _resolve_deployment_profile(game_dir, profile_dir, explicit=True)
-        if not selected_profile.is_dir():
-            raise ValueError(f"Profile directory not found or invalid: {profile_dir}")
     offline_profile = selected_profile if selected_profile is not None and selected_profile.is_relative_to(game_dir) else None
     if offline_profile is not None:
         _check_offline_backup_folder(offline_profile)
@@ -9046,17 +9046,11 @@ def uninstall_from_steam(
     """
     if switch_saves and restore_vanilla_saves:
         raise ValueError("Choose separate save sets or the legacy vanilla backup restore.")
-    if switch_saves and profile_dir is not None and profile_dir.expanduser().is_symlink():
-        raise ValueError("Choose a regular Dirt Town profile folder for save set switching.")
     game_dir = game_dir.expanduser().resolve()
     data_dir = data_dir.expanduser().resolve()
     selected_profile = None
     if profile_dir is not None:
-        candidate = _resolve_deployment_profile(game_dir, profile_dir, explicit=True)
-        if candidate.is_dir():
-            selected_profile = candidate
-        elif switch_saves:
-            raise ValueError(f"Profile directory not found or invalid: {profile_dir}")
+        selected_profile = _resolve_deployment_profile(game_dir, profile_dir, explicit=True)
     offline_profile = selected_profile if selected_profile is not None and selected_profile.is_relative_to(game_dir) else None
     if offline_profile is not None:
         _check_offline_backup_folder(offline_profile)
@@ -9138,8 +9132,8 @@ def uninstall_from_steam(
             target_profile = saved_profile_dir
         if target_profile is None:
             discovered = steam.discover_profile_dirs(game_dir)
-            if switch_saves and len(discovered) != 1:
-                raise ValueError("Choose the exact Dirt Town profile folder before switching save sets.")
+            if (switch_saves or restore_vanilla_saves) and len(discovered) != 1:
+                raise ValueError("Choose the exact Dirt Town profile folder before switching or restoring saves.")
             if discovered:
                 target_profile = discovered[0]
 
