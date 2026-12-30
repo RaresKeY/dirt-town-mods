@@ -18,6 +18,10 @@ import check_release_readiness as checker  # noqa: E402
 def _make_synthetic_repo(root: Path, *, supported_shas_cap: int = 256, release_tag: str = "v1.0.0") -> tuple[Path, str, str]:
     sha_a = "a" * 64
     sha_b = "b" * 64
+    (root / "sdk").mkdir(parents=True)
+    (root / "sdk/dt_stock_builds.h").write_text(checker.render_header({
+        sha_a: ("100001", "stock-a.sha256"), sha_b: ("100002", "stock-b.sha256")
+    }), encoding="ascii")
     (root / "loader").mkdir(parents=True)
     (root / "scripts").mkdir(parents=True)
     (root / "host").mkdir(parents=True)
@@ -86,6 +90,17 @@ class TestReleaseReadiness(unittest.TestCase):
     def test_repository_build_and_manifest_parity(self):
         findings = checker.check_build_and_manifest_parity(ROOT)
         self.assertEqual(findings, [], "Parity check failed:\n" + "\n".join(findings))
+
+    def test_audited_packages_cannot_disappear_or_change_schema(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _, _ = _make_synthetic_repo(Path(td))
+            manifest = repo / "mods/alpha/mod.json"
+            manifest.write_text('{"id":"alpha","schema":1}', encoding="utf-8")
+            self.assertTrue(any("schema 2" in f for f in checker.check_build_and_manifest_parity(repo)))
+            manifest.unlink()
+            self.assertTrue(any("missing audited" in f for f in checker.check_build_and_manifest_parity(repo)))
+            (repo / "sdk/dt_stock_builds.h").write_text("", encoding="ascii")
+            self.assertTrue(any("regenerate" in f for f in checker.check_build_and_manifest_parity(repo)))
 
     def test_detects_missing_build_mismatch_overflow_and_stale_catalog(self):
         with tempfile.TemporaryDirectory() as td:

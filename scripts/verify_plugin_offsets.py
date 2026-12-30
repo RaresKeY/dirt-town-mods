@@ -36,21 +36,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from release_policy import HELD_RELEASE_MOD_IDS, PARTIAL_SUPPORT_BUILDS
 
-BUILD_SHAS: dict[str, str] = {
-    "27700264": "e657244cd510d797dbb0f9dce853051fdbb509ecb1f228be1060a4d8a7b14dcc",
-    "27634278": "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876",
-    "27601761": "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6",
-    "27535554": "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c",
-    "27489676": "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970",
-    "27427751": "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24",
-    "27397682": "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef",
-    "27366926": "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35",
-    "27314317": "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd",
-    "27290801": "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1",
-    "27267753": "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f",
-    "27184849": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
-    "27140130": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
-}
+sys.path.insert(0, str(ROOT / "loader"))
+from verify import KNOWN_STOCK_BUILDS
+
+BUILD_SHAS = {bid: digest for digest, (bid, _) in KNOWN_STOCK_BUILDS.items()}
 SHA_TO_BUILD: dict[str, str] = {v: k for k, v in BUILD_SHAS.items()}
 
 # Partial-build allowlist sourced from scripts/release_policy.py.

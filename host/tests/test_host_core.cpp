@@ -22,8 +22,8 @@ static void test_json_scoped_manifest_parsing() {
         { "id": "ngx", "name": "Decoy Provider Name", "priority": 1 }
       ],
       "steam_build_id": "27184849",
-      "stock_exe_sha256": "aaaa",
-      "supported_exe_sha256": ["aaaa", "bbbb"],
+      "stock_exe_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "supported_exe_sha256": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
       "allow_unknown_build": false,
       "conflicts": ["fsr"],
       "requires": ["core-optimizations"],
@@ -43,9 +43,9 @@ static void test_json_scoped_manifest_parsing() {
     assert(!p.allow_unknown_build);
     assert(conflicts_with(p, "fsr"));
     assert(!conflicts_with(p, "outlines"));
-    assert(plugin_supports_exe(p, "aaaa"));
-    assert(plugin_supports_exe(p, "bbbb"));
-    assert(!plugin_supports_exe(p, "cccc"));
+    assert(plugin_supports_exe(p, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    assert(plugin_supports_exe(p, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    assert(!plugin_supports_exe(p, "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"));
 
     // Shader pack (no "plugin" object) must be skipped cleanly even if it has shader_pack.priority.
     const char* pack_json = R"({
@@ -68,6 +68,23 @@ static void test_json_scoped_manifest_parsing() {
 static bool parse_version_test_mod(const char* id, const std::string& fields, DiscoveredPlugin& out) {
     const std::string manifest = R"({"schema":2,"plugin":{"dll":"plugin.dll"},)" + fields + "}";
     return parse_plugin_manifest(manifest.c_str(), id, out);
+}
+
+static void test_build_requirements() {
+    DiscoveredPlugin mod{};
+    std::string entries;
+    const std::string hash(64, 'a'), last(64, 'b');
+    for (int i = 0; i < 16; ++i)
+        entries += '"' + hash + R"(", )";
+    const std::string prefix = R"("supported_exe_sha256":[)";
+    assert(parse_version_test_mod("test", prefix + entries + '"' + last + R"("])", mod));
+    assert(plugin_supports_exe(mod, last.c_str()));
+    assert(!plugin_supports_exe(mod, std::string(64, 'c').c_str()));
+    for (auto invalid : {R"("supported_exe_sha256":{})", R"("supported_exe_sha256":[])",
+                         R"("stock_exe_sha256":"bad")", R"("allow_unknown_build":"false")",
+                         R"("allow_unknown_build":true,"allow_unknown_build":false)"})
+        assert(!parse_version_test_mod("test", invalid, mod));
+    assert(!parse_version_test_mod("test", prefix + entries + entries + entries + entries + '"' + last + R"("])", mod));
 }
 
 static void test_versioned_requires_manifest() {
@@ -1012,7 +1029,7 @@ static void test_mod_status_provider_checks_and_large_manifest() {
       "id": "dlss",
       "name": "Dirt Town DLSS & DLAA",
       "steam_build_id": "27184849",
-      "stock_exe_sha256": "aaaa",
+      "stock_exe_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "conflicts": ["fsr", "xess"],
       "requires": ["core-optimizations", "vehicle-framework"],
       "providers": [
@@ -2610,6 +2627,7 @@ int main() {
     test_render_translation();
     test_missing_provider_ui_notices();
     test_json_scoped_manifest_parsing();
+    test_build_requirements();
     test_versioned_requires_manifest();
     test_versioned_dependency_planning_and_choices();
     test_declared_service_manifest();

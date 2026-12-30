@@ -12,6 +12,7 @@
  */
 
 #include "../sdk/dt_mod_api.h"
+#include "../sdk/dt_stock_builds.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -36,26 +37,16 @@ constexpr size_t kConfigCapacity = 65536;
 constexpr size_t kMaxTxWrites = 256;
 constexpr size_t kMaxTxChainUpdates = 128;
 
-#define DT_HOST_VERSION "0.7.8"
+#define DT_HOST_VERSION "0.7.9"
 constexpr char kHostVersion[] = DT_HOST_VERSION;
 constexpr char kIngameChoiceHeader[] = "# Base SHA-256: ";
 constexpr int32_t kVkF6 = 0x75;
 constexpr int32_t kVkF7 = 0x76;
 constexpr int32_t kVkF8 = 0x77;
 
-constexpr char kStockBuild27700264Sha[] = "e657244cd510d797dbb0f9dce853051fdbb509ecb1f228be1060a4d8a7b14dcc";
-constexpr char kStockBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
-constexpr char kStockBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
-constexpr char kStockBuild27535554Sha[] = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
-constexpr char kStockBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
-constexpr char kStockBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
-constexpr char kStockBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
-constexpr char kStockBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
-constexpr char kStockBuild27314317Sha[] = "8555122314ab4b2a00a3540532561a20bfd71c6757a611952cdb72a008f2fcbd";
-constexpr char kStockBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
-constexpr char kStockBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
-constexpr char kStockBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
-constexpr char kStockBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+#define DT_BUILD_CONSTANT(id, digest) constexpr char kStockBuild##id##Sha[] = digest;
+DT_FOR_EACH_STOCK_BUILD(DT_BUILD_CONSTANT)
+#undef DT_BUILD_CONSTANT
 
 enum class PluginRoot : uint8_t {
     Mods = 0u,    // <game_dir>/mods/<id>
@@ -203,7 +194,7 @@ struct DiscoveredPlugin {
     char dll_rel[128];
     char req_build[32];
     char req_sha[65];
-    char supported_shas[1024];
+    char supported_shas[4096];
     char conflicts[2304];
     char requires_list[1024];
     char recommended_list[512];
@@ -1241,6 +1232,48 @@ inline bool parse_package_requirements(const char* json_text, DiscoveredPlugin& 
         && parse_required_services(required, out);
 }
 
+inline bool is_sha256_digit(char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+}
+
+// A malformed or truncated list must never become an unrestricted plugin.
+inline bool parse_build_requirements(const char* json, DiscoveredPlugin& out) {
+    bool unique = false;
+    const char* primary = find_json_member(json, "stock_exe_sha256", &unique);
+    if (!unique)
+        return false;
+    if (primary) {
+        if (!extract_json_string_in(json, "stock_exe_sha256", out.req_sha, sizeof(out.req_sha))
+            || cstr_len(out.req_sha) != 64)
+            return false;
+        for (size_t i = 0; i < 64; ++i)
+            if (!is_sha256_digit(out.req_sha[i]))
+                return false;
+    }
+    const char* opt_in = find_json_member(json, "allow_unknown_build", &unique);
+    if (!unique || (opt_in && !extract_json_bool_in(json, "allow_unknown_build", out.allow_unknown_build)))
+        return false;
+    const char* hashes = find_json_member(json, "supported_exe_sha256", &unique);
+    if (!unique || !hashes)
+        return unique;
+    if (!extract_json_array_raw_in(json, "supported_exe_sha256", out.supported_shas, sizeof(out.supported_shas)))
+        return false;
+    const char* cursor = out.supported_shas;
+    while (is_json_ws(*cursor)) ++cursor;
+    if (!*cursor)
+        return primary != nullptr || out.allow_unknown_build;
+    for (;;) {
+        if (*cursor++ != '"') return false;
+        for (size_t i = 0; i < 64; ++i)
+            if (!is_sha256_digit(*cursor++)) return false;
+        if (*cursor++ != '"') return false;
+        while (is_json_ws(*cursor)) ++cursor;
+        if (!*cursor) return true;
+        if (*cursor++ != ',') return false;
+        while (is_json_ws(*cursor)) ++cursor;
+    }
+}
+
 /* Parse a discovered plugin's mod.json into `out`. Returns false if not a native plugin
  * (e.g. shader pack with no plugin.dll) or if manifest fields are invalid/truncated. */
 inline bool parse_plugin_manifest(
@@ -1266,11 +1299,8 @@ inline bool parse_plugin_manifest(
         cstr_copy(out.name, sizeof(out.name), dir_id);
     cstr_copy(out.dll_rel, sizeof(out.dll_rel), dll_rel);
     extract_json_string_in(json_text, "steam_build_id", out.req_build, sizeof(out.req_build));
-    extract_json_string_in(json_text, "stock_exe_sha256", out.req_sha, sizeof(out.req_sha));
-    extract_json_array_raw_in(json_text, "supported_exe_sha256", out.supported_shas, sizeof(out.supported_shas));
-    bool allow_unk = false;
-    if (extract_json_bool_in(json_text, "allow_unknown_build", allow_unk))
-        out.allow_unknown_build = allow_unk;
+    if (!parse_build_requirements(json_text, out))
+        return false;
     extract_json_array_raw_in(json_text, "conflicts", out.conflicts, sizeof(out.conflicts));
     extract_json_array_raw_in(json_text, "requires", out.requires_list, sizeof(out.requires_list));
     if (!parse_package_requirements(json_text, out))
@@ -1370,32 +1400,9 @@ inline bool format_plugin_dll_path(
 inline const char* resolve_known_build_id(const char* exe_sha256) {
     if (!exe_sha256 || !exe_sha256[0])
         return "unknown";
-    if (cstr_eq(exe_sha256, kStockBuild27700264Sha))
-        return "27700264";
-    if (cstr_eq(exe_sha256, kStockBuild27634278Sha))
-        return "27634278";
-    if (cstr_eq(exe_sha256, kStockBuild27601761Sha))
-        return "27601761";
-    if (cstr_eq(exe_sha256, kStockBuild27535554Sha))
-        return "27535554";
-    if (cstr_eq(exe_sha256, kStockBuild27489676Sha))
-        return "27489676";
-    if (cstr_eq(exe_sha256, kStockBuild27427751Sha))
-        return "27427751";
-    if (cstr_eq(exe_sha256, kStockBuild27397682Sha))
-        return "27397682";
-    if (cstr_eq(exe_sha256, kStockBuild27366926Sha))
-        return "27366926";
-    if (cstr_eq(exe_sha256, kStockBuild27314317Sha))
-        return "27314317";
-    if (cstr_eq(exe_sha256, kStockBuild27290801Sha))
-        return "27290801";
-    if (cstr_eq(exe_sha256, kStockBuild27267753Sha))
-        return "27267753";
-    if (cstr_eq(exe_sha256, kStockBuild27184849Sha))
-        return "27184849";
-    if (cstr_eq(exe_sha256, kStockBuild27140130Sha))
-        return "27140130";
+#define DT_MATCH_BUILD(id, digest) if (cstr_eq(exe_sha256, kStockBuild##id##Sha)) return #id;
+    DT_FOR_EACH_STOCK_BUILD(DT_MATCH_BUILD)
+#undef DT_MATCH_BUILD
     return "unknown";
 }
 
@@ -1429,11 +1436,11 @@ inline uint32_t translate_ui_render_call(
 }
 
 inline bool is_known_build_id(const char* build_id) {
-    return build_id != nullptr
-        && (cstr_eq(build_id, "27700264") || cstr_eq(build_id, "27634278") || cstr_eq(build_id, "27601761") || cstr_eq(build_id, "27535554") || cstr_eq(build_id, "27489676") || cstr_eq(build_id, "27427751") || cstr_eq(build_id, "27397682") || cstr_eq(build_id, "27366926") || cstr_eq(build_id, "27314317") || cstr_eq(build_id, "27290801")
-            || cstr_eq(build_id, "27267753")
-            || cstr_eq(build_id, "27184849")
-            || cstr_eq(build_id, "27140130"));
+    if (!build_id) return false;
+#define DT_MATCH_ID(id, digest) if (cstr_eq(build_id, #id)) return true;
+    DT_FOR_EACH_STOCK_BUILD(DT_MATCH_ID)
+#undef DT_MATCH_ID
+    return false;
 }
 
 /* The newer title screen also has a stock Mods button for official packages. */
@@ -2505,7 +2512,7 @@ inline size_t plan_plugin_load_order(
         if (!plugin_supports_exe(mods[i], exe_sha256)) {
             mods[i].skip_reason = SkipReason::UnsupportedBuild;
             cstr_copy(mods[i].skip_detail, sizeof(mods[i].skip_detail),
-                      mods[i].req_build[0] ? mods[i].req_build : "other");
+                      "No native profile for this executable. Check for a plugin update.");
             continue;
         }
         eligible[i] = 1u;

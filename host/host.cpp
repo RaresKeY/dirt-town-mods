@@ -3046,8 +3046,15 @@ void discover_plugins_in_root(PluginRoot root) {
             continue;
         }
 
-        if (cstr_len(scratch->json_buf) != jlen || !parse_plugin_manifest(scratch->json_buf, dir_id, scratch->parsed, root))
+        if (cstr_len(scratch->json_buf) != jlen || !parse_plugin_manifest(scratch->json_buf, dir_id, scratch->parsed, root)) {
+            if (find_json_member(scratch->json_buf, "plugin")) {
+                char msg[240];
+                cstr_copy(msg, sizeof(msg), "Invalid or oversized native manifest fields in mod.json for ");
+                cstr_append(msg, sizeof(msg), dir_id);
+                host_log(DT_LOG_WARN, "host", msg);
+            }
             continue;
+        }
 
         if (should_skip_superseded_plugin(scratch->parsed.id, g_ui_config.mods_menu)) {
             char msg[240];
@@ -3718,11 +3725,9 @@ void dt_host_bootstrap_phase2() {
         case SkipReason::UnsupportedBuild:
             cstr_copy(msg, sizeof(msg), "Skipping pinned plugin '");
             cstr_append(msg, sizeof(msg), p.id);
-            cstr_append(msg, sizeof(msg), "': targets build ");
-            cstr_append(msg, sizeof(msg), p.req_build[0] ? p.req_build : "other");
-            cstr_append(msg, sizeof(msg), " (running build=");
+            cstr_append(msg, sizeof(msg), "': no native profile for running build ");
             cstr_append(msg, sizeof(msg), g_build_id[0] ? g_build_id : "unknown");
-            cstr_append(msg, sizeof(msg), ", allow_unknown_build=false)");
+            cstr_append(msg, sizeof(msg), ". Update the plugin or select a supported Steam branch.");
             host_log(DT_LOG_WARN, "host", msg);
             break;
         case SkipReason::Conflict:

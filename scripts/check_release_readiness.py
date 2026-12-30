@@ -12,6 +12,11 @@ import subprocess
 import sys
 import zipfile
 
+if __package__:
+    from .generate_stock_header import render_header
+else:
+    from generate_stock_header import render_header
+
 ROOT = Path(__file__).resolve().parents[1]
 SELF_PATH = Path(__file__).resolve()
 
@@ -152,6 +157,9 @@ def check_build_and_manifest_parity(repo: Path) -> list[str]:
         return [f"failed to load repository policy/verification modules: {exc}"]
 
     known_stock: dict[str, tuple[str, str]] = dict(verify_mod.KNOWN_STOCK_BUILDS)
+    header = repo / "sdk" / "dt_stock_builds.h"
+    if not header.is_file() or header.read_text(encoding="ascii") != render_header(known_stock):
+        findings.append("sdk/dt_stock_builds.h: regenerate with scripts/generate_stock_header.py")
     known_labels: dict[str, str] = dict(verify_mod.KNOWN_BUILD_LABELS)
     build_shas: dict[str, str] = dict(offsets_mod.BUILD_SHAS)
     partial_builds: dict[str, frozenset[str]] = dict(policy_mod.PARTIAL_SUPPORT_BUILDS)
@@ -204,6 +212,7 @@ def check_build_and_manifest_parity(repo: Path) -> list[str]:
     manifests = sorted((repo / "mods").glob("*/mod.json"))
     if not manifests:
         findings.append("mods/*/mod.json: no plugin manifests found")
+    seen = set()
     for manifest_path in manifests:
         rel = manifest_path.relative_to(repo).as_posix()
         try:
@@ -212,11 +221,18 @@ def check_build_and_manifest_parity(repo: Path) -> list[str]:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             findings.append(f"{rel}: unreadable manifest ({exc})")
             continue
+        if not isinstance(meta, dict):
+            findings.append(f"{rel}: manifest must be an object")
+            continue
         mod_id = meta.get("id")
         if not isinstance(mod_id, str) or not mod_id:
             findings.append(f"{rel}: missing id")
             continue
+        if manifest_path.parent.name != mod_id or mod_id in seen or mod_id not in audited_mods:
+            findings.append(f"{rel}: unexpected plugin identity {mod_id!r}")
+        seen.add(mod_id)
         if meta.get("schema") != 2 or not isinstance(meta.get("plugin"), dict):
+            findings.append(f"{rel}: expected a schema 2 native plugin")
             continue
         primary_bid = meta.get("steam_build_id")
         primary_sha = meta.get("stock_exe_sha256")
@@ -230,6 +246,9 @@ def check_build_and_manifest_parity(repo: Path) -> list[str]:
             continue
         if len(sup_builds) != len(sup_shas):
             findings.append(f"{rel}: supported_steam_builds ({len(sup_builds)}) != supported_exe_sha256 ({len(sup_shas)})")
+            continue
+        if not all(isinstance(v, str) for v in [*sup_builds, *sup_shas]):
+            findings.append(f"{rel}: non-string build or digest")
             continue
         if len(set(sup_builds)) != len(sup_builds) or len(set(sup_shas)) != len(sup_shas):
             findings.append(f"{rel}: duplicate entries in supported_steam_builds or supported_exe_sha256")
@@ -249,7 +268,9 @@ def check_build_and_manifest_parity(repo: Path) -> list[str]:
 
         if supported_shas_cap is not None:
             raw_match = RAW_SUPPORTED_SHAS_RE.search(raw_text)
-            if raw_match:
+            if not raw_match:
+                findings.append(f"{rel}: could not measure supported_exe_sha256")
+            else:
                 lf_inner = raw_match.group(1).replace("\r\n", "\n")
                 crlf_inner = lf_inner.replace("\n", "\r\n")
                 worst_len = max(len(lf_inner.encode("utf-8")), len(crlf_inner.encode("utf-8")))
@@ -259,6 +280,11 @@ def check_build_and_manifest_parity(repo: Path) -> list[str]:
                         f"host/host_core.h supported_shas[{supported_shas_cap}] capacity"
                     )
 
+    for missing in sorted(set(audited_mods) - seen):
+        findings.append(f"mods/{missing}/mod.json: missing audited plugin")
+    for bid, mods in partial_builds.items():
+        for unknown in sorted(set(mods) - set(audited_mods)):
+            findings.append(f"Partial build {bid} lists unknown plugin {unknown}")
     catalog_path = loader_dir / "native-hook-catalog.json"
     loader_version = _parse_loader_version(loader_dir / "core.py")
     if not catalog_path.is_file():
