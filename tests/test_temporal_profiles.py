@@ -66,6 +66,7 @@ class TemporalProfiles(unittest.TestCase):
                     self.assertEqual(tow[build], (profile["off_world_sim_tick"], draws, draws + 8))
                     if build == "27535554":
                         self.assertEqual(profile["jitter_exp"], bytes.fromhex("48 8b 83 50 90 00 00"))
+                        self.assertEqual(profile["draw_site_0"], 0xCBCC84)
                         self.assertEqual(profile["rigid_jitter_rva"] + 0x32, profile["draw_site_1"])
                         self.assertEqual(profile["tow_begin_exp"][4], 0xB8)
                         self.assertEqual(profile["tow_end_exp"][4], 0xB8)

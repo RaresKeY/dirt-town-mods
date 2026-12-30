@@ -52,7 +52,7 @@ PROFILES = {
     "loader": LOADER,
     "native": ("test_host_and_verify", "test_plugins_freestanding", "test_plugin_offset_contracts"),
     "desktop": (
-        "test_ui", "test_desktop_profile_scope", "test_desktop_launch_recovery",
+        "test_steam_panel", "test_ui", "test_desktop_profile_scope", "test_desktop_launch_recovery",
         "test_desktop_manual_chainload", "test_desktop_mod_inbox",
         "test_desktop_restore_sidecars", "test_desktop_copy_kit_archives",
         "test_chainload_controls_qt", "test_pack_ui_qt", "test_pack_ui_tk",
