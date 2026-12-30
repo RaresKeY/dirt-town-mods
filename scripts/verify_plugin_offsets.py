@@ -62,8 +62,9 @@ EXPANDED_BUILDS = WORKSHOP_BUILDS | SLOT_PATCH_BUILDS["patch_staging_slot_bytes"
 
 # Share instruction boundaries with the porting tool so the next update
 # checks the same fields as the release audit.
-SET_TOOLS_BACKTRACK = {"27700264": 0x20, "27634278": 0x20, "27601761": 0x20, "27489676": 0x20, "27427751": 0x20, "27397682": 0x23, "27366926": 0x21}
+SET_TOOLS_BACKTRACK = {"27535554": 0x14, "27700264": 0x20, "27634278": 0x20, "27601761": 0x20, "27489676": 0x20, "27427751": 0x20, "27397682": 0x23, "27366926": 0x21}
 VOLUME_SLIDERS = {
+    "27535554": 0x13388EA,
     "27700264": 0x1209DF0,
     "27634278": 0x12E19C2,
     "27601761": 0x12BF982,
@@ -93,6 +94,7 @@ POST_CHAIN_STARTS = {
     "27140130": 0xBCBC90,
 }
 BALANCE_READS = {
+    "27535554": 0x976E4F,
     "27700264": 0x1237363,
     "27634278": 0x95DD16,
     "27601761": 0x96072F,
@@ -106,6 +108,7 @@ BALANCE_READS = {
     "27184849": 0x7CF830,
 }
 VOICE_WRITERS = {
+    "27535554": 0xB919ED,
     "27140130": 0xA0E2B0, "27184849": 0xA4AC70, "27267753": 0xA8BD70,
     "27290801": 0xAC5400, "27314317": 0xADD240, "27366926": 0xB317E0,
     "27397682": 0xB97A60, "27427751": 0xBA7180, "27489676": 0xBB1AE0, "27601761": 0xB3A6B0,
@@ -113,6 +116,7 @@ VOICE_WRITERS = {
     "27700264": 0xADF5F0,
 }
 MIX_WRAPPERS = {
+    "27535554": (0xBB173B, 0x82),
     "27700264": (0xAFF7E2, 0xA6),
     "27634278": (0xB5FC63, 0xA0),
     "27601761": (0xB59153, 0xA0),
@@ -126,6 +130,7 @@ MIX_WRAPPERS = {
     "27184849": (0xA5C020, 0x80),
 }
 MUTED_READS = {
+    "27535554": 0xBAD4EB,
     "27700264": 0xAFB479,
     "27634278": 0xB5BA10,
     "27601761": 0xB54F00,
@@ -139,6 +144,7 @@ MUTED_READS = {
     "27184849": 0xA59000,
 }
 VOICE_SMOOTHING = {
+    "27535554": (0xBAF0D5, 0x68),
     "27700264": (0xAFCC78, 0xE8),
     "27634278": (0xB5D605, 0x68),
     "27601761": (0xB56AF5, 0x68),
@@ -153,6 +159,7 @@ VOICE_SMOOTHING = {
     "27184849": (0xA5A2DB, 0x38),
 }
 CHAIN_TABLES = {
+    "27535554": (0xE1A645, 0x13EE580),
     "27700264": (0xD1EBEE, 0x12C0FA8),
     "27634278": (0xD86BE0, 0x139C778),
     "27601761": (0xDAA4F0, 0x137A738),
@@ -171,7 +178,7 @@ def roster_window(build_id: str) -> int:
 
 
 def pose_window(build_id: str) -> int:
-    return 0x6800 if build_id in ("27700264", "27634278", "27601761", "27489676", "27427751", "27397682") else 0x5400
+    return 0x6800 if build_id in ("27700264", "27634278", "27601761", "27535554", "27489676", "27427751", "27397682") else 0x5400
 
 
 HOST_MAX_HOOKS = 1024
@@ -1152,6 +1159,9 @@ def verify_disassembly_struct_contracts(
             temporal = profiles.get(f"{mod}:kBuild{build_id}")
             if not temporal:
                 continue
+            expect_dis(f"{mod} primary shadow draw", int(temporal["draw_site_0"]) - 0x14, 0x19, [
+                ("shadow pass", r"movl\s+\$0x1,\s*0x30\(%rsp\)"),
+            ])
             scale = int(temporal["off_settings_render_scale"])
             draws = int(temporal["off_world_draws"])
             skin = int(temporal["off_world_skin_draws"])
@@ -1208,7 +1218,6 @@ def verify_disassembly_struct_contracts(
             ("height pointer", r"movq\s+0x188\(%rsp\),\s*%rax"),
             ("height load", r"vinsertps\s+\$0x10,\s*\(%rax\)"),
         ])
-        return errors, [f"Verified {len(passed)} disassembly struct contracts"]
 
     cpu = profiles[f"kCpuSim{build_id}"]
     terr = profiles[f"kMpTerrain{build_id}"]
@@ -1566,9 +1575,9 @@ def verify_disassembly_struct_contracts(
         [("queue_a +0x138", r"0x138\("), ("queue_b +0x150", r"0x150\(")],
     )
 
-    # 10. QH-400 Controls confirmed Reset-All site clears 0x138 (27267753..27397682) / 0x130 (27700264, 27634278, 27601761, 27489676, 27427751, 27184849, 27140130) after reset call
+    # 10. QH-400 Controls confirmed Reset-All site clears 0x138 (27267753..27397682) / 0x130 (27700264, 27634278, 27601761, 27535554, 27489676, 27427751, 27184849, 27140130) after reset call
     qh_prof = profiles[f"qh400-helicopter:kBuild{build_id}"]
-    reset_flag_off = 0x138 if (staging and build_id not in ("27427751", "27489676", "27601761", "27634278", "27700264")) else 0x130
+    reset_flag_off = 0x138 if (staging and build_id not in ("27427751", "27489676", "27535554", "27601761", "27634278", "27700264")) else 0x130
     expect_dis(
         f"Controls confirmed reset-all call site (+0x{reset_flag_off:X})",
         int(qh_prof["controls_reset_confirm_site"]),  # type: ignore[arg-type]
@@ -1587,6 +1596,15 @@ def verify_disassembly_struct_contracts(
 
     # 11a. Live Settings::volume reader across all 4 audio mods (qh400-helicopter, engine-sounds, vehicle-framework, ridge10-glider)
     rp_prof = profiles.get(f"resolution-picker:kBuild{build_id}")
+    if rp_prof and out_prof and build_id in ("27489676", "27535554", "27634278", "27700264"):
+        fullscreen = int(rp_prof["settings_fullscreen_offset"])
+        sync_window = pe.image_base + 0x135F690 + int(out_prof["sdl_thunk_delta"])
+        expect_dis("Resolution Picker settings capture", int(rp_prof["settings_call_site"]), 0xB0, [
+            ("settings", r"movq\s+%rax,\s*%rbx"),
+            ("fullscreen flag", rf"movzbl\s+0x{fullscreen:x}\(%rbx\),\s*%e(?:si|di)"),
+            ("window", r"movq\s+%rbp,\s*%rcx"),
+            ("SDL_SyncWindow", rf"callq?\s+(?:0x)?{sync_window:x}\b"),
+        ])
     for mod_label, prof in (
         ("qh400-helicopter", qh_prof),
         ("engine-sounds", profiles.get(f"engine-sounds:kBuild{build_id}")),
@@ -1755,7 +1773,7 @@ def verify_disassembly_struct_contracts(
         )
         expect_dis(
             "SerializeSave SaveData site std::string +0x00/+0x08/+0x20",
-            int(vf_prof["serialize_save_target"]) + (0x70 if build_id in ("27700264", "27634278", "27601761") else 0xB0),  # type: ignore[operator]
+            int(vf_prof["serialize_save_target"]) + (0x70 if build_id in ("27700264", "27634278", "27601761", "27535554") else 0xB0),  # type: ignore[operator]
             0x60,
             [("site_uid +0x20", r"0x20\(%r(?:ax|13)\)"), ("site_len +0x8", r"0x8\(%r(?:ax|13)\)")],
         )
@@ -1867,6 +1885,7 @@ def verify_disassembly_struct_contracts(
             "27700264": 0x1CF9A50,
             "27634278": 0x1E6B430,
             "27601761": 0x1E43F30,
+            "27535554": 0x1F1C5E0,
             "27489676": 0x1F1C3C0,
             "27427751": 0x1F04100,
             "27397682": 0x1EDF3C0,
@@ -1906,6 +1925,7 @@ def verify_disassembly_struct_contracts(
             "controls_auto_showing_site",
             "controls_auto_showing_target",
             "phys_destroy_body",
+            "phys_set_body_xform",
         ):
             if fld in vf_prof and fld in qh_prof and int(vf_prof[fld]) != int(qh_prof[fld]):  # type: ignore[arg-type]
                 errors.append(
@@ -1915,6 +1935,14 @@ def verify_disassembly_struct_contracts(
             errors.append("QH-400 controls_scroll_end_site == controls_auto_showing_site")
         else:
             passed.append("VF/QH-400 Controls EDIT & phys_destroy_body agreement")
+
+        if build_id in ("27535554", "27634278", "27700264"):
+            # The adjacent float transform accepts the same argument count.
+            checks = [("four doubles", r"vmovupd\s+\(%r8\),\s*%ymm")]
+            if build_id == "27535554":
+                checks = [("position pointer", r"movq\s+%r8,\s*%rdi"),
+                          ("four doubles", r"vmovdqu\s+\(%rdi\),\s*%ymm")]
+            expect_dis("Physics body transform position ABI", int(vf_prof["phys_set_body_xform"]), 0xA0, checks)
 
     # 22. Vehicle Framework GrainSystem dual-build contracts (setTools, spawnDedup, spawnRaw, World offsets)
     if vf_prof and "grain_set_tools_site" in vf_prof:
@@ -1933,13 +1961,13 @@ def verify_disassembly_struct_contracts(
         expect_dis(
             "GrainSystem::spawnGrainDedup dedup table +0x2C8/+0x2D0",
             dedup_rva,
-            0x220 if build_id == "27700264" else (0xE0 if build_id in ("27634278", "27601761") else 0x40),
+            0x220 if build_id == "27700264" else (0xE0 if build_id in ("27634278", "27601761", "27535554") else 0x40),
             [("dedup_end +0x2d0", r"0x2d0\("), ("dedup_begin +0x2c8", r"0x2c8\(")],
         )
         expect_dis(
             "GrainSystem::spawnGrainRaw pending_spawns +0x310/+0x318 & free_stack +0x300",
             raw_rva,
-            0x90 if build_id in ("27700264", "27634278", "27601761") else 0x48,
+            0x90 if build_id in ("27700264", "27634278", "27601761", "27535554") else 0x48,
             [("spawns_end +0x318", r"0x318\("), ("spawns_begin +0x310", r"0x310\("), ("free_end +0x300", r"0x300\(")],
         )
         core_prof = profiles.get(f"core-optimizations:kGrainGpu{build_id}")
@@ -2090,7 +2118,7 @@ def verify_disassembly_struct_contracts(
         expect_dis(
             f"Renderer::buildLightClusters cluster_lamps=+0x{lamps_off:X} Lights_0=+0x{cbuf_off:X}",
             int(vf_prof["build_light_clusters_target"]),  # type: ignore[arg-type]
-            0xA20 if build_id in ("27700264", "27634278", "27601761") else 0x140,
+            0xA20 if build_id in ("27700264", "27634278", "27601761", "27535554") else 0x140,
             cluster_checks,
         )
 
@@ -2131,7 +2159,7 @@ def verify_disassembly_struct_contracts(
         expect_dis(
             f"World::splitBuckLog trees=+0x{wt_off:X} species=+0x{ws_off:X} is_log=+0x{t_is_log:X} log_t0/t1=+0x{t_log_t0:X}/+0x{t_log_t1:X}",
             int(vf_prof["split_buck_log"]),  # type: ignore[arg-type]
-            0x90,
+            0xA0 if build_id == "27535554" else 0x90,
             [
                 (tree_stride_lbl, tree_stride_pat),
                 (f"World::trees +0x{wt_off:x}", rf"0x{wt_off:x}\("),
@@ -2380,6 +2408,7 @@ def verify_disassembly_struct_contracts(
                 "27267753": (0x86C84F, 0x2DA0, 0x1077142),
                 "27700264": (0x928130, 0x27B0, 0x10641A0),
                 "27634278": (0x95E4CF, 0x2870, 0x1121262),
+                "27535554": (0x9775FE, 0x2C50, 0x1171BD9),
                 "27601761": (0x9565A8, 0x2CB0, 0x10FAB0E),
                 "27489676": (0x99146F, 0x2C70, 0x11D3956),
                 "27427751": (0x986D3F, 0x2C60, 0x11BED1D),
@@ -2407,7 +2436,7 @@ def verify_disassembly_struct_contracts(
             expect_dis(
                 "RIDGE 10 active WalkerInput record and movement pair",
                 writer_rva,
-                0xE0 if build_id in ("27700264", "27634278", "27601761") else 0x80,
+                0xE0 if build_id in ("27700264", "27634278", "27601761", "27535554") else 0x80,
                 r10_checks,
             )
             expect_dis(
@@ -2533,7 +2562,7 @@ def run_self_test() -> int:
             s_errs, _ = check_stack_overlaps_and_budget(ops, sname, smods, build_id=build_id)
             errs.extend(s_errs)
         errs.extend(check_other_plugin_collisions(ops))
-        minimum = 70 if build_id == "27535554" else 200
+        minimum = 70 if build_id in PARTIAL_PROFILES else 200
         if len(ops) < minimum:
             errs.append(f"Expected >= {minimum} ops across all {len(audited_mods(build_id))} plugins for build {build_id}, got {len(ops)}")
         expected_profiles = {
@@ -2651,6 +2680,13 @@ def run_self_test() -> int:
             up_prof = profiles.get(f"{up_mod}:kBuild{build_id}")
             if up_prof and int(up_prof.get("save_machine_settings", 0)) == 0 and build_id != "27700264":  # type: ignore[arg-type]
                 errs.append(f"{up_mod}:kBuild{build_id} save_machine_settings unexpectedly 0")
+        if build_id == "27535554":
+            for cv_mod in ("vehicle-framework", "qh400-helicopter"):
+                table = profiles.get(f"{cv_mod}:kBuild{build_id}", {})
+                for field, count in (("chain_validate_sites", 10), ("chain_endpoint_offset_sites", 4)):
+                    sites = table.get(field, [])
+                    if not isinstance(sites, list) or len(set(sites) - {0}) != count:
+                        errs.append(f"{cv_mod}:kBuild{build_id} expected {count} unique {field}")
         if build_id == "27700264":
             for cv_mod in ("vehicle-framework", "qh400-helicopter"):
                 cv_prof = profiles.get(f"{cv_mod}:kBuild27700264")
@@ -2660,6 +2696,7 @@ def run_self_test() -> int:
             vf_2770 = profiles.get("vehicle-framework:kBuild27700264")
             if not vf_2770 or vf_2770.get("off_world_tool_owners_ptr") != 0x14A38 or vf_2770.get("off_world_tool_owners") != 0x4E8:
                 errs.append("vehicle-framework:kBuild27700264 expected off_world_tool_owners_ptr=0x14A38, off_world_tool_owners=0x4E8")
+        if r10_prof:
             sc_off = int(r10_prof.get("off_vtable_get_seat_count", 0))  # type: ignore[arg-type]
             if sc_off == 0 or (sc_off % 8) != 0 or sc_off >= 128 * 8:
                 errs.append(f"Invalid/missing off_vtable_get_seat_count=0x{sc_off:X} in ridge10-glider ({build_id})")
@@ -2723,12 +2760,19 @@ def _verify_release_archive(archive: zipfile.ZipFile) -> dict[str, str]:
     return checksums
 
 
-def _verify_catalog_sources(release_tag: str, expected_revision: str | None) -> str:
+def _verify_catalog_sources(release_tag: str, expected_revision: str | None, *, candidate: bool = False) -> str:
     def git(*args: str) -> str:
         result = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, check=True)
         return result.stdout.decode("utf-8")
 
-    revision = git("rev-parse", "--verify", f"refs/tags/{release_tag}^{{commit}}").strip()
+    if candidate:
+        revision = git("rev-parse", "--verify", "HEAD^{commit}").strip()
+        if not expected_revision or expected_revision != revision:
+            raise ValueError("A pre-tag catalog needs the full current --source-revision")
+        if git("tag", "--list", release_tag).strip():
+            raise ValueError("A local release tag exists. Verify the tagged source instead.")
+    else:
+        revision = git("rev-parse", "--verify", f"refs/tags/{release_tag}^{{commit}}").strip()
     if expected_revision is not None and not revision.startswith(expected_revision):
         raise ValueError(f"The local {release_tag} tag differs from the supplied source revision")
     tracked = git("diff", "--name-only", "-z", revision, "--", "host", "mods", "sdk")
@@ -2907,12 +2951,12 @@ def _collect_build_catalog_sites(
 
 def write_hook_catalog(output: Path, release_tag: str, release_dist: Path, executables: list[Path],
                        expected_revision: str | None = None,
-                       carry_forward_catalog: Path | None = None) -> None:
+                       carry_forward_catalog: Path | None = None, *, candidate: bool = False) -> None:
     if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-rc\d+)?", release_tag):
         raise ValueError("Expected a Git release tag such as v0.6.8")
     if expected_revision is not None and not re.fullmatch(r"[0-9a-f]{7,40}", expected_revision):
         raise ValueError("Expected a hexadecimal source revision")
-    revision = _verify_catalog_sources(release_tag, expected_revision)
+    revision = _verify_catalog_sources(release_tag, expected_revision, candidate=candidate)
     if not executables:
         raise ValueError("Expected at least one exact stock executable for verification")
     pinned: dict[str, Path] = {}
@@ -2999,7 +3043,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--write-hook-catalog", type=Path, help="Write a verified release hook catalog")
     parser.add_argument("--release-tag", help="Local Git tag for the catalog's release")
     parser.add_argument("--release-dist", type=Path, help="Checksummed release ZIP directory")
-    parser.add_argument("--source-revision", help="Optional expected revision of the local release tag")
+    parser.add_argument("--source-revision", help="Expected source revision of the release")
+    parser.add_argument("--candidate", action="store_true",
+                        help="Before tagging, bind the candidate to a full HEAD revision and its checksummed packages")
     parser.add_argument(
         "--carry-forward-catalog",
         type=Path,
@@ -3018,13 +3064,13 @@ def main(argv: list[str] | None = None) -> int:
                 args.release_dist,
                 args.exe,
                 args.source_revision,
-                args.carry_forward_catalog,
+                args.carry_forward_catalog, candidate=args.candidate,
             )
         except (KeyError, OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
             print(f"[FAIL] Hook catalog: {error}", file=sys.stderr)
             return 1
         return 0
-    if (args.release_tag or args.release_dist is not None or args.source_revision
+    if (args.candidate or args.release_tag or args.release_dist is not None or args.source_revision
             or args.carry_forward_catalog is not None):
         parser.error("Release arguments require --write-hook-catalog")
     if args.self_test:

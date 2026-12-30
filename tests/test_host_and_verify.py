@@ -500,6 +500,24 @@ class TestHostAndVerify(unittest.TestCase):
             ):
                 self.assertIn(expected, proc.stdout)
 
+    def test_pre_tag_catalog_requires_an_exact_clean_native_revision(self):
+        from scripts import verify_plugin_offsets as offsets
+
+        head = "c" * 40
+        def run(*results):
+            return mock.patch.object(offsets.subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0, result.encode()) for result in results
+            ])
+
+        with run(head), self.assertRaisesRegex(ValueError, "full current"):
+            offsets._verify_catalog_sources("v1.0.0", head[:12], candidate=True)
+        with run(head, "v1.0.0"), self.assertRaisesRegex(ValueError, "tag exists"):
+            offsets._verify_catalog_sources("v1.0.0", head, candidate=True)
+        with run(head, "", "sdk/api.h", ""), self.assertRaisesRegex(ValueError, "differs"):
+            offsets._verify_catalog_sources("v1.0.0", head, candidate=True)
+        with run(head, "", "", ""):
+            self.assertEqual(offsets._verify_catalog_sources("v1.0.0", head, candidate=True), head)
+
     def test_write_hook_catalog_carry_forward(self):
         spec = importlib.util.spec_from_file_location(
             "dt_verify_plugin_offsets_test", ROOT / "scripts/verify_plugin_offsets.py",
@@ -720,8 +738,6 @@ class TestHostAndVerify(unittest.TestCase):
             self.assertEqual(cov["beta"].status, "unverified")
             self.assertIn("No matching entry", cov["beta"].detail)
 
-            # Confirm shipped catalog omits unported plugins on partial build 27535554
-            # and includes all non-held audited plugins on full builds 27700264, 27634278 and 27601761.
             shipped = json.loads((ROOT / "loader" / native_hooks.CATALOG_FILENAME).read_text(encoding="utf-8"))
             self.assertEqual(len(shipped["builds"]), 13)
             expected_full = {"<host>", *(set(vpo.AUDITED_MODS) - vpo.HELD_RELEASE_MOD_IDS)}
@@ -732,8 +748,7 @@ class TestHostAndVerify(unittest.TestCase):
             entry_27601761 = shipped["builds"][verify.STOCK_EXE_27601761_SHA256]
             self.assertEqual(set(entry_27601761["mods"]), expected_full)
             entry_27535554 = shipped["builds"][verify.STOCK_EXE_27535554_SHA256]
-            expected_partial = {"<host>", *(set(vpo.PARTIAL_PROFILES.get("27535554", vpo.AUDITED_MODS)) - vpo.HELD_RELEASE_MOD_IDS)}
-            self.assertEqual(set(entry_27535554["mods"]), expected_partial)
+            self.assertEqual(set(entry_27535554["mods"]), expected_full)
 
 
 if __name__ == "__main__":

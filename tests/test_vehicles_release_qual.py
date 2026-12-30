@@ -26,14 +26,22 @@ class VehiclesReleaseQualificationTests(unittest.TestCase):
         cls.qh = _load_profiles("qh400-helicopter")
         cls.r10 = _load_profiles("ridge10-glider")
 
-    def test_27535554_strictly_gated_on_native_vehicle_plugins(self) -> None:
-        # Native-hook vehicle/flight plugins do not carry 27535554 profiles and must stay disabled on 27535554.
-        for slug in ("vehicle-framework", "qh400-helicopter", "ridge10-glider"):
+    def test_27535554_requires_matching_native_profiles(self) -> None:
+        for slug, profiles in (("vehicle-framework", self.vf), ("qh400-helicopter", self.qh),
+                               ("ridge10-glider", self.r10)):
             with self.subTest(slug=slug):
                 meta = json.loads((MODS / slug / "mod.json").read_text(encoding="utf-8"))
-                self.assertNotIn("27535554", meta["supported_steam_builds"])
-                self.assertNotIn(offsets.BUILD_SHAS["27535554"], meta["supported_exe_sha256"])
+                idx = meta["supported_steam_builds"].index("27535554")
+                self.assertEqual(meta["supported_exe_sha256"][idx], offsets.BUILD_SHAS["27535554"])
                 self.assertFalse(meta.get("allow_unknown_build", False))
+                self.assertEqual(profiles["27535554"]["avatar_seat_sync"], 0x5F4760)
+                self.assertEqual(profiles["27535554"]["off_vtable_get_seat_pose"], 0x158)
+        for profiles in (self.vf, self.qh):
+            for build, expected in (("27535554", 0x4AE1A0), ("27634278", 0x4BD010), ("27700264", 0x4E1080)):
+                self.assertEqual(profiles[build]["phys_set_body_xform"], expected)
+            self.assertEqual(profiles["27489676"]["phys_destroy_body"], 0x49F760)
+            self.assertEqual(profiles["27535554"]["phys_destroy_body"], 0x4C7400)
+        self.assertEqual(self.vf["27535554"]["off_shop_on_site"], 0x290)
 
         # Pack DLLs carry zero direct game hooks and strictly require vehicle-framework.
         for slug in ("tx240-trencher", "s70-skidsteer", "baja-buggy"):
@@ -57,7 +65,7 @@ class VehiclesReleaseQualificationTests(unittest.TestCase):
         self.assertEqual(vf2760["off_world_credits"], 0xFC10)
         self.assertEqual(vf2760["off_shop_on_site"], 0x290)
         for build, prof in self.vf.items():
-            if build not in ("27601761", "27634278", "27700264"):
+            if build not in ("27535554", "27601761", "27634278", "27700264"):
                 self.assertEqual(prof["off_shop_on_site"], 0, build)
 
         # Shared Avatar::seat_sync across VF, QH-400, and RIDGE 10 (never Walker::step 0x5EF910)

@@ -416,7 +416,7 @@ def _format_supported_builds_sentence() -> str:
     summary = ", ".join(full_labels)
     if partial_parts:
         summary = f"{summary}, and {', '.join(partial_parts)}"
-    return f"DLL-only Runtime Only package covering {len(all_ids)} Steam builds (full 20-plugin support where noted): {summary}. "
+    return f"Runtime Only includes the host for {len(all_ids)} Steam build profiles: {summary}. "
 
 
 def build_runtime_only_zip(
@@ -435,6 +435,10 @@ def build_runtime_only_zip(
         "This single `runtime/version.dll` is the plugin host required by Dirt Town native plugins — "
         "it hooks the game in memory, checks the stock game build, leaves `dirttown.exe` unchanged on disk, "
         "and works 100% offline with zero scripts or executables.\n\n"
+        "For native mods keep `mod.json` with the plugin DLL. The official game's `mod.toml` "
+        "route cannot load these plugins. Shader packs require Apply to Steam in the desktop loader. "
+        "An unknown executable leaves pinned hooks disabled. An unverified build warning means "
+        "the remaining features still need runtime checks.\n\n"
         "## Import a standalone DLL ZIP\n\n"
         f"In the [desktop loader]({REPO_URL}/releases/tag/v{version}), use **Import Mod / Pack**. "
         "For an unrecognized package with a single standalone Win64 DLL, review the filename and choose "

@@ -85,7 +85,10 @@ typedef struct DtHostApi {
     uint32_t exe_image_size;
     uint32_t reserved0;
 
-    /* Null-terminated ASCII hex SHA-256 of the running dirttown.exe on disk, and build tag if known. */
+    /* Running executable SHA-256 (ASCII hex) and build ID. dt_stock_builds.h
+     * enumerates known identities only. Select a verified layout separately.
+     * Service-only consumers should check their provider's ABI and capabilities.
+     * Plugins opting into unknown builds must decline absent or ambiguous targets. */
     const char* exe_sha256;
     const char* build_id;
 

@@ -79,3 +79,10 @@ changed fields and keep unaffected service clients independent of game memory.
 Use `--self-test` and exact stock `--exe` runs in the offset verifier before
 generating release catalogs. The 4096-byte host digest buffer rejects truncated
 arrays. The readiness check accounts for CRLF expansion.
+
+For a pre-tag build, pass `--candidate` and the full current commit as
+`--source-revision` when writing the catalog. This checks the native source,
+the exact Runtime Only source link, package checksums, DLL pins, stock hooks
+and any historical sites carried forward. An existing local tag requires
+normal tagged verification. After adding the generated catalog, rebuild the
+packages and compare the regenerated catalog byte for byte before publication.
