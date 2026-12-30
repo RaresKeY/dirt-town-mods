@@ -1,6 +1,8 @@
 # Dirt Town Quartz QH-400 Utility Helicopter
 
-Standalone native runtime plugin (`qh400_heli.dll`) for **Dirt Town** (Steam App `5275590`, Builds `27601761`, `27489676`, `27427751`, `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849` and `27140130`) loaded by **Dirt Town Native Mod Loader (`version.dll` / `DtHostApi` v1)**. Stock `dirttown.exe` is never modified on disk.
+Standalone native runtime plugin (`qh400_heli.dll`) for **Dirt Town** (Steam App `5275590`, Builds `27700264`, `27634278`, `27601761`, `27535554`, `27489676`, `27427751`, `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849` and `27140130`) loaded by **Dirt Town Native Mod Loader (`version.dll` / `DtHostApi` v1)**. Stock `dirttown.exe` is never modified on disk.
+
+On Public or Staging 3 build `27535554`, use QH-400 `0.2.9` or later. For multiplayer, all players need matching versions of the helicopter and Vehicle Framework that support their game build. Keep the native `mod.json` manifest intact.
 
 ![Quartz QH-400 Utility Helicopter live in Dirt Town](qh400-showcase.png)
 
