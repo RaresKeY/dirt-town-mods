@@ -47,8 +47,11 @@ When `master_enable == 0`, all built-in categories resolve to `lane_stock`. When
 - **External User Packs**: scans both `<game_dir>/dt_mods/<pack>/mod.toml` (v0.5.0+ isolated layout) and `<game_dir>/mods/<pack>/mod.toml` (strictly skipping `materials`, `heavy-shaders`, `vehicle-optimization`, `visual-overhaul`, disabled sibling mods, and `mod.json`-only folders).
 
 ### Built-In & Custom Presets
+
+Natural Soil in 1.0.9 selects stock terrain and particle shaders together so deposited grains and the underlying surface retain the same palette. The clean vehicle, PBR foliage and v5 grass lanes stay active. This preset makes no weather changes. Check track visibility in dry and rainy conditions from the same cab and chase views before making a visual parity claim.
+
 - Built-in presets: `Full Heavy` *(default)*, `Clean 1K (Light)`, `Target Look`, `Vehicles + AO`, `Procedural (0 VRAM)`, `Performance (No Grass)`, `Stock (Off)`, `Custom`.
-- Dynamic user presets: loads up to 16 custom `.toml` files from `<mod_dir>/presets/*.toml` (ships with `clean-meadow.toml`, `heavy-industrial.toml`, `performance-no-grass.toml`, `procedural-zero-vram.toml`). Dropdown deduplicates templates whose config currently matches a built-in preset while keeping all `.toml` stems usable via `DT_VISUAL_OVERHAUL=<stem>` and showing them immediately once edited.
+- Dynamic user presets: loads up to 16 custom `.toml` files from `<mod_dir>/presets/*.toml` (ships with `natural-soil.toml`, `clean-meadow.toml`, `heavy-industrial.toml`, `performance-no-grass.toml`, `procedural-zero-vram.toml`). Dropdown deduplicates templates whose config currently matches a built-in preset while keeping all `.toml` stems usable via `DT_VISUAL_OVERHAUL=<stem>` and showing them immediately once edited.
 - Atomic persistence to `<game_dir>/dt_visual_overhaul.toml` with automatic one-way fallback import from `dt_heavy_shaders.toml` (preserving `veh_heavy` when wear/glass are active even if `pbr_relight = false`) or `dt_materials.toml` (supporting legacy aliases and `[enabled]` external packs) when `dt_visual_overhaul.toml` is absent, and `DT_VISUAL_OVERHAUL=<preset>` launch lock.
 
 ## 4. True Dynamic VRAM & GPU Unloading

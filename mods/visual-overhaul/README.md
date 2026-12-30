@@ -1,5 +1,9 @@
 # Dirt Town Visual Overhaul (`visual-overhaul`)
 
+**Install the desktop Universal Mod Loader first.** Import the original ZIP, select Visual Overhaul and use **Apply to Steam**. The desktop loader rebuilds shaders from your local game files. The official mod menu and Runtime Only cannot perform this step.
+
+For more visible tire tracks, choose **Mod Settings → Visual Overhaul → Custom Presets → Natural Soil**. It uses the game's terrain and loose soil, with lighter contact shadows and less color bounce. Vehicle finishes, trees and grass stay enhanced. To compare the same trail with the default look, switch back to Full Heavy. Neither choice changes your save.
+
 Unified freestanding Win64 visual runtime and multi-lane shader pack for **Dirt Town** (Steam App `5275590`, Builds `27700264`, `27634278`, `27601761`, `27535554`, `27489676`, `27427751`, `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849` and `27140130`).
 
 Combines Heavy PBR + on-the-fly CPU GeoVert8 vehicle wear, 1K Clean PBR vehicles, hex anti-tiled 1K PBR terrain/foliage/particles, pure-HLSL procedural ground & particles, selectable Grass modes (including zero-GPU-cost **Disabled (Hidden / +FPS)**), embedded SM 6.2 screen-space GTAO + sun contact shadows + colored bounce, user-editable TOML presets, and true dynamic VRAM unloading into one plugin (`visual_overhaul.dll`).
@@ -32,7 +36,8 @@ Built-in presets selectable in **Settings → Graphics** and **MOD SETTINGS → 
 - **Stock (Off)**: Master disabled, GTAO Off, instant bypass and full dynamic resource release.
 
 ### Custom TOML Presets (`presets/*.toml`)
-Drop up to 16 `.toml` files into `mods/visual-overhaul/presets/` to add custom selectable presets. Four editable templates ship out of the box:
+Drop up to 16 `.toml` files into `mods/visual-overhaul/presets/` to add custom selectable presets. Five editable templates ship with the pack.
+- `natural-soil.toml`
 - `clean-meadow.toml`
 - `heavy-industrial.toml`
 - `performance-no-grass.toml`

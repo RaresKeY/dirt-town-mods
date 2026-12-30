@@ -91,7 +91,7 @@ class TestVisualOverhaul(unittest.TestCase):
         self.assertEqual(vo_meta["schema"], 2)
         self.assertEqual(vo_meta["id"], "visual-overhaul")
         self.assertEqual(vo_meta["name"], "Dirt Town Visual Overhaul")
-        self.assertEqual(vo_meta["version"], "1.0.8")
+        self.assertEqual(vo_meta["version"], "1.0.9")
         self.assertEqual(vo_meta["plugin"]["dll"], "visual_overhaul.dll")
         self.assertEqual(vo_meta["plugin"]["abi_version"], 1)
         self.assertEqual(vo_meta["plugin"]["priority"], 38)
@@ -114,7 +114,12 @@ class TestVisualOverhaul(unittest.TestCase):
 
         # Shipped user-editable presets exist and are valid TOML
         presets_dir = vo_dir / "presets"
+        soil = core._parse_toml_tolerant((presets_dir / "natural-soil.toml").read_text(encoding="utf-8"))
+        settings = soil["visual_overhaul"]
+        self.assertEqual((settings["ground"], settings["particles"]), ("stock", "stock"))
+        self.assertEqual((settings["vehicles"], settings["foliage"], settings["grass"]), ("clean", "pbr", "v5"))
         expected_presets = {
+            "natural-soil.toml",
             "clean-meadow.toml",
             "heavy-industrial.toml",
             "performance-no-grass.toml",

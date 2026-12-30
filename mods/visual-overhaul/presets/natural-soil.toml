@@ -1,0 +1,19 @@
+name = "Natural Soil"
+description = "Stock terrain and loose soil with clean vehicles, detailed foliage and softer shadows."
+
+[visual_overhaul]
+master = true
+vehicles = "clean"
+ground = "stock"
+particles = "stock"
+foliage = "pbr"
+grass = "v5"
+gtao = "fast"
+wear = "off"
+glass = false
+outline = "stock"
+quality_scaling = "auto"
+spec_strength = 1.00
+ao_strength = 0.65
+contact_strength = 0.70
+bounce_strength = 0.45
