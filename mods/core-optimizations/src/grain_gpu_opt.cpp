@@ -126,6 +126,25 @@ constexpr GrainGpuProfile kGrainGpu27601761 = {
     },
 };
 
+constexpr GrainGpuProfile kGrainGpu27535554 = {
+    0x11B98A4u, 0x13D9820u, 0x11B9793u, 0xCDF100u,
+    0x13CC220u, 0x13CC330u, 0x158F6F0u,
+    0x13DD0CBu, 0xCE1654u, 0x13C73D0u,
+    0x22AB2E0u, 0x22A9240u, 0x22A9241u, 0x22A9242u, 0x22A9244u,
+    0x22A9258u, 0x22A9260u, 0x22A9280u, 0x22AB290u, 0x22AB2B0u, 0x22AB2F8u,
+    0xF22356u, 0xC5B20Eu, 0x13D8C60u,
+    0x13DA3FBu, 0x13D6510u, 0x1CFA9F0u, 0x1CFA990u,
+    0xCE07F7u, 0xCE08B8u,
+    {0x48u, 0x83u, 0xECu, 0x38u, 0x48u, 0x83u, 0x3Du, 0xB4u, 0xF0u, 0xEDu, 0x00u, 0x00u},
+    {
+        0x49u, 0x8Bu, 0xAFu, 0xD8u, 0x07u, 0x00u, 0x00u,
+        0x49u, 0x8Bu, 0xB7u, 0xD8u, 0x04u, 0x00u, 0x00u,
+        0x4Du, 0x8Bu, 0x9Fu, 0x08u, 0x05u, 0x00u, 0x00u,
+        0x4Du, 0x8Bu, 0xAFu, 0x38u, 0x05u, 0x00u, 0x00u,
+        0x4Du, 0x8Du, 0x04u, 0x16u,
+    },
+};
+
 constexpr GrainGpuProfile kGrainGpu27489676 = {
     0x1223BAEu, 0x1436570u, 0x12231CDu, 0xD0A230u,
     0x1427420u, 0x1427530u, 0x15EF570u,
@@ -730,6 +749,7 @@ uint32_t init_grain_gpu_opt(const DtHostApi* api, const CpuFeatures& cpu) {
         case GameBuild::Build27700264: g_gpu_prof = &kGrainGpu27700264; break;
         case GameBuild::Build27634278: g_gpu_prof = &kGrainGpu27634278; break;
         case GameBuild::Build27601761: g_gpu_prof = &kGrainGpu27601761; break;
+        case GameBuild::Build27535554: g_gpu_prof = &kGrainGpu27535554; break;
         case GameBuild::Build27489676: g_gpu_prof = &kGrainGpu27489676; break;
         case GameBuild::Build27427751: g_gpu_prof = &kGrainGpu27427751; break;
         case GameBuild::Build27397682: g_gpu_prof = &kGrainGpu27397682; break;

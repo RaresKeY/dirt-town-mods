@@ -641,7 +641,7 @@ void test_gen2_vec_size_abi() {
 }
 
 void test_gen2_loaded_multichain_reload_and_handoff() {
-    // Exercise loaded multi-chain sequences across BOTH RawVec ABIs (0: <=27489676, 1: 27601761),
+    // Exercise loaded multi-chain sequences across BOTH RawVec ABIs (0: <=27489676, 1: >=27535554),
     // simulating steady tow load -> save/reload with stale NaN-poisoned buffers -> co-op handoff
     // (shown-to-solved shock & solved-to-shown release), checking exact stock-reference parity.
     Rng rng(0x5A17C00BEEF00123ULL);

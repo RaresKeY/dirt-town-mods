@@ -179,6 +179,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         build = dt_core_opt::GameBuild::Build27634278;
     } else if (dt_core_opt::str_eq(api->exe_sha256, dt_core_opt::kBuild27601761Sha)) {
         build = dt_core_opt::GameBuild::Build27601761;
+    } else if (dt_core_opt::str_eq(api->exe_sha256, dt_core_opt::kBuild27535554Sha)) {
+        build = dt_core_opt::GameBuild::Build27535554;
     } else if (dt_core_opt::str_eq(api->exe_sha256, dt_core_opt::kBuild27489676Sha)) {
         build = dt_core_opt::GameBuild::Build27489676;
     } else if (dt_core_opt::str_eq(api->exe_sha256, dt_core_opt::kBuild27427751Sha)) {
@@ -199,7 +201,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         build = dt_core_opt::GameBuild::Build27140130;
     } else {
         if (api->log)
-            api->log(DT_LOG_WARN, "core-optimizations", "unsupported game build hash (requires 27700264, 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping hooks.");
+            api->log(DT_LOG_WARN, "core-optimizations", "unsupported game build hash (requires 27700264, 27634278, 27601761, 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping hooks.");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
@@ -211,6 +213,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_core_opt::g_core_ctx.build = build;
     dt_core_opt::g_core_ctx.ground = dt_core_opt::ground_layout(build);
     dt_core_opt::g_core_ctx.vec_size_abi = (build == dt_core_opt::GameBuild::Build27601761
+                                         || build == dt_core_opt::GameBuild::Build27535554
                                          || build == dt_core_opt::GameBuild::Build27634278
                                          || build == dt_core_opt::GameBuild::Build27700264);
 
@@ -238,8 +241,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     dt_core_opt::core_log(
         dt_core_opt::g_core_ctx.cpu.has_avx2
-            ? "active (GPU ts coalesce, grain tail-shrink, AVX2 ground pack, Ground shadow index, soil epoch cache, part cache, save pre-reserve, shader PSO cache + D3D12 compute compiler)."
-            : "active (scalar fallback; GPU ts coalesce, grain tail-shrink, Ground shadow index, soil epoch cache, part cache, save pre-reserve, shader PSO cache + D3D12 compute compiler)."
+            ? "active (GPU ts coalesce, grain tail-shrink, AVX2 ground pack, Ground shadow index, part cache, save pre-reserve, shader PSO cache + D3D12 compute compiler)."
+            : "active (scalar fallback; GPU ts coalesce, grain tail-shrink, Ground shadow index, part cache, save pre-reserve, shader PSO cache + D3D12 compute compiler)."
     );
     return DT_MOD_OK;
 }

@@ -322,6 +322,11 @@ void test_profile(GameBuild build, const TowBuildTable& profile, const char* exe
     host.reset();
     test_exported_startup(host, api);
     assert(dt_core_opt::g_core_ctx.build == build);
+    if (build == GameBuild::Build27535554) {
+        assert(dt_core_opt::g_core_ctx.vec_size_abi);
+        assert(dt_gen2_vec_size_abi == 1u);
+        assert(dt_core_opt::g_core_ctx.ground.flag_base == 0x7D8u);
+    }
     uint8_t ground[0x990]{};
     assert(dt_core_opt::ground_dimensions(ground) + 0x09C == ground + expected.width);
     assert(dt_core_opt::ground_cells(ground) + 0x0E8 == ground + expected.base_cells);
@@ -438,5 +443,6 @@ int main() {
     test_profile(GameBuild::Build27397682, kBuild27397682, kBuild27397682Sha, 6, kStaging3);
     test_profile(GameBuild::Build27427751, kBuild27427751, kBuild27427751Sha, 6, kStaging3);
     test_profile(GameBuild::Build27489676, kBuild27489676, kBuild27489676Sha, 6, kStaging3);
+    test_profile(GameBuild::Build27535554, kBuild27535554, kBuild27535554Sha, 5, kStaging3);
     test_profile(GameBuild::Build27601761, kBuild27601761, kBuild27601761Sha, 5, kStaging3);
 }

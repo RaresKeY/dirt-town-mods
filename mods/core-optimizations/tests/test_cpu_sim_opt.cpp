@@ -933,6 +933,10 @@ int main() {
         constexpr auto g276 = dt_core_opt::ground_layout(dt_core_opt::GameBuild::Build27601761);
         static_assert(g276.dimensions == 0u && g276.cells == 0x08u && g276.blocks == 0x40u);
         static_assert(g276.flag_base == 0x7D8u && g276.flag_b == 0x4D8u && g276.flag_c == 0x508u && g276.flag_d == 0x538u);
+        constexpr auto public_ground = dt_core_opt::ground_layout(dt_core_opt::GameBuild::Build27535554);
+        static_assert(public_ground.dimensions == 0u && public_ground.cells == 0x08u && public_ground.blocks == 0x40u);
+        static_assert(public_ground.flag_base == 0x7D8u && public_ground.flag_b == 0x4D8u &&
+                      public_ground.flag_c == 0x508u && public_ground.flag_d == 0x538u);
         constexpr auto g274 = dt_core_opt::ground_layout(dt_core_opt::GameBuild::Build27489676);
         static_assert(g274.blocks == 0x40u && g274.flag_base == 0x7D0u && g274.flag_b == 0x4D0u && g274.flag_c == 0x500u && g274.flag_d == 0x530u);
         constexpr auto g273 = dt_core_opt::ground_layout(dt_core_opt::GameBuild::Build27366926);

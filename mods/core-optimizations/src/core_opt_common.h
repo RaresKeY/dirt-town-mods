@@ -25,6 +25,8 @@ constexpr char kBuild27634278Sha[] =
     "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] =
     "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
+constexpr char kBuild27535554Sha[] =
+    "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
 constexpr char kBuild27489676Sha[] =
     "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] =
@@ -57,6 +59,7 @@ enum class GameBuild : uint8_t {
     Build27601761 = 9,
     Build27634278 = 10,
     Build27700264 = 11,
+    Build27535554 = 12,
 };
 
 // The dimension, cell storage, block, and GPU flag-pack fields moved independently on Staging 3/4.
@@ -77,6 +80,7 @@ constexpr GroundLayout ground_layout(GameBuild build) {
             return {0u, 0x08u, 0x28u, 0x7C0u, 0x4C0u, 0x4F0u, 0x520u};
         case GameBuild::Build27634278:
         case GameBuild::Build27601761:
+        case GameBuild::Build27535554:
             return {0u, 0x08u, 0x40u, 0x7D8u, 0x4D8u, 0x508u, 0x538u};
         case GameBuild::Build27489676:
         case GameBuild::Build27427751:

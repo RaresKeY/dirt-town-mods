@@ -211,6 +211,33 @@ constexpr TowBuildTable kBuild27601761 = {
     0x138F672u, 0x1C73DC0u,
 };
 
+constexpr TowBuildTable kBuild27535554 = {
+    27535554u, 1u,
+    0x1CFA9F0u, 0x1CFA990u,
+    // Gen-1 unused on Public 27535554
+    0u, 0u, 0u,
+    {}, {}, {},
+    {0u}, {0u},
+    0u, 0u,
+    {},
+    0u, 0u,
+    {0u, 0u, 0u},
+    {0u, 0u, 0u},
+    {0u, 0u, 0u, 0u},
+    0u, 0u, 0u,
+    {0u, 0u},
+    0u, 0u,
+    {0u, 0u},
+    {0u, 0u},
+    0u,
+    // Gen-2 factorization is inlined. Hook both solves and all three sort paths.
+    0u, 0u,
+    {0x13E7F13u, 0x13E9800u}, 0x13DF910u,
+    0x140248Au, 0x1C9C060u,
+    0x14052F1u, 0x13E3570u,
+    0x14024D2u, 0x1CFA9A0u,
+};
+
 constexpr TowBuildTable kBuild27489676 = {
     27489676u, 1u,
     0x1CFCE40u, 0x1CFCDE0u,
@@ -544,7 +571,7 @@ uint32_t configure_tow_hooks(const DtHostApi* api, const TowBuildTable* tbl, Tow
         if (pass == TowPass::Apply) {
             dt_ptr_dt_chain_alloc = api->resolve_rva(tbl->chain_alloc);
             dt_ptr_dt_chain_free = api->resolve_rva(tbl->chain_free);
-            dt_gen2_vec_size_abi = (tbl->build_id >= 27601761u) ? 1u : 0u;
+            dt_gen2_vec_size_abi = (tbl->build_id >= 27535554u) ? 1u : 0u;
         }
 
         if (tbl->gen2_factor_site != 0u) {
@@ -695,6 +722,7 @@ uint32_t init_tow_chain_opt(
         case GameBuild::Build27700264: tbl = &kBuild27700264; break;
         case GameBuild::Build27634278: tbl = &kBuild27634278; break;
         case GameBuild::Build27601761: tbl = &kBuild27601761; break;
+        case GameBuild::Build27535554: tbl = &kBuild27535554; break;
         case GameBuild::Build27489676: tbl = &kBuild27489676; break;
         case GameBuild::Build27427751: tbl = &kBuild27427751; break;
         case GameBuild::Build27397682: tbl = &kBuild27397682; break;

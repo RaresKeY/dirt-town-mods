@@ -104,6 +104,19 @@ constexpr CpuSimProfile kCpuSim27601761 = {
     {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC8u},
 };
 
+constexpr CpuSimProfile kCpuSim27535554 = {
+    0x01D2A000u, 0x002301B0u,
+    0x01CFA9F0u, 0x0050C280u, 0x0050F76Eu,
+    0x00529860u,
+    0x008F9FB0u, 0x0090B730u, 0x0090B870u, 0x0090BFE0u,
+    0x00909540u, 0x00911B60u, 0x00913850u, 0x00914620u, 0x0090D660u, 0x00915130u,
+    // Stock writes a caller-owned cache through the fourth and fifth arguments respectively.
+    0x00F10B50u, 0x010FBD70u, 0u, 0u,
+    0x3978u, 0x264E8u, 0x980u,
+    {0x57u, 0x56u, 0x53u, 0x4Cu, 0x8Bu, 0x89u, 0x58u, 0x08u, 0x00u, 0x00u},
+    {0x89u, 0xD0u, 0x31u, 0xD2u, 0x49u, 0x89u, 0xC8u},
+};
+
 constexpr CpuSimProfile kCpuSim27489676 = {
     0x01D29000u, 0x00230F10u,
     0x01CFCE40u, 0x004E4DA0u, 0x004E81DEu,
@@ -1270,6 +1283,7 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27700264) ? kCpuSim27700264
                            : (g_core_ctx.build == GameBuild::Build27634278) ? kCpuSim27634278
                            : (g_core_ctx.build == GameBuild::Build27601761) ? kCpuSim27601761
+                           : (g_core_ctx.build == GameBuild::Build27535554) ? kCpuSim27535554
                            : (g_core_ctx.build == GameBuild::Build27489676) ? kCpuSim27489676
                            : (g_core_ctx.build == GameBuild::Build27427751) ? kCpuSim27427751
                            : (g_core_ctx.build == GameBuild::Build27397682) ? kCpuSim27397682
@@ -1456,13 +1470,15 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     }
 
     // 3. Install 512-slot epoch-keyed soil-stencil cache hooks.
-    rc = api->hook_jump(
-        p.world_neighbor_wall, kExpPush8, sizeof(kExpPush8),
-        reinterpret_cast<void*>(&hook_world_neighbor_wall_height), nullptr
-    );
-    if (rc != DT_MOD_OK) {
-        core_warn("cpu_sim_opt: failed to hook World::neighborWallHeight");
-        return rc;
+    if (p.world_neighbor_wall != 0u) {
+        rc = api->hook_jump(
+            p.world_neighbor_wall, kExpPush8, sizeof(kExpPush8),
+            reinterpret_cast<void*>(&hook_world_neighbor_wall_height), nullptr
+        );
+        if (rc != DT_MOD_OK) {
+            core_warn("cpu_sim_opt: failed to hook World::neighborWallHeight");
+            return rc;
+        }
     }
 
     if (p.world_ridge_factor != 0u) {

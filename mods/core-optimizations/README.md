@@ -1,8 +1,10 @@
 # Dirt Town Core Optimizations (`core_optimizations.dll`)
 
-Runtime optimization plugin for Dirt Town builds `27601761`, `27489676`, `27427751`, `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849`, and `27140130`. It loads through the Dirt Town Native Mod Loader (`version.dll`).
+Runtime optimization plugin for Dirt Town builds `27700264`, `27634278`, `27601761`, `27535554`, `27489676`, `27427751`, `27397682`, `27366926`, `27314317`, `27290801`, `27267753`, `27184849`, and `27140130`. It loads through the Dirt Town Native Mod Loader (`version.dll`).
 
 Core Optimizations includes the GPU, CPU, pipeline cache, and tow-chain optimizations. It replaces standalone Tow-Chain Optimization. Use the same tow solver on peers that share chains. Set `DT_TOW_OPT=off` in lobbies that use stock tow physics.
+
+On Public `27535554`, the game passes a cache to both soil-stencil functions. Core leaves those functions with the game and applies the remaining CPU, GPU, shader and tow optimizations.
 
 ## Benchmarks
 
@@ -31,7 +33,7 @@ Core Optimizations includes the GPU, CPU, pipeline cache, and tow-chain optimiza
 
 ### Tow-Chain Solver (`src/tow_chain_opt.cpp`)
 
-Builds `27184849` and `27140130` use the Gen-1 solver for active-set factorization, line wrapping, contacts, and stable sorting. Public `27366926` and all supported Staging builds use the Gen-2 factorization, solve, and contact sort for the unified tow and winch solver. The plugin checks every required hook site before installing the solver. A disabled solver, an unsupported CPU, or a preflight mismatch leaves the GPU, CPU, and cache optimizations active.
+Builds `27184849` and `27140130` use the Gen-1 solver for active-set factorization, line wrapping, contacts, and stable sorting. Public `27535554`, `27366926` and all supported Staging builds use the Gen-2 factorization, solve, and contact sort for the unified tow and winch solver. The plugin checks every required hook site before installing the solver. A disabled solver, an unsupported CPU, or a preflight mismatch leaves the GPU, CPU, and cache optimizations active.
 
 ## Escape Hatches (Diagnostics / Native Windows Troubleshooting)
 - `DT_CORE_OPT=off` disables all Core Optimizations hooks, including tow.

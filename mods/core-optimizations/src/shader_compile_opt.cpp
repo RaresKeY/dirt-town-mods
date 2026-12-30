@@ -189,6 +189,20 @@ constexpr ShaderOptProfile kShaderOpt27601761 = {
     0x13C3770u, 0x1C92F08u,
 };
 
+constexpr ShaderOptProfile kShaderOpt27535554 = {
+    0x13C797Fu, 0x1436170u,
+    0x1436E30u, 0x1436E50u,
+    0x14361B0u, 0x1D1A228u,
+    0x1438910u, 0x1D1B578u,
+    0x1436190u, 0x1D1A218u,
+    0x1435E00u, 0x1D1A050u,
+    0x14388F0u, 0x1D1B568u,
+    0x1436160u, 0x1D1A200u,
+    0x1435D90u, 0x1D1A018u,
+    0x14388D0u, 0x1D1B558u,
+    0x14363F0u, 0x1D1A348u,
+};
+
 constexpr ShaderOptProfile kShaderOpt27489676 = {
     0x1422BAFu, 0x1495FF0u,
     0x1496CB0u, 0x1496CD0u,
@@ -1382,6 +1396,7 @@ uint32_t init_shader_compile_opt(const DtHostApi* api) {
     const ShaderOptProfile& p = (g_core_ctx.build == GameBuild::Build27700264) ? kShaderOpt27700264
                               : (g_core_ctx.build == GameBuild::Build27634278) ? kShaderOpt27634278
                               : (g_core_ctx.build == GameBuild::Build27601761) ? kShaderOpt27601761
+                              : (g_core_ctx.build == GameBuild::Build27535554) ? kShaderOpt27535554
                               : (g_core_ctx.build == GameBuild::Build27489676) ? kShaderOpt27489676
                               : (g_core_ctx.build == GameBuild::Build27427751) ? kShaderOpt27427751
                               : (g_core_ctx.build == GameBuild::Build27397682) ? kShaderOpt27397682
