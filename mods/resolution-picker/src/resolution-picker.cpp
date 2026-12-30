@@ -118,6 +118,7 @@ using SdlRenamePathFn = bool (WIN_ABI *)(const char*, const char*);
 constexpr char kBuild27700264Sha[] = "e657244cd510d797dbb0f9dce853051fdbb509ecb1f228be1060a4d8a7b14dcc";
 constexpr char kBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
+constexpr char kBuild27535554Sha[] = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
@@ -162,6 +163,12 @@ constexpr ResolutionBuildTable kBuild27601761 = {
     0x7E0120u, 0x13470C0u, 0x17D6810u, 0x17D6830u, 0x17D7370u, 0x12C3500u,
     0x17D6AB0u, 0x18683A0u, 0x1868A00u, 0x1877890u, 0x17D7CE0u,
     0x1ADB60u, 0xB2C59Fu, 0xB27680u, 0x11u,
+};
+
+constexpr ResolutionBuildTable kBuild27535554 = {
+    0x7FF580u, 0x13BE2D0u, 0x1849490u, 0x18494B0u, 0x1849FF0u, 0x133C440u,
+    0x1849730u, 0x18DB020u, 0x18DB680u, 0x18EA510u, 0x184A960u,
+    0x234FA0u, 0xB842C2u, 0xB83820u, 0x11u,
 };
 
 constexpr ResolutionBuildTable kBuild27366926 = {
@@ -735,6 +742,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         tbl = &kBuild27634278;
     } else if (has_sha && str_eq(api->exe_sha256, kBuild27601761Sha)) {
         tbl = &kBuild27601761;
+    } else if (has_sha && str_eq(api->exe_sha256, kBuild27535554Sha)) {
+        tbl = &kBuild27535554;
     } else if (has_sha && str_eq(api->exe_sha256, kBuild27489676Sha)) {
         tbl = &kBuild27489676;
     } else if (has_sha && str_eq(api->exe_sha256, kBuild27427751Sha)) {
@@ -756,7 +765,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, "resolution-picker", "Unsupported Dirt Town build (requires Steam build 27700264, 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping");
+        api->log(DT_LOG_WARN, "resolution-picker", "Unsupported Dirt Town build (requires Steam build 27700264, 27634278, 27601761, 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
     g_settings_fullscreen_offset = tbl->settings_fullscreen_offset;

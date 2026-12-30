@@ -4,6 +4,6 @@
 .extern dt_resolution_settings
 
 dt_resolution_settings_hook:
-    /* Stock caller at RVA 0x9E7B0F holds the active SDL_Window* in RBP. */
+    /* Each profile must select a settings caller with SDL_Window* live in RBP. */
     movq %rbp, %rcx
     jmp dt_resolution_settings

@@ -1,8 +1,11 @@
 # Dirt Town Resolution Picker
 
-Standalone native runtime plugin (`resolution_picker.dll`) for **Dirt Town** (Steam App `5275590`).
+**Source only.** Resolution Picker remains under review and excluded from
+downloads and bundles. The Public / Staging 3 `27535554` profile is for
+static verification. No in-game display changes have been tested on this build.
 
-Never modifies `dirttown.exe` on disk and composes cleanly alongside DLSS/FSR, Outline Toggle, Tow-Chain Optimization, Stock Vehicle Optimization, and community plugins.
+This native runtime plugin (`resolution_picker.dll`) adds display controls to
+**Dirt Town** (Steam App `5275590`) without modifying `dirttown.exe` on disk.
 
 ## Features
 
@@ -12,13 +15,12 @@ Never modifies `dirttown.exe` on disk and composes cleanly alongside DLSS/FSR, O
 
 ## Requirements
 
-1. Stock **Dirt Town** on Staging builds `27700264`, `27634278`, `27601761`, `27489676`, `27427751`, `27397682`, `27314317`, `27290801`, or `27267753`, Public builds `27366926` and `27184849`, or Legacy build `27140130`.
+1. Stock **Dirt Town** on Staging builds `27700264`, `27634278`, `27601761`, `27489676`, `27427751`, `27397682`, `27314317`, `27290801`, or `27267753`, Public builds `27535554`, `27366926` and `27184849`, or Legacy build `27140130`.
 2. **Dirt Town Native Mod Loader (`v0.4.0+`)** providing `version.dll`.
 3. **Linux / Steam Deck (Proton) only**: Set Steam Launch Options once to `WINEDLLOVERRIDES="version=n,b" %command%`.
 
-## Install
+## Local developer tools
 
-- **Via Native Mod Loader (Recommended)**: Click **Import Mod ZIP…**, select the release ZIP, check **Dirt Town Resolution Picker**, and click **Apply Mods to Steam**.
 - **Standalone CLI** (Python 3.10+, requires `version.dll` from Native Mod Loader):
   ```bash
   python3 install.py install "/path/to/Dirt Town"
