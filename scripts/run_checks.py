@@ -30,6 +30,8 @@ QUICK = (
     "test_mod_library",
     "test_diagnostics",
     "test_release_holds",
+    "test_public_hygiene",
+    "test_release_readiness",
 )
 LOADER = QUICK + (
     "test_backup_restore_transaction", "test_game_backup_restore",

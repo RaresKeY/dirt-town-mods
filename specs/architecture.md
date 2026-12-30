@@ -19,6 +19,13 @@ The `main` branch contains source and documentation, including reviewed README i
 - **Allowed**: Clean-room C++20/x86-64/HLSL/Python source, RVAs and struct offsets required for interoperability, original author-owned 3D mesh/audio assets (`mods/qh400-helicopter/assets/*.qh4m`, `*.wav`), SHA-256 checksum manifests, compiled clean-room `version.dll` / plugin `.dll` binaries in release ZIPs, and user-owned screenshots.
 - **Prohibited**: Decompiled game pseudocode/disassembly/symbol dumps, stock or modified `dirttown.exe`, `data.pack`, `steam_api64.dll`, stock or stock-derived DXIL shaders, extracted game icons/resources, third-party vendor binaries (`nvngx_dlss.dll`, `amd_fidelityfx_upscaler_dx12.dll`), nested archives inside release ZIPs, workstation paths, credentials, and author-only Nexus checklists.
 - **Offline-only rule**: Neither the Mod Loader, `version.dll`, nor any mod makes network requests or downloads third-party binaries (`nvngx_dlss.dll` is always supplied locally by the player and verified by SHA-256).
+- **Clean-room tests and scripts**: Tracked `tests/` and `scripts/` must remain strictly generic and self-contained, using obviously synthetic fixtures and generic structural checks (zero real credentials, personal IDs, workstation paths, or private negative-guard lists).
+
+## Release Policy & Readiness Checks
+
+- `scripts/release_policy.py` is the single source of truth for `HELD_RELEASE_MOD_IDS` and `PARTIAL_SUPPORT_BUILDS`.
+- `scripts/check_release_readiness.py` verifies `KNOWN_STOCK_BUILDS`, `KNOWN_BUILD_LABELS`, `verify_plugin_offsets.BUILD_SHAS`, `loader/stock-files*.sha256` executable digests, every `mods/*/mod.json` build/SHA matrix, `host/host_core.h` `supported_shas` buffer headroom, `loader/native-hook-catalog.json` parity, public doc currency, and generic clean-room tree/dist hygiene. Passing `--dist <dir> --check-packages` also validates every standalone mod ZIP through `loader/package_check.py`.
+- See [Release Readiness and Clean-Room Boundary](../design/release-and-clean-room.md) for the full design and planned host/loader recognition improvements.
 
 ## Release Artifacts
 

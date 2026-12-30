@@ -1072,7 +1072,7 @@ explicit permission, including on a private display.
 Use a verified private display for any test module that mixes GUI and CLI
 checks, including tests that create a withdrawn Tk window.
 
-- Linux CI covers unit tests, freestanding `version.dll` + `dlss.dll` Win64 PE compilation/link verification, and hygiene audit.
+- Linux CI covers unit tests, `scripts/check_release_readiness.py` (build-matrix/manifest/catalog parity, `host_core.h` `supported_shas` headroom, and doc currency), freestanding `version.dll` + `dlss.dll` Win64 PE compilation/link verification, and clean-room hygiene audit. Passing `--dist <dir> --check-packages` to `scripts/check_release_readiness.py` validates every shipped standalone mod ZIP through `loader/package_check.py`.
 - Windows CI builds the portable Windows x64 ZIP with `runtime/version.dll`, audits it for zero nested archives/leaks, extracts it into a path containing spaces with host Python stripped from `PATH`, and passes `Start Loader.cmd --smoke-test` (live `tkinter` window creation) + CLI commands.
 - Live NVIDIA D3D12 gameplay testing on native Windows is planned. [Roadmap](../ROADMAP.md)
 

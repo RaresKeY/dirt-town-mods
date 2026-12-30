@@ -575,14 +575,14 @@ class SaveBackupRestoreAndUninstallTests(unittest.TestCase):
             game, fake_loader, exe_sha = make_fake_stock_game(root)
             data_dir = root / "data"
             data_dir.mkdir()
-            prof = make_fake_profile(root, account_id="182971999")
+            prof = make_fake_profile(root, account_id="100000001")
             (prof / "backup" / "flower_hill-20261209-091500.save").write_bytes(
                 make_digsaveg("sites/flower_hill/flower_hill.toml", 0x550CFE12E06BF614, payload=b"ASIDE")
             )
             fake_secret_home = "C:" + "\\Users\\" + "SecretName"
             (prof / "log" / "run.20261209-091500.123.log").write_text(
-                f"save: refused, set {fake_secret_home}\\AppData\\Roaming\\Dirt Town\\182971999/saves/flower_hill.save "
-                f"aside as {fake_secret_home}\\AppData\\Roaming\\Dirt Town\\182971999/backup/flower_hill-20261209-091500.save\n",
+                f"save: refused, set {fake_secret_home}\\AppData\\Roaming\\Dirt Town\\100000001/saves/flower_hill.save "
+                f"aside as {fake_secret_home}\\AppData\\Roaming\\Dirt Town\\100000001/backup/flower_hill-20261209-091500.save\n",
                 encoding="utf-8",
             )
 
@@ -606,7 +606,7 @@ class SaveBackupRestoreAndUninstallTests(unittest.TestCase):
                 self.assertEqual(gm["save_summary"]["vf_sidecars_count"], 1)
                 for member in names:
                     body = zf.read(member).decode("utf-8", errors="ignore")
-                    self.assertNotIn("182971999", body)
+                    self.assertNotIn("100000001", body)
                     self.assertNotIn("SecretName", body)
 
     def test_cli_saves_status_backup_and_restore(self) -> None:

@@ -23,7 +23,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "loader"))
 sys.path.insert(0, str(ROOT / "scripts"))
-from release_policy import HELD_RELEASE_MOD_IDS
+from release_policy import HELD_RELEASE_MOD_IDS, PARTIAL_SUPPORT_BUILDS
 
 from build_windows_portable import linux_launcher  # noqa: E402
 from core import (  # noqa: E402
@@ -31,7 +31,7 @@ from core import (  # noqa: E402
     parse_native_manifest_json, parse_requirement_versions, parse_service_declarations, read_checksums,
 )
 from dxilpatch import inspect_dxil_patch
-from verify import BUILD_ID, verify_win64_dll  # noqa: E402
+from verify import BUILD_ID, KNOWN_BUILD_LABELS, verify_win64_dll  # noqa: E402
 
 
 VERSION = "0.7.8"
@@ -403,6 +403,22 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION, d
     return dest
 
 
+def _format_supported_builds_sentence() -> str:
+    """Build the Runtime Only README build-support summary from canonical policy tables."""
+    all_ids = sorted({bid for bid, _ in KNOWN_STOCK_BUILDS.values()}, key=int, reverse=True)
+    full_ids = [bid for bid in all_ids if bid not in PARTIAL_SUPPORT_BUILDS]
+    partial_parts = [
+        f"{KNOWN_BUILD_LABELS.get(bid, f'Build {bid}')} (partial {len(PARTIAL_SUPPORT_BUILDS[bid]) + 1}-profile support)"
+        for bid in all_ids
+        if bid in PARTIAL_SUPPORT_BUILDS
+    ]
+    full_labels = [KNOWN_BUILD_LABELS.get(bid, f"Build {bid}") for bid in full_ids]
+    summary = ", ".join(full_labels)
+    if partial_parts:
+        summary = f"{summary}, and {', '.join(partial_parts)}"
+    return f"DLL-only Runtime Only package covering {len(all_ids)} Steam builds (full 20-plugin support where noted): {summary}. "
+
+
 def build_runtime_only_zip(
     out_dir: Path,
     host_dll: Path,
@@ -415,7 +431,7 @@ def build_runtime_only_zip(
     rev = source_revision or "main"
     readme = (
         f"# Dirt Town Native Mod Runtime {version}\n\n"
-        f"DLL-only Runtime Only package for Steam Staging 4 build 27601761 (full 20-plugin support), Public and Staging 3 build 27535554 (partial 8-profile support), Public builds 27366926 and {BUILD_ID}, Staging builds 27489676, 27427751, 27397682, 27314317, 27290801 and 27267753, and Legacy build 27140130. "
+        f"{_format_supported_builds_sentence()}"
         "This single `runtime/version.dll` is the plugin host required by Dirt Town native plugins — "
         "it hooks the game in memory, checks the stock game build, leaves `dirttown.exe` unchanged on disk, "
         "and works 100% offline with zero scripts or executables.\n\n"

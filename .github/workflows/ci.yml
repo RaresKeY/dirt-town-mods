@@ -20,6 +20,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang lld llvm
       - name: Run unit tests, freestanding host & all Win64 plugin builds, and hygiene audit
         run: python3 -m unittest discover -s tests -v
+      - name: Run clean-room release readiness check
+        run: python3 scripts/check_release_readiness.py
       - name: Build runtime plugin host (version.dll), non-DXC plugin ZIPs, and sample bundle
         run: |
           python3 host/build.py --out dist/version.dll

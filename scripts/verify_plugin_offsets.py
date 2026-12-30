@@ -34,7 +34,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from release_policy import HELD_RELEASE_MOD_IDS
+from release_policy import HELD_RELEASE_MOD_IDS, PARTIAL_SUPPORT_BUILDS
 
 BUILD_SHAS: dict[str, str] = {
     "27700264": "e657244cd510d797dbb0f9dce853051fdbb509ecb1f228be1060a4d8a7b14dcc",
@@ -53,13 +53,8 @@ BUILD_SHAS: dict[str, str] = {
 }
 SHA_TO_BUILD: dict[str, str] = {v: k for k, v in BUILD_SHAS.items()}
 
-# Only these plugins have native profiles on the first 27535554 release.
-PARTIAL_PROFILES = {
-    "27535554": frozenset({
-        "asset-overlay", "flowing-water", "materials", "heavy-shaders",
-        "visual-overhaul", "outlines", "ingame-control",
-    }),
-}
+# Partial-build allowlist sourced from scripts/release_policy.py.
+PARTIAL_PROFILES = PARTIAL_SUPPORT_BUILDS
 
 
 def audited_mods(build_id: str) -> tuple[str, ...]:
