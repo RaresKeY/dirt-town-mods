@@ -12,11 +12,6 @@ import subprocess
 import sys
 import zipfile
 
-if __package__:
-    from .generate_stock_header import render_header
-else:
-    from generate_stock_header import render_header
-
 ROOT = Path(__file__).resolve().parents[1]
 SELF_PATH = Path(__file__).resolve()
 
@@ -92,6 +87,9 @@ def _load_module(name: str, path: Path, extra_paths: tuple[Path, ...] = ()):
             if text in sys.path:
                 sys.path.remove(text)
     return module
+
+
+render_header = _load_module("_dt_rr_stock_header", ROOT / "scripts/generate_stock_header.py").render_header
 
 
 def _tracked_files(repo: Path) -> list[Path]:

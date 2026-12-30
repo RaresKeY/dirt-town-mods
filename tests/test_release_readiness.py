@@ -87,6 +87,15 @@ def _make_synthetic_repo(root: Path, *, supported_shas_cap: int = 256, release_t
 
 
 class TestReleaseReadiness(unittest.TestCase):
+    def test_checker_loads_by_filename_without_a_scripts_path(self):
+        subprocess.run(
+            [sys.executable, "-I", "-B", "-c",
+             "import runpy,sys; assert callable(runpy.run_path(sys.argv[1])['render_header'])",
+             str(ROOT / "scripts/check_release_readiness.py")],
+            cwd=ROOT.parent,
+            check=True,
+        )
+
     def test_repository_build_and_manifest_parity(self):
         findings = checker.check_build_and_manifest_parity(ROOT)
         self.assertEqual(findings, [], "Parity check failed:\n" + "\n".join(findings))
