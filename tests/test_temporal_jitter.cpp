@@ -18,6 +18,7 @@ TemporalPresent dt_temporal_present{};
 uint8_t dt_mip_bias_in_scene{};
 float dt_temporal_jitter_points[2][2]{{0.25f, 0.5f}, {-0.25f, -0.5f}};
 uint64_t run_public(void* renderer, float* view);
+uint64_t run_public_27535554(void* renderer, float* view);
 uint64_t run_staging(void* renderer, float* view);
 }
 
@@ -25,7 +26,7 @@ uint64_t run_staging(void* renderer, float* view);
 // The continuation returns the stock reload so the test observes that register too.
 asm(R"(
 .text
-.globl dt_jitter_continue, run_public, run_staging
+.globl dt_jitter_continue, run_public, run_public_27535554, run_staging
 dt_jitter_continue:
     ret
 run_public:
@@ -39,6 +40,14 @@ run_public:
     mov %r12, %rax
     pop %r12
     pop %rbp
+    pop %rbx
+    ret
+run_public_27535554:
+    push %rbx
+    mov %rdi, %rbx
+    mov %rsi, %rdi
+    xor %eax, %eax
+    call dt_jitter_view_27535554
     pop %rbx
     ret
 run_staging:
@@ -67,7 +76,7 @@ int main() {
     for (int i = 0; i < 16; i += 5)
         identity[i] = identity[i + 16] = 1.0f;
 
-    for (auto run : {run_public, run_staging}) {
+    for (auto run : {run_public, run_public_27535554, run_staging}) {
         auto& present = dt_temporal_present;
         present.render_width = size[0];
         present.render_height = size[1];

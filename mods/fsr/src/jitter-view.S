@@ -6,7 +6,7 @@
  */
 .text
 
-.macro DT_JITTER_VIEW_VARIANT sym, view_reg, scratch_q, scratch_d, reload_off
+.macro DT_JITTER_VIEW_VARIANT sym, view_reg, scratch_q, scratch_d, reload_off, reload_reg
 .globl \sym
 \sym:
     .ifdef DT_TRACK_RIGID
@@ -73,7 +73,7 @@
     subps %xmm0, %xmm2
     subps %xmm1, %xmm2
     movups %xmm2, 112(\view_reg)
-    movq \reload_off(%rbx), \scratch_q
+    movq \reload_off(%rbx), \reload_reg
     jmp dt_jitter_continue
     .ifdef DT_PRESENT_TEMPORAL
 .Lcopy_unjittered_\sym:
@@ -84,15 +84,16 @@
         movups \column(\view_reg), %xmm0
         movups %xmm0, 288+\column(%r10)
     .endr
-    movq \reload_off(%rbx), \scratch_q
+    movq \reload_off(%rbx), \reload_reg
     jmp dt_jitter_continue
     .endif
 .endm
 
-DT_JITTER_VIEW_VARIANT dt_jitter_view, %r15, %r12, %r12d, 0x8f20
-DT_JITTER_VIEW_VARIANT dt_jitter_view_27184849, %r14, %r8, %r8d, 0x8f80
-DT_JITTER_VIEW_VARIANT dt_jitter_view_27267753, %rdi, %r12, %r12d, 0x9050
-DT_JITTER_VIEW_VARIANT dt_jitter_view_27397682, %rbp, %r8, %r8d, 0x9050
+DT_JITTER_VIEW_VARIANT dt_jitter_view, %r15, %r12, %r12d, 0x8f20, %r12
+DT_JITTER_VIEW_VARIANT dt_jitter_view_27184849, %r14, %r8, %r8d, 0x8f80, %r8
+DT_JITTER_VIEW_VARIANT dt_jitter_view_27267753, %rdi, %r12, %r12d, 0x9050, %r12
+DT_JITTER_VIEW_VARIANT dt_jitter_view_27397682, %rbp, %r8, %r8d, 0x9050, %r8
+DT_JITTER_VIEW_VARIANT dt_jitter_view_27535554, %rdi, %r8, %r8d, 0x9050, %rax
 
 /* Build 27601761: RBX is Renderer, View is at 0x3b0(%rsp), continuation reloads RAX from 0x9050(%rbx). */
 .globl dt_jitter_view_27601761

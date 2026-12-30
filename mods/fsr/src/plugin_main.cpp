@@ -224,6 +224,7 @@ void dt_capture_view_27601761();
 void dt_jitter_view();
 void dt_jitter_view_27184849();
 void dt_jitter_view_27397682();
+void dt_jitter_view_27535554();
 void dt_jitter_view_27267753();
 void dt_jitter_view_27601761();
 void dt_jitter_view_27634278();
@@ -261,14 +262,17 @@ void dt_upload_rigid();
 void dt_upload_rigid_27184849();
 void dt_upload_rigid_27267753();
 void dt_upload_rigid_27601761();
+void dt_upload_rigid_27535554();
 void dt_upload_skin();
 void dt_upload_skin_27184849();
 void dt_upload_skin_27267753();
 void dt_upload_skin_27601761();
+void dt_upload_skin_27535554();
 void dt_begin_tow_range();
 void dt_begin_tow_range_27184849();
 void dt_begin_tow_range_27267753();
 void dt_begin_tow_range_27601761();
+void dt_begin_tow_range_27535554();
 void dt_begin_tow_range_27634278();
 void dt_begin_tow_range_27700264();
 void dt_begin_tow_range_27489676();
@@ -281,6 +285,7 @@ void dt_end_tow_range();
 void dt_end_tow_range_27184849();
 void dt_end_tow_range_27267753();
 void dt_end_tow_range_27601761();
+void dt_end_tow_range_27535554();
 void dt_end_tow_range_27634278();
 void dt_end_tow_range_27700264();
 void dt_end_tow_range_27489676();
@@ -343,6 +348,7 @@ namespace {
 constexpr char kBuild27700264Sha[] = "e657244cd510d797dbb0f9dce853051fdbb509ecb1f228be1060a4d8a7b14dcc";
 constexpr char kBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
+constexpr char kBuild27535554Sha[] = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
@@ -489,6 +495,31 @@ constexpr TemporalBuildTable kBuild27601761 = {
     0x68u, 0x14600u, 0x14948u, 0x14960u, 0x149D0u, 0x14E44u,
     0xC4A28Au, 0xC49DA0u,
     0xC4C110u, {0x94085Eu, 0x982651u, 0x9827BDu, 0x99FEBAu, 0u, 0u},
+};
+
+constexpr TemporalBuildTable kBuild27535554 = {
+    27535554u, 0xD9FE0, 0x234FA0u, 0xDAA00,
+    0xC950B0u, 0x1C343F0u, 0x1BDD960u, 0x1BDD5B0u,
+    0xB7AA20u, 0xB83820u, 0xB7BBE0u, 0x2Cu, 0x1CD7B80u, 0x19C1460u, 0xC7B910u,
+    0x13BE2D0u, 0x133C440u, 0x13391A7u, 0xB8207Fu,
+    0xC7B8A1u, 0xC9D1F4u, 0xCBC5ADu,
+    {0x48, 0x8d, 0x84, 0x24, 0xa0, 0x03, 0x00, 0x00},
+    {0x48, 0x8b, 0x84, 0x24, 0x70, 0x00, 0x00, 0x00},
+    0xCBAA98u, 0xCA4230u,
+    0xCB6F05u, {0x48, 0x8b, 0x83, 0x50, 0x90, 0x00, 0x00},
+    0x9F3C2Au, 0x9739E9u, 0x13C72B0u,
+    0x1338F0Eu, {0x8b, 0x43, 0x2c, 0x83, 0xf8, 0x4b},
+    0xB82028u, {0xe8, 0xc3, 0x23, 0x0b, 0x01},
+    0xB84609u, 0xB7C03Du,
+    {0x93794Du, 0x93A4DDu, 0x93A5CDu, 0x93A6BDu, 0x93A7ADu, 0x9A4215u},
+    0xCBD26Du, 0xCBC5DFu,
+    {0xC96CF5u, 0xC986B2u, 0xC98936u},
+    {0xC99B07u, 0xC99B22u},
+    0xE3AA6Eu, 12u, {0x48, 0x69, 0x84, 0x24, 0xb8, 0x00, 0x00, 0x00, 0x20, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00},
+    0xE3AA57u, 9u, {0x48, 0x83, 0x84, 0x24, 0xb8, 0x00, 0x00, 0x00, 0x01, 0x00},
+    0x68u, 0x16CB0u, 0x17008u, 0x17020u, 0x17090u, 0x174BCu,
+    0xCA444Au, 0xCA3F60u,
+    0xCA62D0u, {0x96248Eu, 0x9A3FC1u, 0x9A4129u, 0x9DCEF9u, 0u, 0u},
 };
 
 constexpr TemporalBuildTable kBuild27489676 = {
@@ -799,6 +830,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         tbl = &kBuild27634278;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27601761Sha)) {
         tbl = &kBuild27601761;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27535554Sha)) {
+        tbl = &kBuild27535554;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
         tbl = &kBuild27489676;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
@@ -818,13 +851,14 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, "fsr", "Unsupported Dirt Town build (requires Steam build 27700264, 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping FSR");
+        api->log(DT_LOG_WARN, "fsr", "Unsupported Dirt Town build (requires Steam build 27700264, 27634278, 27601761, 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping FSR");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
     const bool is_27700264 = tbl->build_id == 27700264u;
     const bool is_27634278 = tbl->build_id == 27634278u;
     const bool is_27601761 = tbl->build_id == 27601761u;
+    const bool is_27535554 = tbl->build_id == 27535554u;
     const bool is_27489676 = tbl->build_id == 27489676u;
     const bool is_27427751 = tbl->build_id == 27427751u;
     const bool is_27397682 = tbl->build_id == 27397682u;
@@ -832,8 +866,11 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     const bool is_27314317 = tbl->build_id == 27314317u;
     const bool is_27290801 = tbl->build_id == 27290801u;
     const bool uses_staging_layout = tbl->build_id == 27267753u || is_27290801 || is_27314317
-        || is_27366926 || is_27397682 || is_27427751 || is_27489676 || is_27601761 || is_27634278 || is_27700264;
-    const bool uses_vec_size_abi = is_27601761 || is_27634278 || is_27700264;
+        || is_27366926 || is_27397682 || is_27427751 || is_27489676
+        || is_27535554 || is_27601761 || is_27634278 || is_27700264;
+    // Public 27535554 has counted World vectors but still uses the iterator-based TOML reader.
+    const bool uses_toml_v2 = is_27601761 || is_27634278 || is_27700264;
+    const bool uses_vec_size_abi = is_27535554 || is_27601761 || is_27634278 || is_27700264;
     const bool is_27184849 = tbl->build_id == 27184849u;
 
     dt_off_renderer_tail = tbl->off_renderer_tail;
@@ -942,6 +979,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                     : (is_27184849 ? reinterpret_cast<void*>(&dt_jitter_view_27184849) : reinterpret_cast<void*>(&dt_jitter_view)))));
     if (is_27427751 || is_27397682)
         fn_jitter = reinterpret_cast<void*>(&dt_jitter_view_27397682);
+    if (is_27535554)
+        fn_jitter = reinterpret_cast<void*>(&dt_jitter_view_27535554);
     CHECK_OK(api->hook_call(tbl->scene_post_site, tbl->scene_post_target, fn_capture, &dt_ptr_dt_stock_post), "capture_view");
     CHECK_OK(api->hook_jump(tbl->jitter_site, tbl->jitter_exp, 7, fn_jitter, &dt_ptr_dt_jitter_continue), "jitter_view");
 
@@ -962,14 +1001,14 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
             : (uses_staging_layout
                 ? reinterpret_cast<void*>(&dt_temporal_graphics_hook_27267753)
                 : (is_27184849 ? reinterpret_cast<void*>(&dt_temporal_graphics_hook_27184849) : reinterpret_cast<void*>(&dt_temporal_graphics_hook))));
-    void* fn_read = uses_vec_size_abi
+    void* fn_read = uses_toml_v2
         ? reinterpret_cast<void*>(&dt_temporal_read_settings_hook_27601761)
         : ((uses_staging_layout || is_27184849)
             ? reinterpret_cast<void*>(&dt_temporal_read_settings_hook_27184849)
             : reinterpret_cast<void*>(&dt_temporal_read_settings_hook));
     void* fn_write = is_27700264
         ? reinterpret_cast<void*>(&dt_temporal_write_settings_hook_27700264)
-        : (uses_vec_size_abi
+        : (uses_toml_v2
             ? reinterpret_cast<void*>(&dt_temporal_write_settings_hook_27601761)
             : ((uses_staging_layout || is_27184849)
                 ? reinterpret_cast<void*>(&dt_temporal_write_settings_hook_27184849)
@@ -1013,6 +1052,10 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
             : (uses_staging_layout
                 ? reinterpret_cast<void*>(&dt_upload_skin_27267753)
                 : (is_27184849 ? reinterpret_cast<void*>(&dt_upload_skin_27184849) : reinterpret_cast<void*>(&dt_upload_skin))));
+    if (is_27535554) {
+        fn_rigid = reinterpret_cast<void*>(&dt_upload_rigid_27535554);
+        fn_skin = reinterpret_cast<void*>(&dt_upload_skin_27535554);
+    }
     const uint32_t vuni = 0x135E720u + td;
     bool chained_rigid_u = false;
     for (uint32_t site : tbl->rigid_u_sites) {
@@ -1043,6 +1086,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         } else if (is_27601761) {
             fn_tb = reinterpret_cast<void*>(&dt_begin_tow_range_27601761);
             fn_te = reinterpret_cast<void*>(&dt_end_tow_range_27601761);
+        } else if (is_27535554) {
+            fn_tb = reinterpret_cast<void*>(&dt_begin_tow_range_27535554);
+            fn_te = reinterpret_cast<void*>(&dt_end_tow_range_27535554);
         } else if (is_27489676) {
             fn_tb = reinterpret_cast<void*>(&dt_begin_tow_range_27489676);
             fn_te = reinterpret_cast<void*>(&dt_end_tow_range_27489676);

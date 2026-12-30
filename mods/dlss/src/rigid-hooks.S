@@ -36,6 +36,18 @@ dt_upload_rigid_27267753:
     ret
 .seh_endproc
 
+.globl dt_upload_rigid_27535554
+.seh_proc dt_upload_rigid_27535554
+dt_upload_rigid_27535554:
+    subq $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
+    movq %rsi, 32(%rsp)
+    call dt_track_mesh_uniform
+    addq $40, %rsp
+    ret
+.seh_endproc
+
 .seh_proc dt_upload_rigid_27601761
 dt_upload_rigid_27601761:
     # Build 27601761: RBX is the draw record at the merged uniform callsite.
@@ -81,6 +93,18 @@ dt_upload_skin_27267753:
     .seh_stackalloc 40
     .seh_endprologue
     movq %r12, 32(%rsp)
+    call dt_track_skin_uniform
+    addq $40, %rsp
+    ret
+.seh_endproc
+
+.globl dt_upload_skin_27535554
+.seh_proc dt_upload_skin_27535554
+dt_upload_skin_27535554:
+    subq $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
+    movq %rsi, 32(%rsp)
     call dt_track_skin_uniform
     addq $40, %rsp
     ret
@@ -193,59 +217,56 @@ DT_TOW_RANGE_VARIANTS _27397682, %r14, 0x48, 0x58, 0x16f84, 0x16790, 0x16798, 0x
 DT_TOW_RANGE_VARIANTS _27427751, %r14, 0x48, 0x58, 0x17144, 0x16950, 0x16958, 0x420, 0x0f83e0f83e0f83e1
 DT_TOW_RANGE_VARIANTS _27489676, %r14, 0x68, 0x78, 0x171e4, 0x169f0, 0x169f8, 0x420, 0x0f83e0f83e0f83e1
 
-/* Build 27601761: World vectors use {data, count, cap} instead of {begin, end, cap}.
- * tow_begin hooks `imul rax, [rsp+0x80], 0x420` (12B) at 0xDBEAE4, leaves rax = idx*0x420,
- * and continues at `add rax, [rbp+0xf6b0]` (0xDBEAF0).
- * tow_end hooks `add qword ptr [rsp+0x80], 1` (9B) at 0xDBEACD, preserves rdx (tow count),
- * converts draw count deltas to byte offsets (* 0x120), and resets the sentinel to avoid
- * double-recording when the `r12 <= 1` shortcut jumps directly to 0xDBEACD. */
-.globl dt_begin_tow_range_27601761, dt_end_tow_range_27601761
-dt_begin_tow_range_27601761:
-    imulq $0x420, 0x80(%rsp), %rax
+# The stock continuation adds the tow vector base to RAX. Counted draw vectors
+# need byte offsets for replay, even when the vector relocates while drawing.
+.macro DT_COUNTED_TOW build, world, idx_rsp, idx_pushed, tow_data, tick, draw_count
+.globl dt_begin_tow_range_\build, dt_end_tow_range_\build
+dt_begin_tow_range_\build:
+    imulq $0x420, \idx_rsp(%rsp), %rax
     pushq %r10
     pushq %r11
     pushq %rcx
-    movq 0xf6b0(%rbp), %r11
+    movq \tow_data(\world), %r11
     addq %rax, %r11
     leaq dt_tow_ranges(%rip), %r10
-    cmpq $0, 0x98(%rsp)
-    jne .Ltow_start_27601761
-    movq %rbp, (%r10)
+    cmpq $0, \idx_pushed(%rsp)
+    jne .Ltow_start_\build
+    movq \world, (%r10)
     movl $0, 24(%r10)
-    movl 0x14e44(%rbp), %ecx
+    movl \tick(\world), %ecx
     movl %ecx, 28(%r10)
-.Ltow_start_27601761:
-    movq 0x14608(%rbp), %rcx
+.Ltow_start_\build:
+    movq \draw_count(\world), %rcx
     movq %rcx, 8(%r10)
     movl 0xd0(%r11), %ecx
     movl %ecx, 16(%r10)
-    movl 0x98(%rsp), %ecx
+    movl \idx_pushed(%rsp), %ecx
     shll $8, %ecx
     movb (%r11), %cl
     cmpb $2, (%r11)
-    jne .Ltow_store_source_27601761
+    jne .Ltow_store_source_\build
     cmpb $4, 8(%r11)
-    jne .Ltow_store_source_27601761
+    jne .Ltow_store_source_\build
     orl $0x80000000, %ecx
-.Ltow_store_source_27601761:
+.Ltow_store_source_\build:
     movl %ecx, 20(%r10)
     popq %rcx
     popq %r11
     popq %r10
     jmp dt_tow_begin_continue
 
-dt_end_tow_range_27601761:
+dt_end_tow_range_\build:
     pushq %r10
     pushq %r11
     pushq %r9
     leaq dt_tow_ranges(%rip), %r10
     movl 24(%r10), %r11d
     cmpl $64, %r11d
-    jae .Ltow_continue_27601761
-    movq 0x14608(%rbp), %r8
+    jae .Ltow_continue_\build
+    movq \draw_count(\world), %r8
     movq 8(%r10), %r9
     cmpq %r9, %r8
-    jbe .Ltow_continue_27601761
+    jbe .Ltow_continue_\build
     leaq (%r11,%r11,2), %r11
     leaq 32(%r10,%r11,8), %r11
     leaq (%r9,%r9,8), %r9
@@ -257,13 +278,18 @@ dt_end_tow_range_27601761:
     movq 16(%r10), %r8
     movq %r8, 16(%r11)
     incl 24(%r10)
-.Ltow_continue_27601761:
+.Ltow_continue_\build:
+    # A skipped tow can reach this hook again without a new begin.
     movq $-1, 8(%r10)
     popq %r9
     popq %r11
     popq %r10
-    addq $1, 0x80(%rsp)
+    addq $1, \idx_rsp(%rsp)
     jmp dt_tow_end_continue
+.endm
+
+DT_COUNTED_TOW 27535554, %r12, 0xb8, 0xd0, 0x10f70, 0x174bc, 0x16cb8
+DT_COUNTED_TOW 27601761, %rbp, 0x80, 0x98, 0xf6b0, 0x14e44, 0x14608
 
 /* Build 27634278: World vectors use {data, count, cap} and tow vector lives behind World+0xDFA0.
  * tow_begin hooks `imul rax, [rsp+0x90], 0x420` (12B) at 0xD86BE8, uses live RCX ([rsp+0xf8]),

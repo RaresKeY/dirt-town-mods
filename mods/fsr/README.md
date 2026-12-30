@@ -26,14 +26,16 @@ Works on AMD, Intel, and NVIDIA D3D12 GPUs without modifying `dirttown.exe` on d
 
 ## Requirements
 
-1. Stock **Dirt Town** on Public builds `27366926` or `27184849`, Staging builds `27700264`, `27634278`, `27601761`, `27489676`, `27427751`, `27397682`, `27314317`, `27290801` or `27267753`, or Legacy build `27140130`.
-2. **Dirt Town Native Mod Loader (`v0.7.4+` for the latest Public and Staging builds)** providing `version.dll`.
+1. Stock **Dirt Town** on Public and Staging 3 build `27535554`, earlier Public builds `27366926` or `27184849`, Staging builds `27700264`, `27634278`, `27601761`, `27489676`, `27427751`, `27397682`, `27314317`, `27290801` or `27267753`, or Legacy build `27140130`.
+2. **Dirt Town Universal Mod Loader** with a host for your game build, providing `version.dll`.
 3. User-supplied **`amd_fidelityfx_upscaler_dx12.dll`** downloaded locally by you from [AMD FidelityFX SDK 2.4.0 (Windows x64)](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/7539ae8b6568ad29ed78a753404351daf3b5cca7) (place inside `mods/fsr/` or next to `dirttown.exe`):
    - Expected SHA-256: `aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace`
    - Never bundled and never downloaded by this mod or the Mod Loader (100% offline verification).
 4. **Linux / Steam Deck (Proton) only**: Set Steam Launch Options once to `WINEDLLOVERRIDES="version=n,b" %command%`.
 
 ## Install
+
+For Public or Staging 3 build `27535554`, use Temporal FSR `0.4.7` or later. Keep the native `mod.json` manifest intact. The loader checks the game executable and the provider DLL separately.
 
 - **Via Native Mod Loader (Recommended)**: Import the release ZIP, check **Dirt Town Temporal FSR** (uncheck DLSS if imported), select your local `amd_fidelityfx_upscaler_dx12.dll`, and click **Apply Mods to Steam**.
 - **Standalone CLI** (Python 3.10+, requires `version.dll` from Native Mod Loader):
