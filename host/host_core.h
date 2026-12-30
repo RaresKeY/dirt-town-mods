@@ -1219,8 +1219,11 @@ inline bool parse_package_requirements(const char* json_text, DiscoveredPlugin& 
     const char* required = find_json_member(json_text, "requires_services", &unique);
     if (!unique)
         return false;
-    if (!floors && !provided && !required)
-        return true;
+    if (!floors && !provided && !required) {
+        const char* deps = find_json_member(json_text, "requires", &unique);
+        return unique && (!deps || extract_json_array_raw_in(
+            json_text, "requires", out.requires_list, sizeof(out.requires_list)));
+    }
     const char* schema = find_json_member(json_text, "schema", &unique);
     if (!unique || !schema || schema[0] != '2' || !is_json_delim(schema[1]))
         return false;
@@ -1284,8 +1287,10 @@ inline bool parse_plugin_manifest(
 ) {
     if (!json_text || !dir_id || !is_safe_segment(dir_id))
         return false;
-    const char* plugin_obj = find_json_member(json_text, "plugin");
-    if (!plugin_obj || *plugin_obj != '{')
+    bool unique = true;
+    const char* plugin_obj = find_json_member(json_text, "plugin", &unique);
+    if (!unique || !plugin_obj || *plugin_obj != '{'
+        || !find_json_member(plugin_obj, "dll", &unique) || !unique)
         return false;
     char dll_rel[128];
     if (!extract_json_string_in(plugin_obj, "dll", dll_rel, sizeof(dll_rel)) || !is_safe_segment(dll_rel))
@@ -1301,8 +1306,10 @@ inline bool parse_plugin_manifest(
     extract_json_string_in(json_text, "steam_build_id", out.req_build, sizeof(out.req_build));
     if (!parse_build_requirements(json_text, out))
         return false;
-    extract_json_array_raw_in(json_text, "conflicts", out.conflicts, sizeof(out.conflicts));
-    extract_json_array_raw_in(json_text, "requires", out.requires_list, sizeof(out.requires_list));
+    const char* conflicts = find_json_member(json_text, "conflicts", &unique);
+    if (!unique || (conflicts && !extract_json_array_raw_in(
+            json_text, "conflicts", out.conflicts, sizeof(out.conflicts))))
+        return false;
     if (!parse_package_requirements(json_text, out))
         return false;
     extract_json_array_raw_in(json_text, "recommended", out.recommended_list, sizeof(out.recommended_list));

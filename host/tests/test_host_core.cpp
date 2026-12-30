@@ -80,7 +80,15 @@ static void test_build_requirements() {
     assert(parse_version_test_mod("test", prefix + entries + '"' + last + R"("])", mod));
     assert(plugin_supports_exe(mod, last.c_str()));
     assert(!plugin_supports_exe(mod, std::string(64, 'c').c_str()));
-    for (auto invalid : {R"("supported_exe_sha256":{})", R"("supported_exe_sha256":[])",
+    assert(parse_version_test_mod("test", R"("allow_unknown_build":true,"supported_exe_sha256":[])", mod));
+    assert(!parse_version_test_mod("test", prefix + '"' + hash + R"(",])", mod));
+    assert(!parse_version_test_mod("test", prefix + '"' + hash + R"("],"supported_exe_sha256":[])", mod));
+    assert(!parse_version_test_mod("test", R"("conflicts":[")" + std::string(2305, 'a') + R"("])", mod));
+    assert(!parse_version_test_mod("test", R"("requires":[")" + std::string(1025, 'a') + R"("])", mod));
+    assert(!parse_plugin_manifest(R"({"plugin":{"dll":"a.dll","dll":"b.dll"}})", "test", mod));
+    for (auto invalid : {R"("plugin":{"dll":"b.dll"})", R"("conflicts":{})", R"("requires":{})",
+                         R"("requires":[],"requires":[])", R"("conflicts":[],"conflicts":[])",
+                         R"("supported_exe_sha256":{})", R"("supported_exe_sha256":[])",
                          R"("stock_exe_sha256":"bad")", R"("allow_unknown_build":"false")",
                          R"("allow_unknown_build":true,"allow_unknown_build":false)"})
         assert(!parse_version_test_mod("test", invalid, mod));
