@@ -7,6 +7,10 @@
  * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
  */
 
+#ifndef DT_VEHICLE_FRAMEWORK_VERSION
+#define DT_VEHICLE_FRAMEWORK_VERSION "development"
+#endif
+
 #include "dt_avatar_tools.h"
 #include "dt_control_settings_file.h"
 #include "dt_controls_ui_api.h"
@@ -8881,7 +8885,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     if (api->log) {
         api->log(DT_LOG_INFO, kLogTag,
-                 "Dirt Town Vehicle Framework v0.2.8 initialized (Jolt Dynamic Chassis, Embedded 48 kHz Engine+SFX Mixer, Multi-Roller Tracks, 16p MP)");
+                 "Dirt Town Vehicle Framework v" DT_VEHICLE_FRAMEWORK_VERSION " initialized (Jolt Dynamic Chassis, Embedded 48 kHz Engine+SFX Mixer, Multi-Roller Tracks, 16p MP)");
     }
     return DT_MOD_OK;
 }

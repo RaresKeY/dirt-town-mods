@@ -12,6 +12,7 @@ vehicle_framework.dll.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -32,11 +33,10 @@ def _pe_metadata_link_args(work_dir: Path, dll_name: str) -> list[str]:
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             return mod.pe_link_args_for_mod(MOD_DIR, work_dir, dll_name)
-    import json as _json
     import os as _os
     import re as _re
     import shutil as _shutil
-    meta = _json.loads((MOD_DIR / "mod.json").read_text(encoding="utf-8")) if (MOD_DIR / "mod.json").is_file() else {}
+    meta = json.loads((MOD_DIR / "mod.json").read_text(encoding="utf-8")) if (MOD_DIR / "mod.json").is_file() else {}
     ver = str(meta.get("version") or "0.7.4")
     nums = [min(int(p, 10), 65535) for p in _re.findall(r"\d+", ver)[:4]]
     while len(nums) < 4:
@@ -183,6 +183,7 @@ def emit_embedded_shaders_header(shaders: dict[str, Path], out_header: Path) -> 
 def build_vehicle_framework_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
     output_dll = output_dll.expanduser().resolve()
     output_dll.parent.mkdir(parents=True, exist_ok=True)
+    version = json.loads((MOD_DIR / "mod.json").read_text(encoding="utf-8"))["version"]
     inc_flags: list[str] = []
     if (MOD_DIR / "sdk").is_dir():
         inc_flags.append(f"-I{MOD_DIR / 'sdk'}")
@@ -205,6 +206,7 @@ def build_vehicle_framework_dll(output_dll: Path, shaders: dict[str, Path]) -> P
                 "-ffunction-sections", "-fdata-sections",
                 "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
                 f"-I{work}", *inc_flags, f"-I{SRC_DIR}",
+                "-DDT_VEHICLE_FRAMEWORK_VERSION=" + json.dumps(version, ensure_ascii=True),
                 "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
                 "-c", str(SRC_DIR / "plugin_main.cpp"), "-o", str(obj),
@@ -221,6 +223,8 @@ def build_vehicle_framework_dll(output_dll: Path, shaders: dict[str, Path]) -> P
             ],
             check=True,
         )
+    if f"Vehicle Framework v{version} initialized".encode() not in output_dll.read_bytes():
+        raise RuntimeError("Vehicle Framework startup banner does not match mod.json")
     return output_dll
 
 
