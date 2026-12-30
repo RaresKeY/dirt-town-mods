@@ -68,6 +68,20 @@ class SteamPanelTests(unittest.TestCase):
         import ui
 
         app = QApplication.instance() or QApplication([])
+        for width in (1020, 700):
+            with self.subTest(width=width):
+                screen = SimpleNamespace(availableGeometry=lambda: QRect(0, 0, width, 900))
+                with patch.object(ui.Window, "screen", return_value=screen):
+                    narrow = ui.Window(self.kit, self.data, LOADER)
+                self.addCleanup(narrow.close)
+                narrow.show()
+                app.processEvents()
+                self.assertLessEqual(narrow.width(), width)
+                if width == 700:
+                    bar = narrow.centralWidget().horizontalScrollBar()
+                    self.assertGreater(bar.maximum(), 0)
+                    self.assertTrue(bar.isVisible())
+                narrow.close()
         screen = SimpleNamespace(availableGeometry=lambda: QRect(0, 0, 1280, 540))
         with patch.object(ui.Window, "screen", return_value=screen):
             window = ui.Window(self.kit, self.data, LOADER)

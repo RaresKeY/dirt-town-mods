@@ -3099,7 +3099,7 @@ class Window(QMainWindow):
             self.resize(min(1120, available.width()), min(780, available.height()))
         else:
             self.setCentralWidget(root)
-            self.resize(self.width(), min(self.height(), available.height()))
+            self.resize(min(self.width(), available.width()), min(self.height(), available.height()))
 
         self.mod_list.currentRowChanged.connect(self.on_select_mod)
         self.mod_list.itemChanged.connect(self.on_checks_changed)
