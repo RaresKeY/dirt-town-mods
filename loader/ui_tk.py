@@ -2423,8 +2423,34 @@ class TkLoaderApp:
             self.media_showcase,
         )
 
-        # Bottom Zone: Always-Visible Steam Installation, Provider DLLs & Deployment Log
-        install_wrap = tk.Frame(right_paned, bg=INSTALL_BG, padx=16, pady=10)
+        install_view = tk.Frame(right_paned, bg=INSTALL_BG)
+        install_view.columnconfigure(0, weight=1)
+        install_view.rowconfigure(0, weight=1)
+        canvas = self._install_canvas = tk.Canvas(install_view, bg=INSTALL_BG, highlightthickness=0, bd=0)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scroll_style = {
+            "bg": "#656565", "activebackground": "#929292", "troughcolor": INSTALL_BG,
+            "width": round(12 * self.scale), "relief": "flat", "bd": 0, "highlightthickness": 0,
+        }
+        vbar = tk.Scrollbar(install_view, command=canvas.yview, **scroll_style)
+        vbar.grid(row=0, column=1, sticky="ns")
+        hbar = tk.Scrollbar(install_view, orient="horizontal", command=canvas.xview, **scroll_style)
+
+        def _sync_horizontal_bar(first, last) -> None:
+            hbar.set(first, last)
+            if float(first) > 0.0 or float(last) < 1.0:
+                hbar.grid(row=1, column=0, sticky="ew")
+            else:
+                hbar.grid_remove()
+
+        canvas.configure(yscrollcommand=vbar.set, xscrollcommand=_sync_horizontal_bar)
+
+        # A grid minimum fills a tall viewport without capping the natural size
+        # when Advanced, health warnings or provider fields appear later.
+        content = tk.Frame(canvas, bg=INSTALL_BG)
+        canvas.create_window(0, 0, window=content, anchor="nw")
+        install_wrap = tk.Frame(content, bg=INSTALL_BG, padx=16, pady=10)
+        install_wrap.grid(row=0, column=0, sticky="nsew")
         self._install_pane = install_wrap
 
         install_hdr = tk.Frame(install_wrap, bg=INSTALL_BG)
@@ -2500,7 +2526,8 @@ class TkLoaderApp:
         self.badge_var = tk.StringVar(value="Not checked")
         self._status_row = tk.Frame(self._form_frame, bg=INSTALL_BG)
         self._status_row.pack(fill="x", pady=(0, 5))
-        tk.Label(self._status_row, text="Status", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="nw").pack(side="left")
+        status_label = tk.Label(self._status_row, text="Status", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="nw")
+        status_label.pack(side="left")
         self.badge_lbl = tk.Label(
             self._status_row, textvariable=self.badge_var, bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9),
             justify="left", anchor="w", wraplength=420,
@@ -2597,14 +2624,24 @@ class TkLoaderApp:
         tk.Frame(install_wrap, bg=BORDER, height=1).pack(fill="x", pady=(4, 5))
         tk.Label(install_wrap, text="DEPLOYMENT LOG", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 8, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
         self.log = tk.Text(
-            install_wrap, bg=FIELD, fg="#d2d2d2", insertbackground=FG, height=5,
+            install_wrap, bg=FIELD, fg="#d2d2d2", insertbackground=FG, height=5, width=1,
             font=(MONO_FONT, 9),
             highlightbackground=BORDER, highlightthickness=1, relief="flat", state="disabled", padx=8, pady=5,
         )
         self.log.pack(fill="both", expand=True)
 
-        right_paned.add(right_wrap, minsize=round(220 * self.scale), height=round(415 * self.scale))
-        right_paned.add(install_wrap, minsize=round(185 * self.scale), height=round(240 * self.scale))
+        def _resize_install_view(event) -> None:
+            content.columnconfigure(0, minsize=event.width)
+            content.rowconfigure(0, minsize=event.height)
+            self.badge_lbl.configure(wraplength=max(160, event.width - status_label.winfo_reqwidth() - 36))
+
+        canvas.bind("<Configure>", _resize_install_view)
+        content.bind("<Configure>", lambda e: canvas.configure(scrollregion=(0, 0, e.width, e.height)))
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            root.bind(sequence, self._on_install_mousewheel, add="+")
+        root.bind("<FocusIn>", self._reveal_install_focus, add="+")
+        right_paned.add(right_wrap, minsize=round(145 * self.scale), height=round(355 * self.scale), stretch="always")
+        right_paned.add(install_view, minsize=round(145 * self.scale), height=round(300 * self.scale), stretch="always")
 
         def _sync_wrap(event) -> None:
             total_w = max(240, event.width - 36)
@@ -2612,7 +2649,6 @@ class TkLoaderApp:
             col_w = max(200, total_w - 332) if has_media else total_w
             self.summary_lbl.configure(wraplength=col_w)
             self.mp_note_lbl.configure(wraplength=max(140, col_w - 96))
-            self.badge_lbl.configure(wraplength=max(160, total_w - 115))
             self._sync_right_scrollregion()
 
         self._right.bind("<Configure>", _sync_wrap, add="+")
@@ -2692,8 +2728,33 @@ class TkLoaderApp:
         if canvas_h > 1 and req_h <= canvas_h:
             self._right_canvas.yview_moveto(0.0)
 
+    def _reveal_install_focus(self, event) -> None:
+        canvas = self._install_canvas
+        widget = event.widget
+        if not str(widget).startswith(f"{self._install_pane}."):
+            return
+        x = widget.winfo_rootx() - canvas.winfo_rootx()
+        y = widget.winfo_rooty() - canvas.winfo_rooty()
+        space_x = canvas.winfo_width() - widget.winfo_width()
+        space_y = canvas.winfo_height() - widget.winfo_height()
+        if x < 0 or x > space_x:
+            canvas.xview_moveto((canvas.canvasx(0) + x - max(0, space_x // 2)) / self._install_pane.winfo_width())
+        if y < 0 or y > space_y:
+            canvas.yview_moveto((canvas.canvasy(0) + y - max(0, space_y // 2)) / self._install_pane.winfo_height())
+
+    def _on_install_mousewheel(self, event) -> str | None:
+        if event.widget is self.log:
+            return None
+        if event.widget is self._install_canvas or str(event.widget).startswith(f"{self._install_canvas}."):
+            return self._scroll_canvas(self._install_canvas, event)
+        return None
+
     def _on_right_mousewheel(self, event) -> str:
-        top, bottom = self._right_canvas.yview()
+        return self._scroll_canvas(self._right_canvas, event)
+
+    @staticmethod
+    def _scroll_canvas(canvas: tk.Canvas, event) -> str:
+        top, bottom = canvas.yview()
         if top <= 0.0 and bottom >= 1.0:
             return "break"
         num = getattr(event, "num", None)
@@ -2706,7 +2767,7 @@ class TkLoaderApp:
             if raw == 0:
                 return "break"
             delta = -1 if raw > 0 else 1
-        self._right_canvas.yview_scroll(delta, "units")
+        canvas.yview_scroll(delta, "units")
         return "break"
 
     def _bind_right_mousewheel(self, *widgets: tk.Misc) -> None:

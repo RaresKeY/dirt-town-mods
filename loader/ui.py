@@ -2789,8 +2789,9 @@ class Window(QMainWindow):
         install_scroll = QScrollArea(objectName="installScroll")
         install_scroll.setFrameShape(QFrame.Shape.NoFrame)
         install_scroll.setWidgetResizable(True)
-        install_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._scroll_filters.append(_QuietScrollFilter(install_scroll, install_scroll.verticalScrollBar()))
+        # A clipped form needs a visible scroll affordance even before hover.
+        for bar in (install_scroll.verticalScrollBar(), install_scroll.horizontalScrollBar()):
+            bar.setProperty("scrollActive", True)
 
         install_pane = QFrame(objectName="installPane")
         fields = QVBoxLayout(install_pane)
@@ -3019,9 +3020,8 @@ class Window(QMainWindow):
 
         install_scroll.setWidget(install_pane)
         self.right_splitter.addWidget(install_scroll)
-        self.right_splitter.setStretchFactor(0, 62)
-        self.right_splitter.setStretchFactor(1, 38)
-        self.right_splitter.setSizes([415, 240])
+        available = self.screen().availableGeometry()
+        self.right_splitter.setSizes([355, 300] if available.height() < self.height() else [415, 240])
 
         splitter.addWidget(self.right_splitter)
         splitter.setSizes([335, 785])
@@ -3082,13 +3082,16 @@ class Window(QMainWindow):
         self.status = QLabel("Ready.", objectName="message")
         self.status.setWordWrap(True)
         frame.addWidget(self.status)
-        available = self.screen().availableGeometry()
-        if self.scale_combo.currentIndex() > 0 and (available.width() < 1000 or available.height() < 640):
-            # Keep the scale selector and footer reachable after moving to a smaller display.
+        # Platform scaling alone can leave less room than the normal window minimum.
+        zoomed = self.scale_combo.currentIndex() > 0
+        if (available.width() < self.minimumWidth() or available.height() < self.minimumHeight()
+                or (zoomed and (available.width() < 1000 or available.height() < 640))):
             hl.insertWidget(0, self.scale_combo)
             viewport = QScrollArea()
             viewport.setFrameShape(QFrame.Shape.NoFrame)
             viewport.setWidgetResizable(True)
+            for bar in (viewport.verticalScrollBar(), viewport.horizontalScrollBar()):
+                bar.setProperty("scrollActive", True)
             root.setMinimumSize(1000, 640)
             viewport.setWidget(root)
             self.setMinimumSize(300, 240)
@@ -3096,6 +3099,7 @@ class Window(QMainWindow):
             self.resize(min(1120, available.width()), min(780, available.height()))
         else:
             self.setCentralWidget(root)
+            self.resize(self.width(), min(self.height(), available.height()))
 
         self.mod_list.currentRowChanged.connect(self.on_select_mod)
         self.mod_list.itemChanged.connect(self.on_checks_changed)
