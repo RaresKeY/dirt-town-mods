@@ -53,7 +53,7 @@ def audited_mods(build_id: str) -> tuple[str, ...]:
 WORKSHOP_BUILDS = frozenset({"27700264", "27634278", "27601761", "27535554", "27489676", "27427751", "27397682", "27366926"})
 SLOT_PATCH_BUILDS = {
     "patch_staging_slot_bytes": frozenset({"27314317", "27290801", "27267753"}),
-    "patch_v02_slot_bytes": WORKSHOP_BUILDS - {"27700264", "27634278", "27601761"},
+    "patch_v02_slot_bytes": WORKSHOP_BUILDS - {"27700264", "27634278", "27601761", "27535554"},
     "patch_27397682_slot_bytes": frozenset({"27397682"}),
     "patch_27427751_slot_bytes": frozenset({"27427751"}),
     "patch_27489676_slot_bytes": frozenset({"27489676"}),
@@ -167,7 +167,7 @@ CHAIN_TABLES = {
 
 
 def roster_window(build_id: str) -> int:
-    return 0x470 if build_id in ("27700264", "27634278", "27601761", "27489676", "27427751", "27397682") else 0x350
+    return 0x470 if build_id in ("27700264", "27634278", "27601761", "27535554", "27489676", "27427751", "27397682") else 0x350
 
 
 def pose_window(build_id: str) -> int:
@@ -802,9 +802,9 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                             if rva == 0:
                                 if staging_slot_patch:
                                     raise ValueError("Staging slot patch is missing its profile address")
-                                # Only allow the verified 27601761/27634278/27700264 omitted steam_dial dirty-cap site.
+                                # Only allow the verified count-vector builds with omitted steam_dial dirty-cap site.
                                 if (
-                                    build_id in ("27700264", "27634278", "27601761")
+                                    build_id in ("27700264", "27634278", "27601761", "27535554")
                                     and mod == "multiplayer-optimizations"
                                     and fname == "mp_terrain_opt.cpp"
                                     and rva_expr.strip() == "rva"
@@ -831,7 +831,7 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                     elif kind == "hook_jump":
                         rva_expr, exp_expr, len_expr, _rep_expr, _cont_expr = args
                         # Staging 3, 4 & 5 fold the standalone Steam ID lookup into read2.
-                        if (mod == "multiplayer-optimizations" and build_id in ("27700264", "27634278", "27601761", "27489676", "27427751", "27397682")
+                        if (mod == "multiplayer-optimizations" and build_id in ("27700264", "27634278", "27601761", "27535554", "27489676", "27427751", "27397682")
                                 and rva_expr.strip() == "p.steam_id_lookup_guard"
                                 and resolve_scalar(rva_expr) == 0):
                             continue
@@ -843,12 +843,13 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                         exp_b = exp_b[:n]
                         for rva in resolve_rvas(rva_expr, m.start()):
                             if rva == 0:
-                                # Only allow the verified 27601761/27634278/27700264 omitted world_ridge_factor hook.
+                                # The stock ridge function has a fifth cache argument on these builds.
                                 if (
-                                    build_id in ("27700264", "27634278", "27601761")
+                                    build_id in ("27700264", "27634278", "27601761", "27535554")
                                     and mod == "core-optimizations"
                                     and fname == "cpu_sim_opt.cpp"
-                                    and rva_expr.strip() == "p.world_ridge_factor"
+                                    and (rva_expr.strip() == "p.world_ridge_factor"
+                                         or (build_id == "27535554" and rva_expr.strip() == "p.world_neighbor_wall"))
                                 ):
                                     continue
                                 raise ValueError(
@@ -1302,7 +1303,7 @@ def verify_disassembly_struct_contracts(
     p0c_subvecs = int(terr["off_pkt0c_subvecs"])  # type: ignore[arg-type]
     p0c_trail = int(terr["off_pkt0c_trailing"])  # type: ignore[arg-type]
     staging = build_id in EXPANDED_BUILDS
-    p0c_reg = "%r12" if build_id == "27700264" else ("%rdi" if build_id in ("27634278", "27601761") else ("%r14" if staging else "%r12"))
+    p0c_reg = "%r12" if build_id == "27700264" else ("%rdi" if build_id in ("27634278", "27601761", "27535554") else ("%r14" if staging else "%r12"))
     p0c_checks = [
         (f"cells +0x{p0c_cells:x}", rf"0x{p0c_cells:x}\({p0c_reg}\)"),
         (f"floats +0x{p0c_floats:x}", rf"0x{p0c_floats:x}\({p0c_reg}\)"),
@@ -1310,12 +1311,12 @@ def verify_disassembly_struct_contracts(
         (f"trailing +0x{p0c_trail:x}", rf"0x{p0c_trail:x}\({p0c_reg}\)"),
     ]
     if int(terr["pkt0c_hdr_bytes"]) == 17:  # type: ignore[arg-type]
-        hdr_op = r"(?:leaq|movl)" if build_id in ("27700264", "27634278", "27601761") else r"leaq"
+        hdr_op = r"(?:leaq|movl)" if build_id in ("27700264", "27634278", "27601761", "27535554") else r"leaq"
         p0c_checks.append(("extra u32 header field +0x10", rf"{hdr_op}\s+0x10\({p0c_reg}\)"))
     expect_dis(
         f"SerializePkt0C hdr={terr['pkt0c_hdr_bytes']}B cells=+0x{p0c_cells:X} trail=+0x{p0c_trail:X}",
         int(terr["serialize_pkt0c"]),  # type: ignore[arg-type]
-        0x3A0 if build_id == "27700264" else (0x360 if build_id in ("27634278", "27601761") else 0x2B0),
+        0x3A0 if build_id == "27700264" else (0x360 if build_id in ("27634278", "27601761", "27535554") else 0x2B0),
         p0c_checks,
     )
 
@@ -1448,12 +1449,32 @@ def verify_disassembly_struct_contracts(
             [("world->tick +0x14e44 -> %ebp", r"movl\s+0x14e44\(%rcx\),\s*%ebp"), ("bed_seq -> %edi", r"movl\s+\(%r8,%rax,4\),\s*%edi")],
         )
 
+    if build_id == "27535554":
+        expect_dis(
+            "mp_cap_16p SID2 not_host branch target (0xC15D3F)",
+            0xC15E40,
+            0x20,
+            [(f"je 0x{pe.image_base + 0xC15D3F:x}", rf"je\s+0x{pe.image_base + 0xC15D3F:x}\b")],
+        )
+        expect_dis(
+            "mp_cap_16p SID3 peer_status World* in %rsi (+0x15F10)",
+            0xC2C868,
+            0x20,
+            [("World::steam_ids 0x15f10(%rsi,%rdx,8)", r"0x15f10\(%rsi,%rdx,8\)")],
+        )
+        expect_dis(
+            "mp_cap_16p BedReconcile world->tick +0x174BC -> %ebp & seq -> %edi",
+            int(cap["bed_reconcile_stock_lo"]),  # type: ignore[arg-type]
+            0x18,
+            [("world->tick +0x174bc -> %ebp", r"movl\s+0x174bc\(%rcx\),\s*%ebp"), ("bed_seq -> %edi", r"movl\s+\(%r8,%rax,4\),\s*%edi")],
+        )
+
     # 7e. mp_cap_16p bed_reconcile_cont_hi must land AFTER the stock deposit_seq load
     # so the extended slot's deposit_seq is not clobbered and %rax (heap pointer) is
     # not dereferenced as an array index.
     bed_lo = int(cap["bed_reconcile_stock_lo"])  # type: ignore[arg-type]
     bed_hi = int(cap["bed_reconcile_cont_hi"])  # type: ignore[arg-type]
-    bed_seq_reg = "%edi" if build_id in ("27601761", "27634278", "27700264") else "%ebp"
+    bed_seq_reg = "%edi" if build_id in ("27535554", "27601761", "27634278", "27700264") else "%ebp"
     if bed_hi <= bed_lo:
         errors.append(
             f"DISASM CONTRACT FAIL mp_cap_16p bed_reconcile_cont_hi=0x{bed_hi:X} "
@@ -1487,7 +1508,7 @@ def verify_disassembly_struct_contracts(
             f"DISASM CONTRACT FAIL mp_cap_16p hold_hp2_match @ 0x{hp2_match:X}: "
             f"lands on comparison branch ({hp2_first or 'empty'}) instead of matched continuation"
         )
-    elif build_id in ("27601761", "27634278", "27700264") and (
+    elif build_id in ("27535554", "27601761", "27634278", "27700264") and (
         not re.search(r"addq?\s+\$0x1,\s*%rsi\b", hp2_first, re.I)
         or not re.search(r"movq?\s+(?:0x0)?\(%r13\),\s*%rax\b", hp2_dis, re.I)
     ):
@@ -1497,6 +1518,38 @@ def verify_disassembly_struct_contracts(
         )
     else:
         passed.append(f"mp_cap_16p hold_hp2_match @ 0x{hp2_match:X}")
+
+    # The upper-slot replay path reserves Win64 shadow space before reading the wire sequence.
+    if build_id in ("27535554", "27634278", "27700264"):
+        mp_src = (ROOT / "mods/multiplayer-optimizations/src/mp_cap_16p.cpp").read_text(encoding="utf-8")
+        for channel in range(4):
+            impl = "27601761" if build_id == "27535554" and channel < 3 else build_id
+            replay = re.search(
+                rf"emit_dt_cap_replay dt_cap_replay_ch{channel}_{impl}_asm,\s*\w+,\s*(%\w+),\s*{channel},\s*(0x[\da-f]+),",
+                mp_src, re.I,
+            )
+            if not replay:
+                errors.append(f"mp_cap_16p missing replay trampoline for build {build_id} channel {channel}")
+                continue
+            slot = replay.group(1)
+            disp = int(replay.group(2), 0) - 0x20
+            expect_dis(
+                f"mp_cap_16p replay channel {channel} slot and sequence",
+                int(cap[f"replay_ch{channel}_check"]),  # type: ignore[arg-type]
+                0x20,
+                [("slot", rf"cmpl\s+\$0x7,\s*{slot}\b"),
+                 ("wire sequence", rf"movl\s+0x{disp:x}\(%rsp\),\s*%edx\b")],
+            )
+
+    if build_id == "27535554":
+        expect_dis(
+            "mp_ghost_state peers count vector",
+            int(ghost["update_ghost_backoff"]),  # type: ignore[arg-type]
+            0x20,
+            [("data", r"movq\s+0x1460\(%rcx\),\s*%rbx"),
+             ("count", r"movq\s+0x1468\(%rcx\),\s*%rax"),
+             ("end", r"leaq\s+\(%rbx,%rax,8\),\s*%rsi")],
+        )
 
     # 8. sim_hz float == 60.0f
     hz_bytes = pe.read_rva(int(ghost["sim_hz_float"]), 4)  # type: ignore[arg-type]
@@ -2230,7 +2283,7 @@ def verify_disassembly_struct_contracts(
     if tow_prof and int(tow_prof.get("is_gen2", 0)) == 1:  # type: ignore[arg-type]
         gen2_factor_rva = int(tow_prof.get("gen2_factor_target", 0))  # type: ignore[arg-type]
         if gen2_factor_rva == 0:
-            if build_id in ("27700264", "27634278", "27601761"):
+            if build_id in ("27700264", "27634278", "27601761", "27535554"):
                 passed.append(f"Tow Gen-2 block4_factor intentionally absent/inlined on build {build_id}")
             else:
                 errors.append(f"core-optimizations missing gen2_factor_target in kBuild{build_id}")
@@ -2244,7 +2297,7 @@ def verify_disassembly_struct_contracts(
         expect_dis(
             "Tow Gen-2 block4_solve Mat4d 128B stride",
             int(tow_prof["gen2_solve_target"]),  # type: ignore[arg-type]
-            0x150 if build_id in ("27700264", "27634278", "27601761") else 0x60,
+            0x150 if build_id in ("27700264", "27634278", "27601761", "27535554") else 0x60,
             [("Mat4d 128B stride shift $0x7", r"(?:sarq|shlq)\s+\$0x7,")],
         )
         gen2_sort_rva = int(tow_prof["gen2_sort_inplace_target"])  # type: ignore[arg-type]
