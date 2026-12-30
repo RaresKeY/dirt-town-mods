@@ -1,7 +1,7 @@
 /* Dirt Town RIDGE 10 Hang Glider — Standalone 16-Player Co-op Non-Vehicle Ability Plugin (ridge10_glider.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590, Builds 27700264, 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
+ * Targets Steam App 5275590, Builds 27700264, 27634278, 27601761, 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  *
  * Design:
  *   - Reads Dirt Town's resolved native WalkerInput (player.jump, player.walk_fwd, player.walk_side,
@@ -113,6 +113,7 @@ namespace {
 constexpr char kBuild27700264Sha[] = "e657244cd510d797dbb0f9dce853051fdbb509ecb1f228be1060a4d8a7b14dcc";
 constexpr char kBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
+constexpr char kBuild27535554Sha[] = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
@@ -269,6 +270,26 @@ constexpr GliderBuildTable kBuild27601761 = {
     0xE8u, 0x7260u, 0x448u, 0x1060u, 0x1140u, 0x1160u, 0x1190u, 0x1200u, 0x17D8u, 0x18A0u, 0x18C4u, 0x6F2Du,
     0x68u,
     0x160u, 0x188u,
+    true,
+};
+
+constexpr GliderBuildTable kBuild27535554 = {
+    0xC9D1F4u, 0xD17C40u, 0xD196A0u, true, 0x4B18E0u, 0x4B1CA0u, 0x16FA0E0u, 0x5F4760u, 0x4B5780u,
+    0x1D179A0u, 0x1D29710u,
+    0x7FF580u, 0xB83820u, 0x14u, 0x1D296B0u,
+    0xD9FE0, 0x234FA0u, 0xDAA00, 0x133C440u, 0x137AAF0u, 0x137C230u,
+    0x973FA7u, 0x946BB0u, 0xCBAA98u, 0xCA4230u,
+    {0x945B9Eu, 0x9750D6u, 0x9DCDA1u, 0x9F4100u}, 0x187C9B0u,
+    0x11B9332u, 0xDCE070u, 0x11B933Au, 0xDD0080u,
+    0x11B9CDFu, 0xEA53E0u, 0x11B9536u, 0xD43800u,
+    0xD4397Bu, 0x5FDBF9u, 0x5FF86Cu, 0x5FC950u, 0xD439C6u,
+    {0xC28E37u, 0xC28EA1u, 0u}, 0xC1CE20u,
+    {0xC15960u, 0xC17084u, 0xC1D33Fu, 0xC1F2DBu}, 0x126F670u,
+    0x1460u, 0x1468u,
+    0x4A40u, 0x125B0u, 0x15690u, 0x15760u, 0x15958u, 0x15B5Cu, 0x15B60u, 0x15B70u, 0x15C14u, 0x15C18u, 0x15D68u,
+    0xE4u, 0x7260u, 0x448u, 0x1048u, 0x1140u, 0x1160u, 0x1190u, 0x1200u, 0x17D8u, 0x18A0u, 0x18C4u, 0x6F2Du,
+    0x68u,
+    0x158u, 0x180u,
     true,
 };
 
@@ -2101,6 +2122,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         g_build = &kBuild27634278;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27601761Sha)) {
         g_build = &kBuild27601761;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27535554Sha)) {
+        g_build = &kBuild27535554;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
         g_build = &kBuild27489676;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
@@ -2120,7 +2143,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         g_build = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27700264, 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping RIDGE 10");
+        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27700264, 27634278, 27601761, 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, or 27140130); skipping RIDGE 10");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
@@ -2219,7 +2242,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_ui.same_line         = reinterpret_cast<decltype(g_ui.same_line)>(api->resolve_rva(0x176E9C0u + id));
     g_ui.font_size         = reinterpret_cast<decltype(g_ui.font_size)>(api->resolve_rva(0x17696B0u + id));
     g_ui.paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27700264 || g_build == &kBuild27634278 || g_build == &kBuild27601761 || g_build == &kBuild27489676 || g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
+        g_build == &kBuild27700264 || g_build == &kBuild27634278 || g_build == &kBuild27601761 || g_build == &kBuild27535554 || g_build == &kBuild27489676 || g_build == &kBuild27427751 || g_build == &kBuild27397682 || g_build == &kBuild27366926 ||
         g_build == &kBuild27314317 || g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui.calc_text_size    = reinterpret_cast<decltype(g_ui.calc_text_size)>(api->resolve_rva(0x1765F80u + id));
     g_ui.get_win_drawlist  = reinterpret_cast<decltype(g_ui.get_win_drawlist)>(api->resolve_rva(0x1769650u + id));

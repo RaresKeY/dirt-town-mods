@@ -69,6 +69,15 @@ class FlightProfileTests(unittest.TestCase):
                 self.assertEqual(glider["off_vtable_get_seat_pose"], pose)
                 self.assertEqual(glider["off_vtable_get_seat_count"], count)
                 self.assertEqual(self.heli[build]["chain_solver_entry_stride"], solver)
+        with self.subTest(build="27535554"):
+            glider = self.glider["27535554"]
+            self.assertEqual(glider["walker_stride"], 0x7260)
+            self.assertEqual(glider["walker_input_stride"], 0xE4)
+            self.assertEqual(glider["off_avatar_jolt_body"], 0x1048)
+            self.assertEqual(glider["off_avatar_climb_state"], 0x18C4)
+            self.assertEqual(glider["off_vtable_get_seat_pose"], 0x158)
+            self.assertEqual(glider["off_vtable_get_seat_count"], 0x180)
+            self.assertTrue(glider["vec_size_abi"])
 
     def test_pack_and_flight_manifests_pin_both_current_builds(self):
         for slug in ("baja-buggy", "s70-skidsteer", "tx240-trencher", "qh400-helicopter", "ridge10-glider"):
