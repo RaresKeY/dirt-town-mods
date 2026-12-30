@@ -32,6 +32,7 @@ QUICK = (
     "test_release_holds",
     "test_public_hygiene",
     "test_release_readiness",
+    "test_build_capabilities",
 )
 LOADER = QUICK + (
     "test_backup_restore_transaction", "test_game_backup_restore",

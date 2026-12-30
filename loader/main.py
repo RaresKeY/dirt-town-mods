@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dirt Town Native Mod Loader — CLI and Desktop GUI entry point (v0.7.8).
+"""Dirt Town Native Mod Loader — CLI and Desktop GUI entry point (v0.7.9).
 
 Manages the version.dll runtime plugin host and multiple independent native mods
 under <game_dir>/mods/<id>/ without modifying dirttown.exe on disk.
@@ -1168,7 +1168,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.mod:
                 chosen = select_mods(discover_mods(kit_dir, data_dir), args.mod)
                 detected_build = st.build_id if st.exe_is_stock else None
-                report = mod_build_compatibility(chosen, st.exe_sha256, detected_build, st.steam_branch)
+                report = mod_build_compatibility(chosen, st.exe_sha256, detected_build, st.steam_branch,
+                                                 steam_build=st.steam_manifest_build, game_dir=args.game)
                 print(format_mod_build_compatibility(exe_lbl if st.exe_is_stock else "Unrecognized executable", report))
         elif args.command == "native-hooks":
             from native_hooks import format_native_hooks, inspect_native_hooks

@@ -2875,7 +2875,8 @@ def analyze_shader_deltas(
         repatch = sorted(s for s in owned if stems_report.get(s, {}).get("status") == SHADER_NEEDS_REPATCH)
         removed = sorted(s for s in owned if stems_report.get(s, {}).get("status") == SHADER_REMOVED_IN_NEXT)
         missing_prev = sorted(s for s in owned if s not in prev_shaders and s not in next_shaders)
-        verdict = "CARRY_FORWARD_ALL" if (not repatch and not removed and carry) else (
+        added = sorted(s for s in owned if s in next_shaders and s not in prev_shaders)
+        verdict = "CARRY_FORWARD_ALL" if owned and len(carry) == len(owned) else (
             "REPATCH_REQUIRED" if (repatch or removed) else "NO_SHADER_DATA"
         )
         packs_summary[mod] = {
@@ -2887,6 +2888,7 @@ def analyze_shader_deltas(
             "needs_repatch_stems": repatch,
             "removed_stems": removed,
             "missing_from_manifests": missing_prev,
+            "new_stems": added,
         }
 
     return {
@@ -3360,6 +3362,83 @@ def _result_to_dict(r: SitePortResult) -> dict[str, Any]:
     return d
 
 
+def _layout_owner(key: str) -> str:
+    if ":" in key:
+        return key.split(":", 1)[0]
+    if key.startswith("kMp"):
+        return "multiplayer-optimizations"
+    if key in {"kCpuSim", "kGrainGpu"}:
+        return "core-optimizations"
+    return "<unassigned>"
+
+
+def compatibility_report(report: dict[str, Any], mods: list[str] | None = None) -> dict[str, Any]:
+    """Group static evidence without treating matches as permission to execute."""
+    selected = set(mods or ("<host>", *vpo.AUDITED_MODS))
+    if "host" in selected:
+        selected.remove("host")
+        selected.add("<host>")
+    unknown = selected - {"<host>", *vpo.AUDITED_MODS}
+    if unknown:
+        raise ValueError(f"Unknown plugin filters: {sorted(unknown)}")
+    baseline = vpo.SHA_TO_BUILD.get(report["prev_sha256"])
+    target = vpo.SHA_TO_BUILD.get(report["next_sha256"])
+    problems = []
+    if not baseline or baseline != report["prev_build"]:
+        problems.append("Use an exact stock baseline before interpreting site matches.")
+    if target and target != report["next_build"]:
+        problems.append("Target build label disagrees with the executable.")
+    if report["parse_errors"]:
+        problems.append("Resolve profile parse errors in the full report.")
+    if any(_layout_owner(item["profile_key"]) == "<unassigned>" for item in report["struct_contracts"]):
+        problems.append("Assign unrecognized field contracts before qualifying the build.")
+    result = {}
+    for mod in sorted(selected):
+        manifest = {} if mod == "<host>" else json.loads((ROOT / "mods" / mod / "mod.json").read_text())
+        operations = [item for item in report["ops"] if item["mod"] == mod]
+        features = {}
+        for source in sorted({item["file"] for item in operations}):
+            sites = [item for item in operations if item["file"] == source]
+            review = [item["prev_rva"] for item in sites
+                      if item["status"] != STATUS_UNCHANGED or item.get("bytes_changed") or not item.get("next_rva")]
+            features[source] = {"sites": dict(Counter(item["status"] for item in sites)), "review": review}
+        fields = [item for item in report["struct_contracts"] if _layout_owner(item["profile_key"]) == mod]
+        layouts = {item["profile_key"] + "." + item["field"]: item["status"] for item in fields}
+        shader = report["shaders"]["packs"].get(mod)
+        steps = []
+        if mod in vpo.HELD_RELEASE_MOD_IDS:
+            steps.append("Keep distribution hold.")
+        host_fields = {}
+        if mod == "<host>":
+            for key, field in report.get("host_mod_settings_table", {}).items():
+                value = field.get("next")
+                host_fields[key] = "MISSING" if value is None or (isinstance(value, list) and
+                    (not value or None in value)) else field.get("status", "NEEDS_MANUAL")
+            if not host_fields or any(status != STATUS_UNCHANGED for status in host_fields.values()):
+                steps.append("Verify host settings calls, render order and UI layout.")
+        if not operations:
+            steps.append("Check provider services and confirm absence of direct game access.")
+        if any(feature["review"] for feature in features.values()):
+            steps.append("Verify changed sites, targets and calling conventions.")
+        if any(status != CONTRACT_UNCHANGED for status in layouts.values()):
+            steps.append("Validate field offsets against their readers and writers.")
+        if shader and shader["verdict"] != "CARRY_FORWARD_ALL":
+            steps.append("Check missing inputs and regenerate changed shader deltas.")
+        if not target or (mod != "<host>" and report["next_sha256"] not in manifest.get("supported_exe_sha256", [])):
+            steps.append("No pinned target. Verify runtime discovery or port the required profiles.")
+        result[mod] = {
+            "version": manifest.get("version"), "requires": manifest.get("requires", []),
+            "runtime_opt_in": manifest.get("allow_unknown_build", False),
+            "features": features, "layouts": layouts, "shaders": shader, "actions": steps,
+            **({"menu": host_fields} if mod == "<host>" else {}),
+        }
+    return {
+        "schema": 1, "baseline": baseline, "target": target, "target_sha256": report["next_sha256"],
+        "issues": problems, "plugins": result,
+        "scope": "Static comparison only. Run the offset verifier and isolated feature tests before release.",
+    }
+
+
 def run_port_analysis(
     prev_exe: Path,
     next_exe: Path,
@@ -3418,7 +3497,7 @@ def run_port_analysis(
     if mod_set is not None:
         struct_findings = [
             s for s in struct_findings
-            if any(m in s.profile_key for m in mod_set) or (":" not in s.profile_key)
+            if _layout_owner(s.profile_key) in mod_set
         ]
     t_struct1 = time.perf_counter()
 
@@ -3591,6 +3670,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--next-game-dir", type=Path, help="Optional incoming game dir containing shaders/")
     parser.add_argument("--mod", dest="mods", action="append", help="Optional mod ID filter (repeatable)")
     parser.add_argument("--json", dest="json_out", type=Path, help="Optional output path for structured JSON report")
+    parser.add_argument("--compatibility-json", type=Path, help="Write feature-level static review actions without disassembly")
     parser.add_argument("--emit-skeleton", type=Path, help="Optional output directory for C++ skeletons and checklist")
     parser.add_argument(
         "--check-against-build",
@@ -3618,6 +3698,14 @@ def main(argv: list[str] | None = None) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(f"  Wrote JSON report: {out_path}")
+
+    if args.compatibility_json:
+        summary = compatibility_report(report, args.mods)
+        destination = args.compatibility_json.expanduser().resolve()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        if summary["issues"]:
+            return 1
 
     if args.emit_skeleton:
         print(f"  Emitted {len(report['skeleton_files'])} skeleton/checklist files in {args.emit_skeleton}")

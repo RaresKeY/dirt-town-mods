@@ -56,18 +56,26 @@ branch build before every plugin has been ported and verified.
   sibling dependency ZIPs to verify import classification, dependency closure,
   and compatibility across every declared build before publication.
 
-## Planned Loader & Host Recognition Improvements (Next Minor Release)
+## Evaluating a Steam update
 
-1. **Expand `supported_shas` buffer before build #14**: increase
-   `DiscoveredPlugin::supported_shas` in `host/host_core.h` from `1024` bytes to
-   `4096` bytes and check the return value of `extract_json_array_raw_in()` so a
-   manifest array overflow fails loudly instead of silently clearing the list.
-   (Deferred past `v0.7.8` to preserve compiled host digest parity with the
-   published `v0.7.8` hook catalog.)
-2. **Actionable mismatch messages**: update `host/host.cpp` and `loader/core.py`
-   skip/rejection strings to name the plugin's newest supported builds/branches
-   (instead of only the legacy baseline `steam_build_id` `27184849` or a generic
-   manifest-exclusion sentence).
-3. **High-DPI Steam Installation panel ergonomics**: add scrolling or a balanced
-   split layout for the Steam Installation section on ultrawide monitors using
-   200% display scaling.
+Keep an exact stock executable and stock shader inventory from the baseline.
+Run the following comparison locally before editing support lists.
+
+```sh
+python3 scripts/port_staging_build.py --prev-exe "$OLD" --next-exe "$NEW" \
+  --next-game-dir "$GAME" --json "$DETAIL" --compatibility-json "$SUMMARY"
+```
+
+The summary groups each plugin's sites by source file, identifies unresolved
+layout fields and menu slots, and lists shader changes and service dependencies.
+Review every relocated match and calling convention. A static match alone
+cannot qualify a plugin for play. Keep ambiguous targets disabled. Validate
+providers, startup, gameplay and rollback separately on isolated copies.
+
+When adding an identity to `loader/verify.py`, run
+`python3 scripts/generate_stock_header.py` and check in the SDK header.
+The same inventory feeds the offline verifier. Use per-feature layouts for
+changed fields and keep unaffected service clients independent of game memory.
+Use `--self-test` and exact stock `--exe` runs in the offset verifier before
+generating release catalogs. The 4096-byte host digest buffer rejects truncated
+arrays. The readiness check accounts for CRLF expansion.

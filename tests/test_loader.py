@@ -293,6 +293,10 @@ class TestLoader(unittest.TestCase):
                 make_synthetic_plugin_zip(archive, mod_id, mod_id, f"{mod_id}.dll", stock_sha,
                                           provider_bytes=vendor)
                 core.import_mod_zip(archive, data)
+            for mod_id, dependency in (("truck", "framework"), ("tow", "truck"), ("addon", "dlss")):
+                archive = root / f"{mod_id}.zip"
+                make_synthetic_plugin_zip(archive, mod_id, mod_id, f"{mod_id}.dll", stock_sha, requires=[dependency])
+                core.import_mod_zip(archive, data)
             packages = {mod.id: mod for mod in core.discover_mods(kit, data)}
             menu = packages["ingame-control"]
 
@@ -712,12 +716,9 @@ class TestLoader(unittest.TestCase):
             with self.subTest(mod=manifest["id"]):
                 builds = manifest["supported_steam_builds"]
                 hashes = manifest["supported_exe_sha256"]
-                supported = expected.copy()
-                if manifest["id"] not in {
-                    "asset-overlay", "flowing-water", "materials", "heavy-shaders",
-                    "visual-overhaul", "outlines", "ingame-control",
-                }:
-                    del supported["27535554"]
+                from scripts.release_policy import PARTIAL_SUPPORT_BUILDS
+                supported = {bid: sha for bid, sha in expected.items()
+                             if bid not in PARTIAL_SUPPORT_BUILDS or manifest["id"] in PARTIAL_SUPPORT_BUILDS[bid]}
                 self.assertEqual(len(builds), len(supported))
                 self.assertEqual(dict(zip(builds, hashes, strict=True)), supported)
 

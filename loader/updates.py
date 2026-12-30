@@ -214,7 +214,11 @@ def _candidate_mods(root: Path) -> tuple[list[core.ModPackage], set[str]]:
 
 
 def _standalone_folder_marker(source: Path) -> str | None:
+    markers = {child.name.casefold(): child.name for child in source.iterdir()
+               if child.name.casefold() in {"mod.json", "mod.toml"}}
     for name in _MOD_FOLDER_MARKERS:
+        if name in markers:
+            return markers[name]
         if os.path.lexists(source / name):
             return name
     if (os.path.lexists(source / core.HOST_DLL_NAME)
@@ -377,10 +381,10 @@ def preview_updates(
             lines.extend(_mod_lines(mods, installed, game_dir, loader_dir))
         else:
             marker = _wrapped_folder_marker(root)
-            if marker is None or PurePosixPath(marker).name != "mod.toml":
+            if marker is None or PurePosixPath(marker).name.casefold() != "mod.toml":
                 raise ValueError("No mod packages found in the selected mods folder")
             child = root / PurePosixPath(marker).parent
-            lines.extend(_folder_lines(child, "mod.toml", installed, loader_dir, game_dir, official_only=True))
+            lines.extend(_folder_lines(child, PurePosixPath(marker).name, installed, loader_dir, game_dir, official_only=True))
     elif source.is_dir():
         suffixes = {".zip"}
         if core.can_import_direct_archives():

@@ -1,4 +1,4 @@
-"""Core operations for the Dirt Town Native Mod Loader (v0.7.8 desktop and CLI loader).
+"""Core operations for the Dirt Town Native Mod Loader (v0.7.9 desktop and CLI loader).
 
 Manages the version.dll runtime plugin host and multiple simultaneous standalone
 plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on disk.
@@ -91,7 +91,7 @@ from verify import (
 )
 
 
-LOADER_VERSION = "0.7.8"
+LOADER_VERSION = "0.7.9"
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
 FOREIGN_RESTORE_FILENAME = ".dt-foreign-proxy-restore.json"
@@ -544,7 +544,9 @@ class ModPackage:
         return self.manifest_supports_exe(exe_sha)
 
     def manifest_supports_exe(self, exe_sha: str) -> bool:
-        if self.allow_unknown_build or not self.is_native:
+        # A data-only delta has its own exact input and output checks. A hybrid
+        # DLL must independently qualify before any part of its pack is staged.
+        if self.allow_unknown_build or not self.is_native or (self.is_shader_pack and not self.is_plugin):
             return True
         return exe_sha == self.stock_exe_sha256 or exe_sha in self.supported_exe_sha256
 
@@ -2575,7 +2577,15 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
             assets.append(rel_str)
 
     primary_build = str(raw.get("steam_build_id", BUILD_ID))
-    primary_sha = str(raw.get("stock_exe_sha256", STOCK_EXE_SHA256))
+    primary_sha = raw.get("stock_exe_sha256", STOCK_EXE_SHA256)
+    if not isinstance(primary_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", primary_sha):
+        raise ValueError(f"Invalid stock_exe_sha256 in {manifest_path}")
+    for field in ("supported_exe_sha256", "supported_steam_builds"):
+        if not isinstance(raw.get(field, []), list):
+            raise ValueError(f"Invalid {field} list in {manifest_path}")
+    allow_unknown = raw.get("allow_unknown_build", False)
+    if not isinstance(allow_unknown, bool):
+        raise ValueError(f"Expected a boolean allow_unknown_build in {manifest_path}")
     supported_shas: list[str] = [primary_sha]
     for sha in raw.get("supported_exe_sha256", []):
         if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
@@ -2588,7 +2598,6 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
             raise ValueError(f"Invalid supported_steam_builds entry in {manifest_path}")
         if bid not in supported_builds:
             supported_builds.append(bid)
-    allow_unknown = bool(raw.get("allow_unknown_build", False))
     media = _parse_mod_media(raw.get("media"), mod_dir, mod_root_resolved, str(manifest_path))
 
     pkg_kind = "plugin" if dll_path is not None else "shader_pack"
@@ -3420,6 +3429,14 @@ def _classify_and_normalize_staged(
     if has_mod_toml:
         mt_text = (staged / "mod.toml").read_text(encoding="utf-8", errors="replace")
         mt = _parse_toml_tolerant(mt_text)
+        if has_code_dll and (
+            (mt.get("schema") == 2 and isinstance(mt.get("plugin"), dict))
+            or any(is_first_party_dll_digest(sha256_file(staged / dll)) for dll in dll_files)
+        ):
+            raise ValueError(
+                "Native DLL package missing mod.json. Import the original ZIP into Universal Mod Loader. "
+                "Converting the manifest to mod.toml does not load the native plugin."
+            )
         mt_id, mt_name, mt_ver, mt_author, mt_summary = _extract_toml_meta(mt)
         site_edits = _extract_site_edits(mt)
         has_catalog = bool(mt.get("catalog"))
@@ -3752,11 +3769,11 @@ def import_mod_zip(
 
         # Native `mod.json` shortcut: root, `<top>/mod.json`, `mods/<slug>/mod.json`, or `<top>/mods/<slug>/mod.json`.
         native_prefix: tuple[str, ...] | None = None
-        if any(rel == PurePosixPath("mod.json") for rel in rels):
+        if any(rel.as_posix().casefold() == "mod.json" for rel in rels):
             native_prefix = ()
         else:
             for rel in rels:
-                if rel.name == "mod.json" and len(rel.parts) in (2, 3, 4):
+                if rel.name.casefold() == "mod.json" and len(rel.parts) in (2, 3, 4):
                     pref = rel.parts[:-1]
                     if all(r.parts[:len(pref)] == pref for r in rels):
                         if len(pref) == 1 or (len(pref) == 2 and pref[0].lower() == "mods") or (len(pref) == 3 and pref[1].lower() == "mods"):
@@ -3822,13 +3839,27 @@ def import_mod_zip(
                             output.write(chunk)
                 staged_rels.append(out_rel)
 
-            if (staged / "SHA256SUMS").is_file():
-                sums = read_checksums(staged / "SHA256SUMS")
+            # Case collisions were rejected above. Verify original member names
+            # before canonicalizing only root markers for case-sensitive hosts.
+            markers = {"mod.json": "mod.json", "mod.toml": "mod.toml", "sha256sums": "SHA256SUMS"}
+            renamed = {rel.as_posix(): markers[rel.as_posix().casefold()] for rel in staged_rels
+                       if rel.as_posix().casefold() in markers and rel.name != markers[rel.name.casefold()]}
+            receipt = next((staged / rel for rel in staged_rels if rel.as_posix().casefold() == "sha256sums"), None)
+            if receipt is not None:
+                sums = read_checksums(receipt)
                 for rel_name, expected in sums.items():
                     target = staged / rel_name
                     if not target.is_file() or sha256_file(target) != expected:
                         raise ValueError(f"Archive checksum mismatch for {rel_name}")
 
+            if renamed:
+                for original, canonical in renamed.items():
+                    (staged / original).rename(staged / canonical)
+                staged_rels = [PurePosixPath(renamed.get(rel.as_posix(), rel.as_posix())) for rel in staged_rels]
+                if receipt is not None and renamed.keys() & sums.keys():
+                    (staged / "SHA256SUMS").write_text(
+                        "".join(f"{digest}  {renamed.get(name, name)}\n" for name, digest in sums.items()), encoding="utf-8",
+                    )
             is_native = (staged / "mod.json").is_file()
             adapters = [rel for rel in staged_rels if rel.name.casefold() == CHAINLOAD_MANIFEST_FILENAME]
             if adapters and (is_native or adapters != [PurePosixPath(CHAINLOAD_MANIFEST_FILENAME)]):
@@ -6107,9 +6138,40 @@ def _blocked_mod_requirements(mods: Sequence[ModPackage], excluded_ids: set[str]
         available.difference_update(blocked)
 
 
+def _native_profile_gap(mod: ModPackage, build: str | None) -> str:
+    builds = sorted(set(mod.supported_builds), key=lambda bid: int(bid) if re.fullmatch(r"[0-9]{5,12}", bid) else 0, reverse=True)
+    targets = ", ".join(format_build_label(bid) for bid in builds[:3]) or mod.steam_build_id
+    return (
+        f"The manifest excludes this executable. No validated native profile for {build or 'this build'} "
+        f"in {mod.name} {mod.version}. Latest declared targets: {targets}. "
+        "Check for a plugin update or change Steam branch. Editing mod.json cannot port a DLL."
+    )
+
+
+def _shader_input_check(mod: ModPackage, game_dir: Path, build: str | None) -> int:
+    sp = mod.shader_pack
+    assert sp is not None
+    verified = 0
+    digests: dict[str, str] = {}
+    for lane in (sp.patch_files, sp.clean_patch_files, sp.procedural_patch_files):
+        selected = _select_shader_patches_from_list(
+            mod, lane, game_dir, build, stock_digests=digests, full_verify=True,
+        )
+        for stem, path in selected.items():
+            key = f"shaders/{stem}.dxil"
+            if key not in digests:
+                digests[key] = sha256_file(game_dir / key)
+            if _inspect_dxil_patch_file_header(path)["stock_sha256"] != digests[key]:
+                raise ValueError(f"No matching patch for {stem}.dxil.")
+            verified += 1
+    if not verified:
+        raise ValueError("No matching stock shaders.")
+    return verified
+
+
 def mod_build_compatibility(
     mods: Sequence[ModPackage], exe_sha: str, detected_build: str | None, steam_branch: str | None,
-    *, steam_build: str | None = None,
+    *, steam_build: str | None = None, game_dir: Path | None = None,
 ) -> list[ModBuildCompatibility]:
     expected_format = expected_official_format_for_build(detected_build or steam_build, steam_branch)
     proxies = [mod for mod in mods if mod.kind == "proxy_version"]
@@ -6123,14 +6185,24 @@ def mod_build_compatibility(
                 status, detail = "Plugin update required", _AVATAR_UPDATE
             elif not mod.manifest_supports_exe(exe_sha):
                 status = "Author port required" if detected_build else "Unsupported executable"
-                detail = "The manifest excludes this executable SHA-256."
+                detail = _native_profile_gap(mod, detected_build or steam_build)
             elif exe_sha == mod.stock_exe_sha256 or exe_sha in mod.supported_exe_sha256:
                 if detected_build:
                     status, detail = "Supported", "The manifest includes this executable SHA-256."
                 else:
                     status, detail = "Unverified", "The manifest matches, but the loader has no stock profile for this executable."
             else:
-                status, detail = "Unverified", "The mod permits unknown builds. Runtime compatibility still needs verification."
+                status, detail = "Unverified", "The plugin opts into runtime checks. Its features may stay disabled."
+                if mod.is_shader_pack and not mod.is_plugin:
+                    detail = "Shader-only package. Apply requires matching local shader inputs and reconstructed outputs."
+                    if game_dir is not None:
+                        try:
+                            count = _shader_input_check(mod, game_dir, detected_build)
+                        except (ValueError, OSError) as exc:
+                            status, detail = "Incompatible format", str(exc)
+                        else:
+                            status = "Unverified build, checks passed"
+                            detail = f"Matched {count} shader inputs. Apply also verifies each output."
         elif mod.kind == "community":
             status, detail = _community_preview(mod, exe_sha, expected_format, reviewed, bool(proxies))
         elif mod.kind == "official" and expected_format is not None:
@@ -6177,7 +6249,7 @@ def inspect_mod_build_compatibility(
         if steam_build in {bid for bid, _ in KNOWN_STOCK_BUILDS.values()}:
             label = "Executable mismatch. Verify game files in Steam."
         label += f" ({format_build_label(steam_build, steam_branch)})"
-    return label, mod_build_compatibility(mods, exe_sha, detected_build, steam_branch, steam_build=steam_build)
+    return label, mod_build_compatibility(mods, exe_sha, detected_build, steam_branch, steam_build=steam_build, game_dir=game_dir)
 
 
 def offer_host_trial(label: str, report: Sequence[ModBuildCompatibility], chainloads: Sequence[str]) -> bool:
@@ -6192,6 +6264,9 @@ HOST_TRIAL_PROMPT = (
 
 def format_mod_build_compatibility(label: str, results: Sequence[ModBuildCompatibility]) -> str:
     lines = [f"Build compatibility · {label}"]
+    skipped = sum(row.excluded for row in results)
+    if 0 < skipped < len(results):
+        lines.append(f"Partially compatible. {len(results) - skipped} of {len(results)} selections can proceed to Apply checks.")
     lines.extend(f"[{result.status}] {result.name} ({result.mod_id}) — {result.detail}" for result in results)
     if not results:
         lines.append("No mods selected.")
@@ -6324,7 +6399,7 @@ def inspect_loadout_recovery(
             packages.pop(mod_id, None)
             revision_errors[mod_id] = str(exc)
     applied_packages = [packages[mod_id] for mod_id in applied if mod_id in packages]
-    report = mod_build_compatibility(applied_packages, exe_sha, detected_build, branch)
+    report = mod_build_compatibility(applied_packages, exe_sha, detected_build, branch, game_dir=game)
     report.extend(ModBuildCompatibility(
         mod_id, mod_id, "Pinned revision unavailable" if mod_id in revision_errors else "Missing from library",
         revision_errors.get(mod_id, "Import this package again to use it."),
@@ -7698,11 +7773,18 @@ def deploy_to_steam(
             for mod in enabled_mods:
                 if not mod.manifest_supports_exe(exe_hash):
                     raise ValueError(
-                        f"{mod.name} ({mod.id}) targets Dirt Town build {mod.steam_build_id} "
-                        f"and does not support the installed build ({active_build})."
+                        f"{mod.name} ({mod.id}) does not support the installed build ({active_build}). "
+                        + _native_profile_gap(mod, active_build)
                     )
             effective_enabled = list(enabled_mods)
 
+        for mod in effective_enabled:
+            if mod.is_native and exe_hash not in (mod.stock_exe_sha256, *mod.supported_exe_sha256):
+                if mod.is_shader_pack and not mod.is_plugin:
+                    count = _shader_input_check(mod, game_dir, detected_build)
+                    warnings.append(f"{mod.id}: unverified build. Matched {count} local shader inputs.")
+                else:
+                    warnings.append(f"{mod.id}: unverified build. The plugin opts into runtime checks.")
         check_mod_conflicts(effective_enabled)
 
         # Partition enabled mods by deployment domain.
@@ -7841,6 +7923,8 @@ def deploy_to_steam(
         preselected_patches: dict[tuple[str, str], dict[str, Path]] = {}
         installed_native = list(native_enabled)
         if INGAME_CONTROL_ID in enabled_native_ids:
+            extra_providers: dict[str, dict[str, _ProviderPlan]] = {}
+            selected_providers = providers.copy()
             omitted = set(omitted_mod_ids).union(skipped_mods)
             for mod in discover_mods(kit_dir, data_dir):
                 if mod.id in enabled_native_ids or mod.id in omitted or not mod.is_native or not mod.is_plugin:
@@ -7912,7 +7996,16 @@ def deploy_to_steam(
                     if sel_proc is not None:
                         preselected_patches[(mod.id, "procedural")] = sel_proc
                 installed_native.append(mod)
+                extra_providers[mod.id] = extra
                 providers.update(extra)
+            # Service-only plugins can accept this executable even when their
+            # framework failed an ABI, provider or shader check earlier.
+            blocked = _blocked_mod_requirements(installed_native, set())
+            if blocked:
+                installed_native = [m for m in installed_native if m.id in enabled_native_ids or m.id not in blocked]
+                providers = selected_providers
+                for mod in installed_native:
+                    providers.update(extra_providers.get(mod.id, {}))
         installed_native_ids = {mod.id for mod in installed_native}
 
         # Validate shader packs against local stock shaders before mutating game_dir.
