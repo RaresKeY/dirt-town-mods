@@ -1,7 +1,7 @@
 /* Dirt Town Vehicle Framework Mod — Standalone Native Runtime Plugin (vehicle_framework.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590 Builds 27700264, 27634278, 27601761, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Targets Steam App 5275590 Builds 27700264, 27634278, 27601761, 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Zero non-chainable hook_jump sites — 100% composable with multiplayer-optimizations (16p),
  * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
@@ -133,6 +133,7 @@ struct BssStorage {
 constexpr char kBuild27700264Sha[] = "e657244cd510d797dbb0f9dce853051fdbb509ecb1f228be1060a4d8a7b14dcc";
 constexpr char kBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
+constexpr char kBuild27535554Sha[] = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
 constexpr char kBuild27397682Sha[] = "e9b60553eff875a45072db1b701897813184771be79452bdeaaa447c6cc4c5ef";
@@ -325,8 +326,8 @@ struct VehicleFrameworkBuildTable {
     uint32_t off_ground_width;
     uint32_t off_shop_mode;
     uint32_t off_shop_on_site;
-    /* Engine vector & struct layout selectors (defaults match <= 27535554). */
-    bool vec_size_abi;                     /* true for {data, size, cap} engine vectors (27601761+) */
+    bool vec_size_abi;                     /* {data, size, cap} vectors */
+    bool site_dir_c_string;                /* Public 27535554 still carries a separate directory length. */
     uint32_t tool_owner_stride;            /* sizeof(ToolOwner): 0x18 legacy, 0x1C on 27601761 */
     uint32_t material_row_stride;          /* sizeof(TerrainMaterialRow): 0x170 legacy, 0x178 on 27601761 */
     uint32_t material_row_cut_offset;      /* TerrainMaterialRow cut_pa: 0xDC legacy, 0xE0 on 27601761 */
@@ -362,7 +363,7 @@ constexpr VehicleFrameworkBuildTable kBuild27700264 = {
     0xD222E5u, 0xD0F5F0u,
     0xD09310u, 3u, {0xD0967Du, 0xD0976Du, 0xD34A14u, 0u},
     0xD13AD0u, {0xD145FEu, 0xD14616u, 0xD1545Cu, 0xD15909u, 0xD21C1Au, 0xD353C9u, 0xD353E0u, 0xD36BD3u, 0xD3F6E2u, 0xD3F7A2u, 0xD406C6u, 0xD40787u},
-    0x4DE800u, 0x4FB5D0u, 0x4E0510u, 0x4EB500u, 0x4EE9D0u,
+    0x4DE800u, 0x4FB5D0u, 0x4E1080u, 0x4EB500u, 0x4EE9D0u,
     0x1644720u, 0x1976850u, 0x194CA80u,
     0x1CFA250u, 0x1CFA180u, 0x1CF9830u,
     0x1B24D70u, 0x1B24C90u,
@@ -392,7 +393,7 @@ constexpr VehicleFrameworkBuildTable kBuild27700264 = {
     0xC48A90u, 0x008u, 0x100u, 0x400u, 0x42Cu, 0xE33Cu,
     0xBE26F0u, 0xC00BD7u, 0xC01248u,
     0x160u, 0x13E8u, 0x9Cu, 0x88u, 0x290u,
-    true, 0x1Cu, 0x178u, 0xE0u,
+    true, true, 0x1Cu, 0x178u, 0xE0u,
     0x300u, 0xE0u, 0x100u, 0x101u, 0x104u, 0x108u, 0x110u, 0x114u, 0x164u, 0x165u, 0x168u, 0x2E4u,
     0x910u, 0xDF60u, 0xE018u, 0x14A38u,
 };
@@ -410,7 +411,7 @@ constexpr VehicleFrameworkBuildTable kBuild27634278 = {
     0xD93674u, 0xD8CEB0u,
     0xD79A80u, 3u, {0xD79DEDu, 0xD79EDDu, 0xDA5A55u, 0u},
     0xD83AB0u, {0xD84670u, 0xD84688u, 0xD8551Cu, 0xD859CBu, 0xD92FEEu, 0xDA7468u, 0xDA747Fu, 0xDA8D13u, 0xDB11EBu, 0xDB1262u},
-    0x4BA730u, 0x4D7240u, 0x4BC440u, 0x4C2D10u, 0x4C8290u,
+    0x4BA730u, 0x4D7240u, 0x4BD010u, 0x4C2D10u, 0x4C8290u,
     0x171EEE0u, 0x1A982D0u, 0x1A6E1D0u,
     0x1E6BDB0u, 0x1E6BCE0u, 0x1E6B210u,
     0x1C97560u, 0x1C97480u,
@@ -440,7 +441,7 @@ constexpr VehicleFrameworkBuildTable kBuild27634278 = {
     0xCB37B0u, 0x008u, 0x100u, 0x400u, 0x42Cu, 0xE37Cu,
     0xC40790u, 0xC6959Cu, 0xC699D5u,
     0x160u, 0x1488u, 0x9Cu, 0x88u, 0x290u,
-    true, 0x1Cu, 0x178u, 0xE0u,
+    true, true, 0x1Cu, 0x178u, 0xE0u,
     0x300u, 0xE0u, 0x100u, 0x101u, 0x104u, 0x108u, 0x110u, 0x114u, 0x164u, 0x165u, 0x168u, 0x2E4u,
     0x950u, 0xDFA0u, 0xE058u, 0u,
 };
@@ -488,8 +489,56 @@ constexpr VehicleFrameworkBuildTable kBuild27601761 = {
     0xCBDE20u, 0xF08u, 0x1008u, 0x1308u, 0x1334u, 0x100B4u,
     0xC39810u, 0xC6392Eu, 0xC63D5Bu,
     0x160u, 0x29D8u, 0x9Cu, 0x88u, 0x290u,
-    true, 0x1Cu, 0x178u, 0xE0u,
+    true, true, 0x1Cu, 0x178u, 0xE0u,
     0x300u, 0xE0u, 0x100u, 0x101u, 0x104u, 0x108u, 0x110u, 0x114u, 0x164u, 0x165u, 0x168u, 0x2E4u,
+    0u, 0u, 0u, 0u,
+};
+
+constexpr VehicleFrameworkBuildTable kBuild27535554 = {
+    0xC9D1F4u,
+    0xD17C40u, 0xD196A0u, true, 0x7FF580u, 0xB83820u, 0x14u,
+    0x973FA7u, 0x946BB0u,
+    0xCBAA98u, 0xCA4230u, 0x68u,
+    {0x945B9Eu, 0x9750D6u, 0x9DCDA1u, 0x9F4100u}, 0x187C9B0u,
+    0x50F76Eu, 0x50C280u,
+    {0xC15960u, 0xC17084u, 0xC1D33Fu, 0xC1F2DBu}, 0x126F670u,
+    0x97DF84u, 0x13753F0u, 0x1371751u,
+    {0xC28E37u, 0xC28EA1u, 0u}, 0xC1CE20u,
+    0xE50FDDu, 0xE3F210u,
+    0xE17AE0u, 4u, {0xE2A57Eu, 0xE2A6FFu, 0xE2A7EDu, 0xE39DBEu},
+    0xE24950u, {0xE253FCu, 0xE2589Cu, 0xE25AA9u, 0xE25ABFu, 0xE421C3u, 0xE421DAu, 0xE439F3u, 0xE47883u, 0xE478FAu, 0xE4F816u},
+    0x4ABCA0u, 0x4C7400u, 0x4AE1A0u, 0x4B3C70u, 0x4B8D80u,
+    0x176FB20u, 0x1AF7190u, 0x1ACCF10u,
+    0x1F1CF50u, 0x1F1CE80u, 0x1F1C3D0u,
+    0x1CFAA80u, 0x1CFA9A0u,
+    0xD9FE0u, 0x234FA0u,
+    0x133C440u, 0x137AAF0u, 0x18493C0u, 0x1849490u, 0x18494B0u, 0x1849FF0u, 0x18440B0u,
+    0x186AE10u, 0x1877730u, 0x1877BC0u, 0x18D9790u, 0x1378B40u, 0x1379A00u, 0x133C5F0u, 0x1843EC0u,
+    0x18403E0u, 0x1843E50u, 0x1D296B0u, 0x10DA490u, 0x5D20u,
+    0x4A40u, 0x10F70u, 0x15C14u, 0x114D0u,
+    0x125B0u, 0x15690u, 0x15760u, 0x15B5Cu, 0x15B60u, 0x15C18u, 0x7260u, 0x1048u, 0x1140u, 0x1200u,
+    0x1460u, 0x1468u, 0x5E0u, 0xB8u, 0x1C0u, 0x420u,
+    0x4B18E0u, 0x5F4760u,
+    0x11B9332u, 0xDCE070u, 0x11B933Au, 0xDD0080u, 0x11B9CDFu, 0xEA53E0u,
+    0x11B9536u, 0xD43800u, 0xD4397Bu, 0x5FDBF9u, 0x5FF86Cu, 0x5FC950u, 0xD439C6u,
+    0xDAA00u, 0x137C230u, 0x17139B0u, 0x4B4D00u,
+    0x3978u, 0x163BAu, 0x16498u, 0x48u, 0x30u,
+    0x8F9FB0u, 0x914620u, 0x125A4B0u, 0x1B06810u, 0xD8BAB0u,
+    0x1D179A0u, 0x1D29710u, 0x17D8u,
+    0x11BF27Eu, 0x13D4800u, 0x13CF580u, 0x13CEEE0u, 0x4AC8u, 0x16748u, 0x268B0u, 0x15B70u,
+    0x4B1CA0u, 0x16FA0E0u,
+    0x16FA720u, 0x16FBD20u, 0x16FDE90u, 0x16FE8D0u,
+    0x16FF3A0u, 0x16FF760u, 0x1702470u, 0x17029C0u, 0x1754010u,
+    0xCB873Au, 0xC9A310u, 0x9068u, 0x90D0u,
+    0x10960u, 0x10828u, 0x122B120u, 0x122BA40u, 0x12206C0u, 0x12202D0u,
+    0x15D68u,
+    0x12AEBCEu, 0x129EB10u, 0x129F0F6u, 0x129F1D2u, 0x129F569u,
+    0x12A5589u, 0x133CF80u, 0x12BA0FEu, 0x1387960u, 0x12AF2E0u, 0x25BC0u,
+    0xD2B4C0u, 0x1650u, 0x1750u, 0x1A50u, 0x1A7Cu, 0x11934u,
+    0xC950B0u, 0xCBCC84u, 0xCBC98Fu,
+    0x158u, 0x31B8u, 0x9Cu, 0x88u, 0x290u,
+    true, false, 0x18u, 0x178u, 0xE0u,
+    0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
     0u, 0u, 0u, 0u,
 };
 
@@ -506,7 +555,7 @@ constexpr VehicleFrameworkBuildTable kBuild27489676 = {
     0xE74B7Cu, 0xE741B0u,
     0xE48150u, 4u, {0xE5C14Eu, 0xE5C2CFu, 0xE5C3BDu, 0xE5D9F4u},
     0xE78000u, {0xE78AFCu, 0xE78F9Cu, 0xE7AC39u, 0xE7AC50u, 0xE7BCE7u, 0xE7BCFEu, 0xE813DAu, 0xE81D87u, 0xE85E70u, 0u},
-    0x4846F0u, 0x4865A0u, 0x487090u, 0x48C8A0u, 0x4926C0u,
+    0x4846F0u, 0x49F760u, 0x487090u, 0x48C8A0u, 0x4926C0u,
     0x17CF9A0u, 0x1AC7050u, 0x1A9CDD0u,
     0x1F1CD30u, 0x1F1CC60u, 0x1F1C1B0u,
     0x1CFCED0u, 0x1CFCDF0u,
@@ -536,7 +585,7 @@ constexpr VehicleFrameworkBuildTable kBuild27489676 = {
     0xD54C80u, 0x1650u, 0x1750u, 0x1A50u, 0x1A7Cu, 0x11674u,
     0xCB9810u, 0xCE5D97u, 0xCE634Du,
     0x158u, 0x3238u, 0x9Cu, 0x88u, 0u,
-    false, 0x18u, 0x170u, 0xDCu,
+    false, false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
     0u, 0u, 0u, 0u,
 };
@@ -584,7 +633,7 @@ constexpr VehicleFrameworkBuildTable kBuild27427751 = {
     0xD48EC0u, 0x1630u, 0x1730u, 0x1A30u, 0x1A5Cu, 0x11634u,
     0xCAF150u, 0xCDBA23u, 0xCDBCD6u,
     0x158u, 0x3218u, 0x9Cu, 0x88u, 0u,
-    false, 0x18u, 0x170u, 0xDCu,
+    false, false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
     0u, 0u, 0u, 0u,
 };
@@ -632,7 +681,7 @@ constexpr VehicleFrameworkBuildTable kBuild27397682 = {
     0xD39300u, 0x1630u, 0x1730u, 0x1A30u, 0x1A5Cu, 0x114CCu,
     0xC9F810u, 0xCCC0E3u, 0xCCC396u,
     0x158u, 0x3218u, 0x9Cu, 0x88u, 0u,
-    false, 0x18u, 0x170u, 0xDCu,
+    false, false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
     0u, 0u, 0u, 0u,
 };
@@ -680,7 +729,7 @@ constexpr VehicleFrameworkBuildTable kBuild27366926 = {
     0xCD0910u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x11394u,
     0xC373A0u, 0xC638ACu, 0xC63F4Du,
     0x148u, 0x31D8u, 0xB4u, 0x80u, 0u,
-    false, 0x18u, 0x170u, 0xDCu,
+    false, false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
     0u, 0u, 0u, 0u,
 };
@@ -728,7 +777,7 @@ constexpr VehicleFrameworkBuildTable kBuild27314317 = {
     0xC749D0u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x11A14u,
     0xBDB860u, 0xC07D6Cu, 0xC0840Du,
     0x128u, 0x31D8u, 0xB4u, 0x80u, 0u,
-    false, 0x18u, 0x170u, 0xDCu,
+    false, false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
     0u, 0u, 0u, 0u,
 };
@@ -776,7 +825,7 @@ constexpr VehicleFrameworkBuildTable kBuild27290801 = {
     0xC68790u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119F4u,
     0xBC3A20u, 0xBEFF2Cu, 0xBF05CDu,
     0x120u, 0x31D8u, 0x9Cu, 0x80u, 0u,
-    false, 0x18u, 0x170u, 0xDCu,
+    false, false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
     0u, 0u, 0u, 0u,
 };
@@ -824,7 +873,7 @@ constexpr VehicleFrameworkBuildTable kBuild27267753 = {
     0xC2E650u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119D4u,
     0xB89AA0u, 0xBB5F6Cu, 0xBB660Du,
     0x118u, 0x31B8u, 0x9Cu, 0x80u, 0u,
-    false, 0x18u, 0x170u, 0xDCu,
+    false, false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
     0u, 0u, 0u, 0u,
 };
@@ -872,7 +921,7 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0xCAABD0u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11750u,
     0xC02D70u, 0xC2A0EBu, 0xC2F30Fu,
     0x118u, 0x3090u, 0x9Cu, 0x80u, 0u,
-    false, 0x18u, 0x170u, 0xDCu,
+    false, false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
     0u, 0u, 0u, 0u,
 };
@@ -920,7 +969,7 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0xC62430u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11574u,
     0xBBD230u, 0xBE376Au, 0xBE7819u,
     0x118u, 0x3090u, 0x9Cu, 0x80u, 0u,
-    false, 0x18u, 0x170u, 0xDCu,
+    false, false, 0x18u, 0x170u, 0xDCu,
     0x2E0u, 0xC0u, 0xE0u, 0xE1u, 0xE4u, 0xE8u, 0xF0u, 0xF4u, 0x144u, 0x145u, 0x148u, 0x2C4u,
     0u, 0u, 0u, 0u,
 };
@@ -930,6 +979,7 @@ const VehicleFrameworkBuildTable* select_vehicle_build(const char* exe_sha256) {
     if (dt_vf::cstr_eq(exe_sha256, kBuild27700264Sha)) return &kBuild27700264;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27634278Sha)) return &kBuild27634278;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27601761Sha)) return &kBuild27601761;
+    if (dt_vf::cstr_eq(exe_sha256, kBuild27535554Sha)) return &kBuild27535554;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27489676Sha)) return &kBuild27489676;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27427751Sha)) return &kBuild27427751;
     if (dt_vf::cstr_eq(exe_sha256, kBuild27397682Sha)) return &kBuild27397682;
@@ -957,7 +1007,8 @@ static_assert([] {
         return terrain_chunk_protected(build, metadata, 2u, 31u, 32u) == left_protected
             && terrain_chunk_protected(build, metadata, 2u, 32u, 32u) != left_protected;
     };
-    return check(kBuild27700264, true) && check(kBuild27634278, true) && check(kBuild27601761, true) && check(kBuild27489676, true) && check(kBuild27427751, true) && check(kBuild27397682, true) && check(kBuild27366926, true)
+    return check(kBuild27700264, true) && check(kBuild27634278, true) && check(kBuild27601761, true)
+        && check(kBuild27535554, true) && check(kBuild27489676, true) && check(kBuild27427751, true) && check(kBuild27397682, true) && check(kBuild27366926, true)
         && check(kBuild27314317, true) && check(kBuild27290801, true) && check(kBuild27267753, true)
         && check(kBuild27184849, false) && check(kBuild27140130, false);
 }());
@@ -1664,7 +1715,7 @@ uint32_t compute_world_site_hash(void* world) {
     if (g_build->off_world_site_dir == 0u) return 0x44545646u;
     const uint64_t site_uid = g_world_compute_site_sig ? g_world_compute_site_sig(world) : 0ull;
     return dt_vf::compute_world_site_hash_layout(
-        world, g_build->off_world_site_dir, g_build->vec_size_abi, site_uid);
+        world, g_build->off_world_site_dir, g_build->site_dir_c_string, site_uid);
 }
 
 // Derive per-site hash from Dirt Town's SaveData (+0x00 MinGW std::string site dir, +0x20 uint64 site signature).
@@ -6621,7 +6672,7 @@ enum class StationSection { None, Vehicles, OwnedAttachments, ShopAttachments, M
 
 StationSection station_section(const VehicleFrameworkBuildTable& build, const uint8_t* state) {
     // Staging 3 moves the shop and paint flags together, but leaves the dispatch tab at +4.
-    // Staging 4 (27601761) adds an "ON SITE" tab flag at +0x290 while leaving shop=0 and dispatch tab intact.
+    // Public 27535554 and later expose the ON SITE tab independently of the dispatch tab.
     const auto* mode = state + build.off_shop_mode;
     if (mode[0x50u]) return StationSection::Paint;
     if (!mode[0]) {
@@ -8550,7 +8601,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
     g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
-        g_build == &kBuild27700264 || g_build == &kBuild27634278 || g_build == &kBuild27601761 || g_build == &kBuild27489676 || g_build == &kBuild27427751 ||
+        g_build == &kBuild27700264 || g_build == &kBuild27634278 || g_build == &kBuild27601761 ||
+        g_build == &kBuild27535554 || g_build == &kBuild27489676 || g_build == &kBuild27427751 ||
         g_build == &kBuild27397682 || g_build == &kBuild27366926 || g_build == &kBuild27314317 ||
         g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(g_build->ui_same_line));

@@ -373,14 +373,14 @@ inline uint32_t hash_site_identity(const char* name_ptr, size_t name_len, uint64
 inline uint32_t compute_world_site_hash_layout(
     const void* world,
     uint32_t off_site_dir,
-    bool vec_size_abi,
+    bool site_dir_c_string,
     uint64_t site_uid) {
     if (!world) return 0u;
     if (off_site_dir == 0u) return 0x44545646u;
     const auto* w = static_cast<const uint8_t*>(world);
     const char* name_ptr = *reinterpret_cast<const char* const*>(w + off_site_dir);
     size_t name_len = 0u;
-    if (vec_size_abi) {
+    if (site_dir_c_string) {
         if (name_ptr) {
             while (name_len < 4096u && name_ptr[name_len] != '\0') ++name_len;
         }
