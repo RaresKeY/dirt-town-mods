@@ -1158,6 +1158,61 @@ def verify_disassembly_struct_contracts(
                        [("clods", rf"0x{clods:x}\(")])
 
     if build_id == "27535554":
+        for mod in ("dlss", "fsr"):
+            temporal = profiles.get(f"{mod}:kBuild{build_id}")
+            if not temporal:
+                continue
+            scale = int(temporal["off_settings_render_scale"])
+            draws = int(temporal["off_world_draws"])
+            skin = int(temporal["off_world_skin_draws"])
+            expect_dis(f"{mod} Graphics row", int(temporal["graphics_ui_site"]), 0x20, [
+                ("render scale", rf"movl\s+0x{scale:x}\(%rbx\),\s*%eax"),
+                ("row height", r"vmulss\s+0xcc\(%rsp\)"),
+            ])
+            expect_dis(f"{mod} TOML iterator", int(temporal["read_settings_site"]), 0x57, [
+                ("end iterator", r"cmpq\s+%rsi,\s*%rax"),
+                ("node value", r"movq\s+0x60\(%rax\),\s*%rcx"),
+                ("render scale", rf"movl\s+\$0x4b,\s*0x{scale:x}\(%rbx\)"),
+            ])
+            expect_dis(f"{mod} settings writer", int(temporal["write_settings_site"]) - 0x37, 0x37, [
+                ("open file", r"movq\s+%r15,\s*%rcx"),
+                ("fprintf", rf"callq?\s+(?:0x)?{pe.image_base + int(temporal['fprintf_fn']):x}\b"),
+            ])
+            expect_dis(f"{mod} camera", int(temporal["jitter_site"]) - 0x3A, 0x41, [
+                ("view register", r"movq\s+0x70\(%rsp\),\s*%rdi"),
+                ("renderer reload", r"movq\s+0x9050\(%rbx\),\s*%rax"),
+            ])
+            expect_dis(f"{mod} mesh draw stride", 0xC9548E, 0xF, [
+                ("record index", r"leaq\s+\(%r15,%r15,8\),\s*%rsi"),
+                ("record stride", r"shlq\s+\$0x5,\s*%rsi"),
+                ("draw vector", rf"addq\s+0x{draws:x}\(%rdi\),\s*%rsi"),
+            ])
+            expect_dis(f"{mod} tow loop", int(temporal["tow_end_site"]), 0x4B, [
+                ("increment", r"addq\s+\$0x1,\s*0xb8\(%rsp\)"),
+                ("record stride", r"imulq\s+\$0x420,\s*0xb8\(%rsp\),\s*%rax"),
+                ("tow vector", r"addq\s+0x10f70\(%r12\),\s*%rax"),
+                ("draw count", rf"movq\s+0x{draws + 8:x}\(%r12\),\s*%rcx"),
+            ])
+            for tow_kind, site in (("straight", 0x124A9EA), ("curved", 0x124AA30)):
+                data = int(temporal[f"off_world_tow_{tow_kind}"])
+                expect_dis(f"{mod} {tow_kind} tow ranges", site, 0x40, [
+                    ("range count", rf"cmpq\s+0x{data + 8:x}\(%rbx\),\s*%rdx"),
+                    ("range stride", r"shlq\s+\$0x4,\s*%rdx"),
+                    ("range data", rf"addq\s+0x{data:x}\(%rbx\),\s*%rdx"),
+                    ("draw vector", rf"0x{draws:x}\(%rbx\)"),
+                ])
+            tail = int(temporal["off_renderer_tail"])
+            expect_dis(f"{mod} FXAA input and output", int(temporal["fxaa_pass_site"]) - 0x42, 0x42, [
+                ("composite", rf"0x{0xB50 + tail:x}\(%rbx\)"),
+                ("linear sampler", rf"0x{0xB90 + tail:x}\(%rbx\)"),
+                ("pipeline", rf"0x{0xC60 + tail:x}\(%rbx\)"),
+                ("output", r"0x138\(%rbx\)"),
+            ])
+            expect_dis(f"{mod} avatar draw vector", 0xEAB937, 0x4C, [
+                ("count", rf"movq\s+0x{skin + 8:x}\(%rsi\),\s*%rax"),
+                ("stride", r"shlq\s+\$0x5,\s*%rdx"),
+                ("data", rf"addq\s+0x{skin:x}\(%rsi\),\s*%rdx"),
+            ])
         expect_dis("Graphics settings and row height pointer", 0x13391A4, 0x46, [
             ("settings register", r"movl\s+%eax,\s*0x2c\(%rbx\)"),
             ("height pointer", r"movq\s+0x188\(%rsp\),\s*%rax"),
