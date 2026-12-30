@@ -1368,6 +1368,8 @@ class TestQtUI(unittest.TestCase):
 
             win = self._new_window(kit_dir, data_dir, game_dir)
             try:
+                # The offscreen screen can be narrower than the side-by-side layout.
+                win.resize(1120, 780)
                 win.show()
                 for _ in range(5):
                     self.app.processEvents()
