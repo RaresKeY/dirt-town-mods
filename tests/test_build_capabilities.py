@@ -116,6 +116,25 @@ class BuildCapabilityTests(unittest.TestCase):
 
 
 class CompatibilityReportTests(unittest.TestCase):
+    def test_mislabeled_stock_cannot_seed_a_comparison(self):
+        from unittest.mock import patch
+        from scripts import port_staging_build as port
+        with patch.object(port.vpo, "PeImage") as image:
+            image.return_value.sha256 = port.vpo.BUILD_SHAS["27700264"]
+            for label in ("prev_build", "next_build"):
+                with self.assertRaisesRegex(ValueError, "executable is build"):
+                    port.run_port_analysis(Path("a"), Path("b"), **{label: "27535554"})
+
+    def test_host_array_requires_every_slot_unchanged(self):
+        from unittest.mock import Mock
+        from scripts import port_staging_build as port
+        result = Mock(prev_rva=1, next_rva=1, status=port.STATUS_UNCHANGED)
+        for new, expected in [(1, port.STATUS_UNCHANGED), (2, port.STATUS_NEEDS_MANUAL),
+                              (None, port.STATUS_NEEDS_MANUAL)]:
+            result.next_rva = new
+            table = port.port_host_table(None, {"calls": [1]}, [result])
+            self.assertEqual(table["calls"]["status"], expected)
+
     def test_review_keeps_changed_sites_and_field_layouts_with_their_owner(self):
         from scripts import port_staging_build as port
         digest = port.vpo.BUILD_SHAS["27700264"]
@@ -131,6 +150,8 @@ class CompatibilityReportTests(unittest.TestCase):
             "shaders": port.analyze_shader_deltas({"base": "a"}, {"base": "a"}, {"materials": {"base", "absent"}}),
         }
         summary = port.compatibility_report(comparison)
+        self.assertFalse(port.compatibility_report(comparison, [])["plugins"])
+        self.assertTrue(any("shader" in a for a in summary["plugins"]["visual-overhaul"]["actions"]))
         self.assertIsNone(summary["target"])
         self.assertEqual(len(summary["plugins"]), len(port.vpo.AUDITED_MODS) + 1)
         self.assertNotIn("omit-me", json.dumps(summary))

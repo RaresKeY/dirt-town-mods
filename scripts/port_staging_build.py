@@ -2434,7 +2434,11 @@ def port_host_table(
                 else:
                     fr = matcher.match_function(int(rva))
                     arr_entries.append({"prev": int(rva), "next": fr.next_rva, "status": fr.status, "reason": fr.reason})
-            out[fname] = {"prev": val, "next": [e["next"] for e in arr_entries], "entries": arr_entries}
+            unchanged = arr_entries and all(
+                e["status"] == STATUS_UNCHANGED and e["prev"] == e["next"] for e in arr_entries
+            )
+            out[fname] = {"prev": val, "next": [e["next"] for e in arr_entries], "entries": arr_entries,
+                          "status": STATUS_UNCHANGED if unchanged else STATUS_NEEDS_MANUAL}
         elif isinstance(val, int):
             if val in op_by_prev:
                 op_r = op_by_prev[val]
@@ -3374,7 +3378,7 @@ def _layout_owner(key: str) -> str:
 
 def compatibility_report(report: dict[str, Any], mods: list[str] | None = None) -> dict[str, Any]:
     """Group static evidence without treating matches as permission to execute."""
-    selected = set(mods or ("<host>", *vpo.AUDITED_MODS))
+    selected = set(("<host>", *vpo.AUDITED_MODS) if mods is None else mods)
     if "host" in selected:
         selected.remove("host")
         selected.add("<host>")
@@ -3422,7 +3426,7 @@ def compatibility_report(report: dict[str, Any], mods: list[str] | None = None) 
             steps.append("Verify changed sites, targets and calling conventions.")
         if any(status != CONTRACT_UNCHANGED for status in layouts.values()):
             steps.append("Validate field offsets against their readers and writers.")
-        if shader and shader["verdict"] != "CARRY_FORWARD_ALL":
+        if (not shader and manifest.get("shader_pack")) or (shader and shader["verdict"] != "CARRY_FORWARD_ALL"):
             steps.append("Check missing inputs and regenerate changed shader deltas.")
         if not target or (mod != "<host>" and report["next_sha256"] not in manifest.get("supported_exe_sha256", [])):
             steps.append("No pinned target. Verify runtime discovery or port the required profiles.")
@@ -3458,6 +3462,10 @@ def run_port_analysis(
 
     detected_prev = vpo.SHA_TO_BUILD.get(prev_pe.sha256)
     detected_next = vpo.SHA_TO_BUILD.get(next_pe.sha256)
+    if prev_build and detected_prev and prev_build != detected_prev:
+        raise ValueError(f"Baseline executable is build {detected_prev}, not {prev_build}.")
+    if next_build and detected_next and next_build != detected_next:
+        raise ValueError(f"Target executable is build {detected_next}, not {next_build}.")
     resolved_prev_build = prev_build or detected_prev
     if resolved_prev_build is None:
         raise ValueError(
@@ -3473,11 +3481,11 @@ def run_port_analysis(
     ops_raw, prev_profiles, parse_errors = vpo.collect_plugin_ops(resolved_prev_build)
     host_ops, prev_host_table = parse_host_profiles(resolved_prev_build)
 
-    mod_set = set(mods_filter) if mods_filter else None
+    mod_set = None if mods_filter is None else {"<host>" if m == "host" else m for m in mods_filter}
     code_ops = [o for o in ops_raw if o.kind not in vpo._NON_CODE_OP_KINDS]
     if mod_set is not None:
         code_ops = [o for o in code_ops if o.mod in mod_set]
-        if "<host>" in mod_set or "host" in mod_set:
+        if "<host>" in mod_set:
             code_ops.extend(host_ops)
     else:
         code_ops.extend(host_ops)
@@ -3488,7 +3496,7 @@ def run_port_analysis(
     matcher.apply_collision_guard(results)
     host_results = [r for r in results if r.mod == "<host>"]
     host_table_ported = port_host_table(matcher, prev_host_table, host_results) if (
-        mod_set is None or "<host>" in mod_set or "host" in mod_set
+        mod_set is None or "<host>" in mod_set
     ) else {}
     t_match1 = time.perf_counter()
 
