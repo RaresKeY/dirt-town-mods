@@ -1,7 +1,7 @@
 /* Dirt Town Stock Vehicle Optimization — Native Runtime Plugin (vehicle_optimization.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 55).
- * Supports Steam App 5275590 Builds 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27700264, 27634278, 27601761, 27535554, 27489676, 27427751, 27397682, 27366926, 27314317, 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Distance-based Multi-LOD + Dynamic Load: chains ReadPackOrFile (LoadDigm,
@@ -125,6 +125,7 @@ constexpr char kTag[] = "vehicle-opt";
 constexpr char kBuild27700264Sha[] = "e657244cd510d797dbb0f9dce853051fdbb509ecb1f228be1060a4d8a7b14dcc";
 constexpr char kBuild27634278Sha[] = "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] = "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
+constexpr char kBuild27535554Sha[] = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
 constexpr char kBuild27366926Sha[] = "c8569b9d05f75550d7adc4ef868e2826fe792bcf194290c20979ca76e01acf35";
 constexpr char kBuild27489676Sha[] = "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] = "23b81f87b20f689ab21103520d9e616d9dcbd7b0379f2bc5478297323ea14d24";
@@ -393,6 +394,20 @@ constexpr VehicleOptBuildTable kBuild27601761 = {
     0x67360, 0x1ADB60u,
     0x13470C0u, 0x17D6810u, 0x17D6830u, 0x17D7370u, 0x12C3500u,
     0x17D6AB0u, 0x18683A0u, 0x1868A00u, 0x1877890u, 0x17D7CE0u,
+    true,
+};
+
+constexpr VehicleOptBuildTable kBuild27535554 = {
+    0x92AE0Au, 0xF2DD52u, 0xF7D2E9u, 0x13B2D70u,
+    0xF7D2C1u, 0x13B0030u,
+    0xCAAA89u, 0x13C76A0u,
+    0xCBCC84u, 0xCBC5DFu, 0xCA4C58u, 0xC950B0u,
+    0xB80u, 0x8D30u, 0x16CB0u,
+    0x61Cu, 0x62Cu, 0x63Cu, 0x878u,
+    0x13C92F7u, 0x13C942Du, 0x13C89A0u,
+    0xD9FE0, 0x234FA0u,
+    0x13BE380u, 0x1849490u, 0x18494B0u, 0x1849FF0u, 0x133C440u,
+    0x1849730u, 0x18DB020u, 0x18DB680u, 0x18EA510u, 0x184A960u,
     true,
 };
 
@@ -2418,6 +2433,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         tbl = &kBuild27634278;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27601761Sha)) {
         tbl = &kBuild27601761;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27535554Sha)) {
+        tbl = &kBuild27535554;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27489676Sha)) {
         tbl = &kBuild27489676;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27427751Sha)) {
