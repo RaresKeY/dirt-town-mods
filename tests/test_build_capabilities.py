@@ -43,6 +43,25 @@ class BuildCapabilityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Conflicting archive paths"):
             core.import_mod_zip(self.archive, self.data)
 
+    def test_receipts_require_exact_names_and_reject_case_duplicates(self):
+        digest = sha256_bytes(self.manifest)
+        for sums in (f"{digest}  mod.json\n", f"{digest} Mod.json\n",
+                     f"{digest}  Mod.json\n{digest}  mod.json\n"):
+            with self.subTest(receipt=sums):
+                self.write({"Mod.json": self.manifest, "example.dll": self.dll, "SHA256SUMS": sums})
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    core.import_mod_zip(self.archive, self.data)
+
+    def test_preview_blocks_disappearing_dll_and_ambiguous_selection(self):
+        mod = core.import_mod_zip(self.archive, self.data)
+        args = core.STOCK_EXE_SHA256, core.BUILD_ID, "public"
+        with self.assertRaisesRegex(ValueError, "Duplicate package"):
+            core.mod_build_compatibility([mod, mod], *args)
+        mod.plugin_dll.unlink()
+        row, = core.mod_build_compatibility([mod], *args)
+        self.assertTrue(row.excluded)
+        self.assertIn("Reimport", row.detail)
+
     def test_conversion_cannot_replace_a_native_revision(self):
         mod = core.import_mod_zip(self.archive, self.data)
         self.write({"Mod.toml": 'schema = 2\nid = "example"\n[plugin]\ndll = "example.dll"\n', "example.dll": self.dll})

@@ -1518,15 +1518,17 @@ def find_host_dll(kit_dir: Path, loader_dir: Path) -> Path | None:
 
 def read_checksums(receipt: Path) -> dict[str, str]:
     entries: dict[str, str] = {}
+    seen: set[str] = set()
     for line in receipt.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
-        digest, name = line.split("  ", 1)
+        digest, _, name = line.partition("  ")
         relative = PurePosixPath(name)
         if (not relative.parts or relative.is_absolute() or ".." in relative.parts
                 or any(mark in name for mark in "\\:") or relative.as_posix() != name
-                or name in entries or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                or name.casefold() in seen or not re.fullmatch(r"[0-9a-f]{64}", digest)):
             raise ValueError(f"Invalid checksum entry in {receipt.name}")
+        seen.add(name.casefold())
         entries[name] = digest
     return entries
 
@@ -3847,14 +3849,18 @@ def import_mod_zip(
             receipt = next((staged / rel for rel in staged_rels if rel.as_posix().casefold() == "sha256sums"), None)
             if receipt is not None:
                 sums = read_checksums(receipt)
+                original_names = {rel.as_posix() for rel in staged_rels}
                 for rel_name, expected in sums.items():
                     target = staged / rel_name
-                    if not target.is_file() or sha256_file(target) != expected:
+                    if rel_name not in original_names or not target.is_file() or sha256_file(target) != expected:
                         raise ValueError(f"Archive checksum mismatch for {rel_name}")
 
             if renamed:
                 for original, canonical in renamed.items():
-                    (staged / original).rename(staged / canonical)
+                    # A same-directory, case-only rename is not portable.
+                    intermediate = Path(td) / "marker"
+                    (staged / original).rename(intermediate)
+                    intermediate.rename(staged / canonical)
                 staged_rels = [PurePosixPath(renamed.get(rel.as_posix(), rel.as_posix())) for rel in staged_rels]
                 if receipt is not None and renamed.keys() & sums.keys():
                     (staged / "SHA256SUMS").write_text(
@@ -6151,7 +6157,6 @@ def _native_profile_gap(mod: ModPackage, build: str | None) -> str:
 def _shader_input_check(mod: ModPackage, game_dir: Path, build: str | None) -> int:
     sp = mod.shader_pack
     assert sp is not None
-    verified = 0
     digests: dict[str, str] = {}
     for lane in (sp.patch_files, sp.clean_patch_files, sp.procedural_patch_files):
         selected = _select_shader_patches_from_list(
@@ -6163,10 +6168,9 @@ def _shader_input_check(mod: ModPackage, game_dir: Path, build: str | None) -> i
                 digests[key] = sha256_file(game_dir / key)
             if _inspect_dxil_patch_file_header(path)["stock_sha256"] != digests[key]:
                 raise ValueError(f"No matching patch for {stem}.dxil.")
-            verified += 1
-    if not verified:
+    if not digests:
         raise ValueError("No matching stock shaders.")
-    return verified
+    return len(digests)
 
 
 def mod_build_compatibility(
@@ -6178,6 +6182,13 @@ def mod_build_compatibility(
     reviewed = any(mod.kind == "community" for mod in mods) and any(_selected_dtml(mod) for mod in proxies)
     results: dict[str, ModBuildCompatibility] = {}
     for mod in mods:
+        if mod.id in results:
+            raise ValueError(f"Duplicate package selection: {mod.id}")
+        if mod.is_native and mod.plugin_dll and (mod.plugin_dll.is_symlink() or not mod.plugin_dll.is_file()):
+            results[mod.id] = ModBuildCompatibility(
+                mod.id, mod.name, "Plugin update required", "Missing or unsafe plugin DLL. Reimport the original ZIP.",
+            )
+            continue
         if mod.is_native:
             if mod.held_for_review():
                 status, detail = "Plugin update required", _HELD_MESSAGE
