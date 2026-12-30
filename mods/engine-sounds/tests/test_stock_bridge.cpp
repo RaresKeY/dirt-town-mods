@@ -184,10 +184,10 @@ void tick(bool skip_scene_post = false) {
 
 void exercise_stock_bridge(int build, const char* machine) {
     // Keep these fixture layouts independent of the DLL's build table.
-    const bool size_abi = build >= 27601761;
+    const bool size_abi = build >= 27535554;
     if (build >= 27700264)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1BA0, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1ABC};
-    else if (build >= 27601761)
+    else if (build >= 27535554)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B60, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A7C};
     else if (build >= 27290801)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B20, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A3C};
@@ -388,10 +388,10 @@ void exercise_stock_trucks_crowded_world(int build) {
     std::memset(manager, 0, sizeof(manager));
     std::memset(voices, 0, sizeof(voices));
 
-    const bool size_abi = build >= 27601761;
+    const bool size_abi = build >= 27535554;
     if (build >= 27700264)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1BA0, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1ABC};
-    else if (build >= 27601761)
+    else if (build >= 27535554)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B60, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A7C};
     else if (build >= 27290801)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B20, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A3C};
@@ -543,10 +543,10 @@ void exercise_window_fullscreen_and_output_fallback(int build) {
     std::memset(manager, 0, sizeof(manager));
     std::memset(voices, 0, sizeof(voices));
 
-    const bool size_abi = build >= 27601761;
+    const bool size_abi = build >= 27535554;
     if (build >= 27700264)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1BA0, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1ABC};
-    else if (build >= 27601761)
+    else if (build >= 27535554)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B60, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A7C};
     else if (build >= 27290801)
         layout = {0x1AD0, 0x1AF0, 0x1B78, 0x1B20, 0xEFCC, 0x6C, 0x78, 0x80, 0x84, 0x8C, 0xFC, 0x2B0, 0x1A3C};
@@ -782,9 +782,6 @@ int main(int argc, char** argv) {
     api.hook_sdl_thunk = [](uint32_t, uint32_t, void*, void**) -> uint32_t { ++thunks; return DT_MOD_OK; };
     api.register_service = [](const char*, uint32_t, const void*) -> uint32_t { ++services; return DT_MOD_OK; };
     assert(dt_mod_init(&api) == DT_MOD_ERR_UNSUPPORTED_BUILD && !calls && !thunks && !services);
-    // Explicitly verify unsupported Public build 27535554 remains safely gated/disabled!
-    api.exe_sha256 = "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
-    assert(dt_mod_init(&api) == DT_MOD_ERR_UNSUPPORTED_BUILD && !calls && !thunks && !services);
     api.exe_sha256 = argv[2];
     assert(dt_mod_init(&api) == DT_MOD_OK && calls == 7 && thunks == 2 && services == 1);
     assert(g_pool.settings.stock_mode == DT_ENG_STOCK_REPLACE);
@@ -792,6 +789,7 @@ int main(int argc, char** argv) {
     if (build == 27700264) assert(g_build == &kBuild27700264);
     if (build == 27634278) assert(g_build == &kBuild27634278);
     if (build == 27601761) assert(g_build == &kBuild27601761);
+    if (build == 27535554) assert(g_build == &kBuild27535554);
     if (build == 27489676) assert(g_build == &kBuild27489676);
     if (build == 27427751) assert(g_build == &kBuild27427751);
     if (build == 27397682) assert(g_build == &kBuild27397682);

@@ -23,11 +23,8 @@ class EngineSoundsBuildTests(unittest.TestCase):
         pairs = list(zip(manifest["supported_steam_builds"], manifest["supported_exe_sha256"], strict=True))
         self.assertCountEqual(
             [build for build, _ in pairs],
-            ["27700264", "27634278", "27601761", "27489676", "27427751", "27397682", "27366926", "27314317", "27290801", "27267753", "27184849", "27140130"],
+            ["27700264", "27634278", "27601761", "27535554", "27489676", "27427751", "27397682", "27366926", "27314317", "27290801", "27267753", "27184849", "27140130"],
         )
-        # Unsupported Public build 27535554 must remain excluded/gated until verified.
-        self.assertNotIn("27535554", manifest["supported_steam_builds"])
-        self.assertNotIn("9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c", manifest["supported_exe_sha256"])
         for build, digest in pairs:
             self.assertEqual(KNOWN_STOCK_BUILDS[digest][0], build)
 
@@ -42,7 +39,7 @@ class EngineSoundsBuildTests(unittest.TestCase):
                 f"-I{ROOT / 'sdk'}", str(MOD / "tests/test_stock_bridge.cpp"), "-o", str(exe),
             ], check=True)
             for build, digest in zip(manifest["supported_steam_builds"], manifest["supported_exe_sha256"], strict=True):
-                vehicles = ("hauler", "dozer", "truck", "hooklift") if build in ("27601761", "27634278", "27700264") else ("hauler", "dozer")
+                vehicles = ("hauler", "dozer", "truck", "hooklift") if build in ("27535554", "27601761", "27634278", "27700264") else ("hauler", "dozer")
                 for vehicle in vehicles:
                     with self.subTest(build=build, vehicle=vehicle):
                         subprocess.run([str(exe), build, digest, vehicle], cwd=MOD, check=True)
