@@ -28,6 +28,8 @@ constexpr char kBuild27634278Sha[] =
     "d89a27086e3216095316de691b247a2f03c538ccd04f6ec7aaa48a646bdb8876";
 constexpr char kBuild27601761Sha[] =
     "6161434fdf27273dc8df018da12a4fa0ee2c0e48658223e863aa693cc386d0c6";
+constexpr char kBuild27535554Sha[] =
+    "9f02cd8c62056b51927afb3ed1f094f2ffa8d0e5589c74083d604a2231cc906c";
 constexpr char kBuild27489676Sha[] =
     "90797f31c8da8544c7fc6d7211c56e4046955430145b9b534544ecbd04bb6970";
 constexpr char kBuild27427751Sha[] =
@@ -60,6 +62,7 @@ enum class MpGameBuild : uint8_t {
     Build27601761 = 9,
     Build27634278 = 10,
     Build27700264 = 11,
+    Build27535554 = 12,
 };
 
 constexpr uint32_t kMaxPlayers = 16u;
@@ -142,6 +145,7 @@ constexpr MpNetOffsets net_offsets_for(MpGameBuild build) {
         case MpGameBuild::Build27700264:
         case MpGameBuild::Build27634278:
         case MpGameBuild::Build27601761:
+        case MpGameBuild::Build27535554:
         case MpGameBuild::Build27489676:
         case MpGameBuild::Build27427751:
         case MpGameBuild::Build27397682:
@@ -170,7 +174,7 @@ struct MpRuntimeContext {
     bool verbose = false;
     MpGameBuild build = MpGameBuild::Build27184849;
     MpNetOffsets net_off{};
-    // Build 27601761 switched engine vectors from {begin, end, cap} to {data, size, cap}.
+    // Build 27535554 switched engine vectors from {begin, end, cap} to {data, size, cap}.
     bool vec_size_abi = false;
 };
 

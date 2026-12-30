@@ -142,6 +142,25 @@ constexpr MpGhostProfile kMpGhost27267753 = {
     {0xFFu, 0x15u, 0x6Du, 0x8Au, 0x59u, 0x01u},
 };
 
+constexpr MpGhostProfile kMpGhost27535554 = {
+    0x1CFA9F0u, 0x1CFA990u, 0x127B150u, 0x1D29720u, 0x1E0C1E0u, 0x1BEC020u,
+    0x22C5EC8u, 0x22C5EE0u, 0x22C5EA0u,
+    0x8DED90u, 0x8E0C20u,
+    0x8DFDE0u, 0xBEB881u, 0xC5B38Bu,
+    0x8E2B40u, 0xBFC484u, 0xC425F5u,
+    0x8DB5F0u, 0xBEEA71u,
+    0x8E8810u, 0xC1394Cu,
+    0x8E91B0u, 0xBF3B4Du,
+    0x8E21E0u, 0xBEFCC3u,
+    0x8E9B20u, 0xC1A6FCu,
+    0xBF1780u, 0xC1AF06u,
+    0xBEF900u, 0xC1B9BEu, 0xBEF9EEu, 0xBEF9B5u,
+    0xC5EC60u, 0xBEB460u, 0xC36173u,
+    0xC60A52u,
+    0xBEE0B0u, 0xBEE680u,
+    {0xFFu, 0x15u, 0x48u, 0x54u, 0x66u, 0x01u},
+};
+
 constexpr MpGhostProfile kMpGhost27489676 = {
     0x1CFCE40u, 0x1CFCDE0u, 0x12E45A0u, 0x1D28720u, 0x1E0A7C0u, 0x1BBB140u,
     0x22C1EC8u, 0x22C1EE0u, 0x22C1EA0u,
@@ -604,7 +623,8 @@ void DT_WIN_ABI hook_serialize_mach_05(const uint8_t* msg, StdVecU8* out, int32_
         || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27427751
         || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27489676
         || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27601761
-        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27634278) {
+        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27634278
+        || dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27535554) {
         ensure_vec_append_capacity(out, dt_mp_opt::kMachPkt05ReserveBytes, dt_mp_opt::kMachPkt05ReserveBytes);
         if (g_stock_serialize_mach05)
             g_stock_serialize_mach05(msg, out, full_precision);
@@ -1068,6 +1088,7 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27700264) ? kMpGhost27700264
                             : (g_mp_ctx.build == MpGameBuild::Build27634278) ? kMpGhost27634278
                             : (g_mp_ctx.build == MpGameBuild::Build27601761) ? kMpGhost27601761
+                            : (g_mp_ctx.build == MpGameBuild::Build27535554) ? kMpGhost27535554
                             : (g_mp_ctx.build == MpGameBuild::Build27489676) ? kMpGhost27489676
                             : (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpGhost27427751
                             : (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpGhost27397682
@@ -1099,7 +1120,8 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
                         || g_mp_ctx.build == MpGameBuild::Build27427751
                         || g_mp_ctx.build == MpGameBuild::Build27489676
                         || g_mp_ctx.build == MpGameBuild::Build27601761
-                        || g_mp_ctx.build == MpGameBuild::Build27634278;
+                        || g_mp_ctx.build == MpGameBuild::Build27634278
+                        || g_mp_ctx.build == MpGameBuild::Build27535554;
     void* deflater = api->resolve_rva(p.deflate_wrapper);
     g_deflate_span = uses_span ? reinterpret_cast<DeflateSpanFn>(deflater) : nullptr;
     g_deflate_wrapper = uses_span ? nullptr : reinterpret_cast<DeflateWrapperFn>(deflater);
@@ -1119,7 +1141,8 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     DT_GSO_CHECK_OK(api->hook_jump(
         p.site_get_conn_info_call, p.exp_get_conn_info, sizeof(p.exp_get_conn_info),
         reinterpret_cast<void*>((g_mp_ctx.build == MpGameBuild::Build27601761
-                                 || g_mp_ctx.build == MpGameBuild::Build27634278)
+                                 || g_mp_ctx.build == MpGameBuild::Build27634278
+                                 || g_mp_ctx.build == MpGameBuild::Build27535554)
             ? &dt_gso_conn_info_gate_27601761_asm
             : &dt_gso_conn_info_gate_asm),
         &dt_gso_conn_info_continue), "get_conn_info_gate");
@@ -1188,6 +1211,7 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     static constexpr uint8_t kExpGhostCapCmp27601761[6] = {0x48u, 0x83u, 0xF8u, 0x20u, 0x76u, 0xC1u};
     const uint8_t* exp_ghost_cap_cmp = (g_mp_ctx.build == MpGameBuild::Build27601761
                                         || g_mp_ctx.build == MpGameBuild::Build27634278
+                                        || g_mp_ctx.build == MpGameBuild::Build27535554
                                         || g_mp_ctx.build == MpGameBuild::Build27700264)
         ? kExpGhostCapCmp27601761
         : kExpGhostCapCmp;

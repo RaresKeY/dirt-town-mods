@@ -278,6 +278,23 @@ constexpr MpTerrainProfile kMpTerrain27267753 = {
     17u, 0x18u, 0x30u, 0x48u, 0x60u,
 };
 
+constexpr MpTerrainProfile kMpTerrain27535554 = {
+    0x1CFA9F0u, 0x1CFA970u,
+    0x19067D0u, 0x190C020u, 0x190C860u, 0x1906BC0u, 0x1906E60u,
+    0x8B1100u, 0x8BC490u,
+    0x1C5BB40u, 0x1C5B720u, 0u,
+    0xBFE222u, 0xC058D5u, 0u,
+    0x8DEE0Du,
+    0x8F1310u, 0xC0C896u, 0xC25FC3u, 0xC4C729u,
+    0x8E3640u, 0xC07728u, 0x8E3A7Au, 0xC3F2D8u,
+    0x8DF0E0u, 0xC08286u, 0x8DF29Au,
+    0xC0B9BEu, 0xC0BA57u, 0xC0BD77u, 0xC0BD9Bu,
+    0xC09C70u, 0xC0A445u, 0xC0A52Cu,
+    0xC067C7u, 0xC068A5u,
+    0x10478u, 0x1047Cu,
+    17u, 0x18u, 0x30u, 0x48u, 0x60u,
+};
+
 constexpr MpTerrainProfile kMpTerrain27489676 = {
     0x1CFCE40u, 0x1CFCDC0u,
     0x1966650u, 0x1966800u, 0x19669B0u, 0x1966A40u, 0x1966CE0u,
@@ -1320,6 +1337,7 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
     const MpTerrainProfile& p = (g_mp_ctx.build == MpGameBuild::Build27700264) ? kMpTerrain27700264
                               : (g_mp_ctx.build == MpGameBuild::Build27634278) ? kMpTerrain27634278
                               : (g_mp_ctx.build == MpGameBuild::Build27601761) ? kMpTerrain27601761
+                              : (g_mp_ctx.build == MpGameBuild::Build27535554) ? kMpTerrain27535554
                               : (g_mp_ctx.build == MpGameBuild::Build27489676) ? kMpTerrain27489676
                               : (g_mp_ctx.build == MpGameBuild::Build27427751) ? kMpTerrain27427751
                               : (g_mp_ctx.build == MpGameBuild::Build27397682) ? kMpTerrain27397682
@@ -1488,7 +1506,8 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
         };
         const bool is_27700264 = (g_mp_ctx.build == MpGameBuild::Build27700264);
         const bool is_vec_size_stall_gate = (g_mp_ctx.build == MpGameBuild::Build27601761
-                                             || g_mp_ctx.build == MpGameBuild::Build27634278);
+                                             || g_mp_ctx.build == MpGameBuild::Build27634278
+                                             || g_mp_ctx.build == MpGameBuild::Build27535554);
         void* cont_unused = nullptr;
         const uint32_t rc_gate = api->hook_jump(
             p.terrain_diff_stall_gate,

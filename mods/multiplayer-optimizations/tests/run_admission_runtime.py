@@ -3,8 +3,8 @@
 
 Maps each EXE as data, calls the DLL's real dt_mod_init through a verifying
 callback host, and executes isolated before/after admission instructions.
-A test compressor checks the ghost serializer's call signature. On Public
-27366926 and Staging 3 the DLL's slot hooks also run on synthetic state.
+A test compressor checks the ghost serializer's call signature. Selected
+builds including Public 27535554 also run slot hooks on synthetic state.
 No game entry point, game imports, Steam session, or network traffic is used.
 This is not an end-to-end multiplayer qualification.
 """
