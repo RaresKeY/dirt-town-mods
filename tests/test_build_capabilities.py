@@ -160,6 +160,17 @@ class CompatibilityReportTests(unittest.TestCase):
         self.assertEqual(features["solver.cpp"]["review"], ["0x11"])
         self.assertEqual(summary["plugins"]["multiplayer-optimizations"]["layouts"], {"kMpTerrain.field": "SHIFTED"})
         self.assertNotEqual(summary["plugins"]["materials"]["shaders"]["verdict"], "CARRY_FORWARD_ALL")
+        comparison["struct_contracts"].append({"profile_key": "kMpTerrain", "field": "field", "status": "UNCHANGED"})
+        readers = comparison["struct_contracts"]
+        readers[0]["next_value"] = "0x10"
+        for status, value, expected in (("UNCHANGED", "0x10", "NEEDS_MANUAL"),
+                                        ("SHIFTED", "0x20", "NEEDS_MANUAL"),
+                                        ("SHIFTED", "0x10", "SHIFTED")):
+            readers[1].update(status=status, next_value=value)
+            for _ in range(2):
+                layouts = port.compatibility_report(comparison)["plugins"]["multiplayer-optimizations"]["layouts"]
+                self.assertEqual(layouts["kMpTerrain.field"], expected)
+                readers.reverse()
         comparison["prev_build"] = "mislabelled"
         self.assertTrue(port.compatibility_report(comparison, ["host"])["issues"])
         with self.assertRaises(ValueError):

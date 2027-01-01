@@ -21,6 +21,12 @@ The `main` branch contains source and documentation, including reviewed README i
 - **Offline-only rule**: Neither the Mod Loader, `version.dll`, nor any mod makes network requests or downloads third-party binaries (`nvngx_dlss.dll` is always supplied locally by the player and verified by SHA-256).
 - **Clean-room tests and scripts**: Tracked `tests/` and `scripts/` must remain strictly generic and self-contained, using obviously synthetic fixtures and generic structural checks (zero real credentials, personal IDs, workstation paths, or private negative-guard lists).
 
+## Comparing Steam builds
+
+Run `scripts/port_staging_build.py` with the previous and incoming stock executable and game directory pairs. Use `--compatibility-json` for per-plugin review actions and `--check-against-build` to measure predictions against a committed profile. Changed patch bytes require manual review because the operand position or the patch length can change. Evaluation fails on reference parse errors, expected-byte mismatches and false positives in sites, layouts or host settings.
+
+A relocated Core ridge or neighbor routine needs a separate terrain cache review. Calls to the same function need review when the proposed call order reverses relative to an ambiguous caller. Grade surfaces and configuration share one block. Voice RPM and its target also form a pair. A proposed shift needs the same displacement change for its companion. Conflicting observations of one field require review regardless of the order in which its readers appear. The comparison cannot authorize runtime hooks.
+
 ## Release Policy & Readiness Checks
 
 - `scripts/release_policy.py` is the single source of truth for `HELD_RELEASE_MOD_IDS` and `PARTIAL_SUPPORT_BUILDS`.

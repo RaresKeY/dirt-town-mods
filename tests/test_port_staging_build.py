@@ -9,6 +9,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -347,6 +348,76 @@ class TestSyntheticPeMatching(unittest.TestCase):
         self.assertEqual(r_pb.status, psb.STATUS_AUTO_MATCHED)
         self.assertEqual(r_pb.next_rva, next_patch_b)
         self.assertFalse(r_pb.bytes_changed)
+
+        changed_raw = next_raw.replace(fb_next, fb_next.replace(b"\x28\x04", b"\x28\x05"))
+        changed = psb.BinaryPortMatcher(matcher.prev_idx, self._make_pe(changed_raw, "changed.exe"))
+        result = changed.match_op(vpo.HookOp("m", "f.cpp", "patch_bytes", prev_patch_b, 1, expected_bytes=b"\x04"))
+        self.assertEqual(result.status, psb.STATUS_NEEDS_MANUAL)
+        self.assertEqual(result.reason, "changed_patch_bytes")
+        self.assertIsNone(result.next_rva)
+
+        span = matcher.match_op(vpo.HookOp("m", "f.cpp", "patch_bytes", prev_jump_b, 8, expected_bytes=exp_jb_prev))
+        self.assertEqual(span.reason, "changed_patch_bytes")
+        self.assertIsNone(span.next_rva)
+
+    def test_evaluation_fails_on_byte_or_host_mismatch_and_unreadable_truth(self):
+        evaluation = {
+            "truth_parse_errors": [],
+            "ops": {"false_positives": 0, "expected_bytes_mismatches": []},
+            "struct_offsets": {"false_positives": 0},
+            "host_mod_settings_table": {"false_positives": 0},
+        }
+        with patch.object(psb, "run_port_analysis", return_value={"evaluation": evaluation}), patch.object(psb, "_print_summary"):
+            args = ["--prev-exe", "a", "--next-exe", "b", "--check-against-build", next(iter(vpo.BUILD_SHAS))]
+            self.assertEqual(psb.main(args), 0)
+            for target, key, value in (
+                (evaluation["ops"], "expected_bytes_mismatches", [{}]),
+                (evaluation["host_mod_settings_table"], "false_positives", 1),
+                (evaluation, "truth_parse_errors", ["invalid profile"]),
+            ):
+                with patch.dict(target, {key: value}):
+                    self.assertEqual(psb.main(args), 1)
+
+    def test_terrain_cache_and_crossed_call_roles_stay_unassigned(self):
+        soil = psb.SitePortResult("core-optimizations", "cpu.cpp", "hook_jump", "", 10, 5, None, None,
+                                  psb.STATUS_AUTO_MATCHED, next_rva=20, next_expected_hex="ab")
+        call = psb.SitePortResult("m", "a.cpp", "hook_call", "", 30, 5, 100, None,
+                                  psb.STATUS_AUTO_MATCHED, next_rva=60, next_target=120)
+        peer = psb.SitePortResult("m", "a.cpp", "hook_call", "", 40, 5, 100, None,
+                                  psb.STATUS_AMBIGUOUS, candidates=[psb.CandidateMatch(50, 0.7, 120)])
+        safe = psb.SitePortResult("m", "a.cpp", "hook_call", "", 25, 5, 100, None,
+                                  psb.STATUS_AUTO_MATCHED, next_rva=45, next_target=120)
+        psb._flag_role_changes([call, safe, soil, peer], {"world_neighbor_wall": 10})
+        self.assertEqual(soil.status, psb.STATUS_NEEDS_MANUAL)
+        self.assertIsNone(soil.next_rva)
+        self.assertIsNone(soil.next_expected_hex)
+        self.assertEqual(call.status, psb.STATUS_AMBIGUOUS)
+        self.assertIsNone(call.next_rva)
+        self.assertIsNone(call.next_target)
+        self.assertEqual(safe.next_rva, 45)
+
+    def test_paired_fields_require_consistent_movement(self):
+        def shifted(name, delta):
+            return psb.StructOffsetFinding("SampleEngine", "audio", name, 1, 2, 100, 100 + delta,
+                                           delta, psb.CONTRACT_SHIFTED, candidates=[100 + delta])
+
+        rpm = shifted("off_voice_rpm", 16)
+        target = shifted("off_voice_rpm_target", 16)
+        psb._check_paired_fields([rpm, target])
+        self.assertEqual(rpm.next_value, 116)
+        self.assertEqual(target.next_value, 116)
+        other = shifted("off_voice_rpm_target", 32)
+        psb._check_paired_fields([rpm, other])
+        for field in (rpm, other):
+            self.assertEqual(field.status, psb.CONTRACT_NEEDS_MANUAL)
+            self.assertIsNone(field.next_value)
+            self.assertIsNone(field.delta)
+            self.assertTrue(field.candidates)
+
+        surface = shifted("off_world_grade_surfaces", 24)
+        surface.contract = "World::sampleGradeArea"
+        psb._check_paired_fields([surface])
+        self.assertEqual(surface.status, psb.CONTRACT_NEEDS_MANUAL)
 
     def test_iat_thunk_matching_and_removed_import(self):
         # Build prev_pe with 2 imports and thunks at 0x1000, 0x1010; next_pe shifts .idata and drops 2nd import

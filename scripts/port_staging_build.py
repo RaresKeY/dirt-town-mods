@@ -2283,6 +2283,13 @@ class BinaryPortMatcher:
         if best.score >= 0.78 and best.local_score >= 0.64 and (second is None or margin >= 0.045):
             nb_hex = best.next_bytes_hex or ""
             changed = (nb_hex != exp_hex)
+            # A matching site can still have a different operand position or patch length.
+            if changed and op.kind == "patch_bytes":
+                return SitePortResult(
+                    op.mod, op.file, op.kind, op.detail, prev_rva, exp_len, None, exp_hex,
+                    STATUS_NEEDS_MANUAL, confidence=best.score, reason="changed_patch_bytes",
+                    candidates=scored[:5], prev_disasm=_disassemble_snippet(self.prev_idx.pe, prev_rva),
+                )
             st = STATUS_UNCHANGED if (best.rva == prev_rva and not changed) else STATUS_AUTO_MATCHED
             return SitePortResult(
                 op.mod, op.file, op.kind, op.detail, prev_rva, exp_len, None, exp_hex,
@@ -2565,6 +2572,56 @@ def detect_displacement_shift(
     return CONTRACT_AMBIGUOUS, None, f"conflicting_displacements:{[hex(v) for v in cands]}", cands
 
 
+def _flag_role_changes(results: list[SitePortResult], cpu: dict[str, object]) -> None:
+    # These optional routines can survive a build change even when the game must own cache updates.
+    soil = {cpu.get("world_neighbor_wall"), cpu.get("world_ridge_factor")}
+    uncertain_calls: dict[tuple[str, str, int | None], list[SitePortResult]] = defaultdict(list)
+    for item in results:
+        if item.kind == "hook_call" and item.status == STATUS_AMBIGUOUS and item.candidates:
+            uncertain_calls[item.mod, item.file, item.prev_target].append(item)
+
+    for item in results:
+        if item.status != STATUS_AUTO_MATCHED or item.next_rva is None:
+            continue
+        if item.mod == "core-optimizations" and item.kind == "hook_jump" and item.prev_rva in soil:
+            item.status = STATUS_NEEDS_MANUAL
+            item.reason = "verify_terrain_cache_ownership"
+        elif item.kind == "hook_call":
+            # A shared callee cannot distinguish callers if their apparent order reverses.
+            peers = uncertain_calls.get((item.mod, item.file, item.prev_target), ())
+            if not any(
+                peer.candidates[0].target_rva == item.next_target
+                and (peer.prev_rva - item.prev_rva) * (peer.candidates[0].rva - item.next_rva) < 0
+                for peer in peers
+            ):
+                continue
+            item.status = STATUS_AMBIGUOUS
+            item.reason = "uncertain_caller_order"
+        else:
+            continue
+        item.next_rva = item.next_target = item.next_expected_hex = None
+        item.bytes_changed = False
+
+
+def _check_paired_fields(findings: list[StructOffsetFinding]) -> None:
+    # An isolated match can select a nearby member when a block moves behind a pointer
+    # or the compiler changes which voice state it reads.
+    pairs = {
+        "World::sampleGradeArea": ("off_world_grade_surfaces", "off_world_grade_cfg"),
+        "SampleEngine": ("off_voice_rpm", "off_voice_rpm_target"),
+    }
+    by_field = {(f.contract, f.field_name): f for f in findings}
+    for contract, names in pairs.items():
+        fields = [by_field.get((contract, name)) for name in names]
+        for finding, companion in zip(fields, reversed(fields)):
+            if finding is None or finding.status != CONTRACT_SHIFTED:
+                continue
+            if companion is None or companion.delta != finding.delta:
+                finding.status = CONTRACT_NEEDS_MANUAL
+                finding.reason = "inconsistent_field_pair:" + ",".join(names)
+                finding.next_value = finding.delta = None
+
+
 def check_struct_offset_contracts(
     matcher: BinaryPortMatcher,
     prev_build: str,
@@ -2751,6 +2808,7 @@ def check_struct_offset_contracts(
             audit_field("ChainSolver", "vehicle-framework:kBuild", "off_chain_solver_entries", cs_rva, 0x30, int(vf["off_chain_solver_entries"]))  # type: ignore[arg-type]
             audit_field("ChainSolver", "vehicle-framework:kBuild", "chain_solver_entry_stride", cs_rva, 0x30, int(vf["chain_solver_entry_stride"]), is_immediate=True)  # type: ignore[arg-type]
 
+    _check_paired_fields(findings)
     return findings
 
 
@@ -3407,7 +3465,14 @@ def compatibility_report(report: dict[str, Any], mods: list[str] | None = None) 
                       if item["status"] != STATUS_UNCHANGED or item.get("bytes_changed") or not item.get("next_rva")]
             features[source] = {"sites": dict(Counter(item["status"] for item in sites)), "review": review}
         fields = [item for item in report["struct_contracts"] if _layout_owner(item["profile_key"]) == mod]
-        layouts = {item["profile_key"] + "." + item["field"]: item["status"] for item in fields}
+        observations: dict[str, set[tuple[str, str | None]]] = defaultdict(set)
+        for item in fields:
+            key = item["profile_key"] + "." + item["field"]
+            observations[key].add((item["status"], item.get("next_value")))
+        layouts = {
+            key: next(iter(values))[0] if len(values) == 1 else CONTRACT_NEEDS_MANUAL
+            for key, values in observations.items()
+        }
         shader = report["shaders"]["packs"].get(mod)
         steps = []
         if mod in vpo.HELD_RELEASE_MOD_IDS:
@@ -3494,6 +3559,7 @@ def run_port_analysis(
     matcher = BinaryPortMatcher(prev_idx, next_idx)
     results: list[SitePortResult] = [matcher.match_op(op) for op in code_ops]
     matcher.apply_collision_guard(results)
+    _flag_role_changes(results, prev_profiles.get(f"kCpuSim{resolved_prev_build}", {}))
     host_results = [r for r in results if r.mod == "<host>"]
     host_table_ported = port_host_table(matcher, prev_host_table, host_results) if (
         mod_set is None or "<host>" in mod_set
@@ -3596,6 +3662,7 @@ def run_port_analysis(
                 "delta": (f"+0x{s.delta:X}" if s.delta >= 0 else f"-0x{-s.delta:X}") if s.delta is not None else None,
                 "status": s.status,
                 "reason": s.reason,
+                "candidates": [f"0x{value:X}" for value in s.candidates],
             }
             for s in struct_findings
         ],
@@ -3653,7 +3720,7 @@ def _print_summary(report: dict[str, Any]) -> None:
         print(f"  Evaluation vs committed build {ev['target_build']}:")
         print(
             f"    Ops: exact={eo['exact_matches']}/{eo['existing_in_truth']} "
-            f"false_positives={eo['false_positives']} "
+            f"false_positives={eo['false_positives']} byte_mismatches={len(eo['expected_bytes_mismatches'])} "
             f"ambig_hit={eo['ambiguous_with_truth_in_top_k']} ambig_miss={eo['ambiguous_without_truth']} "
             f"true_removals={eo['true_removals_caught']} misses={eo['misses']} | "
             f"precision={eo['precision']*100:.2f}% recall={eo['recall']*100:.2f}% top_k={eo['top_k_recall']*100:.2f}%"
@@ -3719,7 +3786,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  Emitted {len(report['skeleton_files'])} skeleton/checklist files in {args.emit_skeleton}")
 
     ev = report.get("evaluation")
-    if ev and (ev["ops"]["false_positives"] > 0 or ev["struct_offsets"]["false_positives"] > 0):
+    if ev and (
+        ev["truth_parse_errors"] or ev["ops"]["expected_bytes_mismatches"]
+        or any(ev[group]["false_positives"] for group in ("ops", "struct_offsets", "host_mod_settings_table"))
+    ):
         return 1
     return 0
 
