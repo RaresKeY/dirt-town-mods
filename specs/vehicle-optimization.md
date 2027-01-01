@@ -6,6 +6,8 @@ Standalone freestanding Win64 runtime plugin (`vehicle_optimization.dll`, schema
 
 Provides 16-player density-adaptive LOD scaling on stock `.coarse` meshes and cab-mirror Stock-LOD0 safeguards out of the box, plus optional local Multi-LOD `.mesh`/`.coarse`/`.dtuv` streaming and baked tangent-space bevel normals/AO delivered through an auto-growing companion GPU vertex stream and a BC7/RGBA8 `Texture2DArray` (`vehicles_baked.dtbak`) when local assets are installed.
 
+On Public 27535554, version 0.2.8 uses the same translation routine as Outline Toggle for both On and Off selectors. The offline verifier checks that plugins use a common translation routine within each build. In Mod Settings, check both labels and switch Enabled off and back on. Confirm the choice against the live status line and the saved setting.
+
 ## 2. Binary Formats
 
 ### Concatenated Multi-LOD Mesh & `.dtuv` (`DTUV` v1 / v2)

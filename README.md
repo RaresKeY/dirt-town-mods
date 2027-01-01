@@ -1,6 +1,6 @@
 # Dirt Town Mods
 
-**Universal Mod Loader 0.7.9** adds native profiles for Public and Staging 3 build `27535554`. Extract the bundle to a fresh folder and back up your profile before applying it. The `b27184849` suffix is the original packaging baseline.
+**Universal Mod Loader 0.7.10** includes Stock Vehicle Optimization 0.2.8. It restores the On and Off choices for Enabled and Baked Bevels & AO on Public and Staging 3 build `27535554`. Extract the bundle to a fresh folder and back up your profile before applying it. The `b27184849` suffix is the original packaging baseline.
 
 | Steam branch | Build | What to check |
 | --- | --- | --- |
@@ -15,7 +15,7 @@
 
 **Future updates** · Back up your profile first. On an unrecognized executable, click Apply with no mods selected to try the runtime, or use `apply --try-unknown-host` from the CLI. This can remove previously applied mods. A crash is possible. Plugins pinned to other builds stay disabled. Service clients still need their providers. Pure shader packs can proceed when local inputs match and every output verifies. A pack containing a native DLL also needs a compatible native profile.
 
-**Loader 0.7.9 protects save recovery on shared PCs.** When the selected profile is missing or linked, Apply and Uninstall stop before writing files. To restore vanilla saves, select the exact profile if the loader cannot identify one account.
+**Loader 0.7.10 protects save recovery on shared PCs.** When the selected profile is missing or linked, Apply and Uninstall stop before writing files. To restore vanilla saves, select the exact profile if the loader cannot identify one account.
 
 The loader covers 13 stock executable profiles for Steam App `5275590`. There are 19 downloadable native plugins, including two standalone graphics alternatives. Resolution Picker remains source-only.
 
@@ -193,7 +193,7 @@ python3 loader/main.py apply --game "/path/to/Dirt Town" --mod <imported-id> --m
 > **Bundle Visual Packs**: The All-in-One Bundle ships **Dirt Town Visual Overhaul** enabled by default (`Full Heavy` preset, with lighter presets selectable live in-game). Standalone **Dirt Town Materials & Shaders** (`materials`) and **Dirt Town Heavy Shaders & Materials** (`heavy-shaders`) are omitted from the All-in-One Bundle to avoid shipping duplicate 43 MiB GPU atlases, and remain available as lighter individual downloads on [Releases](https://github.com/RaresKeY/dirt-town-mods/releases).
 
 ### Loader-Only Install (Pick Individual Mod ZIPs)
-1. Download `dirt-town-native-mod-loader-0.7.9-b27184849-windows-x64.zip` (Windows, no Python needed) or `dirt-town-native-mod-loader-0.7.9-b27184849.zip` (Linux / Steam Deck, Python 3.10+) plus whichever standalone mod ZIPs you want from [Releases](https://github.com/RaresKeY/dirt-town-mods/releases) (including standalone `Dirt Town Materials` or `Dirt Town Heavy Shaders` if you prefer a lighter individual visual pack instead of `Visual Overhaul`).
+1. Download `dirt-town-native-mod-loader-0.7.10-b27184849-windows-x64.zip` (Windows, no Python needed) or `dirt-town-native-mod-loader-0.7.10-b27184849.zip` (Linux / Steam Deck, Python 3.10+) plus whichever standalone mod ZIPs you want from [Releases](https://github.com/RaresKeY/dirt-town-mods/releases) (including standalone `Dirt Town Materials` or `Dirt Town Heavy Shaders` if you prefer a lighter individual visual pack instead of `Visual Overhaul`).
 2. Extract the portable Mod Loader to any folder **outside** your Steam library (for example `C:\Tools\DirtTownModLoader`) and launch `Start Loader.cmd` (Windows) or `bash 'Start Loader.sh'` (Linux / Steam Deck).
 3. Use **Import Mod / Pack…**, **Import Folder…** or drag-and-drop. Linux can import single-mod `.7z` and `.rar` archives directly when Bubblewrap and libarchive 3.8.11 or later are available. On other systems, extract these archives and import the mod folder. Check the mods you want active, provide your local vendor DLL if DLSS or FSR is checked, and click **Apply to Steam**.
    - Installs `version.dll` + enabled plugins (automatically isolated in `dt_mods/` when chainloading is active so third-party `mods/` scanners never double-load) + `dt_mods.toml`, `dt_overlays/`, and `<profile>/{mods,sites}/`. Stock `dirttown.exe` and `data.pack` stay untouched.

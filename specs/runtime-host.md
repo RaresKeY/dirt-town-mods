@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.7.9`
+- **Version**: `0.7.10`
 - Build identity comes from [the generated SDK table](../sdk/dt_stock_builds.h). Each plugin selects its own validated layout. An explicit boolean `allow_unknown_build` allows runtime discovery or a service-only client to proceed through the remaining startup checks. It supplies no hook addresses.
 - The runtime reads up to 4095 bytes of supported digests per plugin. Duplicate build-field keys, malformed digests, invalid opt-ins and oversized arrays reject that manifest and log a warning. An unsupported plugin reports the running build and an update or branch change as the next step.
 - Staging 5 [27700264](../loader/stock-files-27700264.sha256) uses game commit `d92831bb5c11`. Full verification checks 139 files. The runtime and all 20 audited native plugins have build-specific profiles and standard Win64 PE metadata. On `27700264`, engine `std::vector` layouts retain `{data, size, cap}` (`vec_size_abi`), `World` sub-blocks sit behind heap pointers (`0x910` grade, `0xDF58` hold pairs, `0xDF60` chains, `0xE018` credits, `0x14A38` tool owners and floor heights), and the graphics hook reads row height indirectly through caller stack offset `0x178` with RBX checked.

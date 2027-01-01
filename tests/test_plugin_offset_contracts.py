@@ -1,4 +1,4 @@
-"""Exercise current slot profiles and synthetic audio contracts without game files."""
+"""Exercise native profile and synthetic disassembly contracts without game files."""
 
 from pathlib import Path
 import shutil
@@ -26,6 +26,31 @@ class CurrentProfileTests(unittest.TestCase):
                 self.assertIn("kExpV02RosterWarning", patches)
                 for name in ("kExpRequestOwner", "kExpRequestSender"):
                     self.assertEqual(name in patches, build in ("27397682", "27427751", "27489676"))
+
+
+class SharedUiProfileTests(unittest.TestCase):
+    def test_audited_build_uses_one_translate_rva(self):
+        build = "27535554"
+        _, profiles, errors = vpo.collect_plugin_ops(build)
+        self.assertEqual(errors, [])
+        vehicle = profiles[f"vehicle-optimization:kBuild{build}"]
+        vehicle["translate"] = int(vehicle["translate"]) + 1
+
+        errors = vpo.check_ui_translate_profiles(build, profiles)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(f"build {build}", errors[0])
+        self.assertIn("vehicle-optimization.translate", errors[0])
+        self.assertIn("qh400-helicopter.ui_translate", errors[0])
+
+    def test_profiles_from_other_builds_and_unaudited_plugins_are_ignored(self):
+        build = "27535554"
+        profiles = {
+            f"dlss:kBuild{build}": {"translate": 0x2000},
+            f"qh400-helicopter:kBuild{build}": {"ui_translate": 0x2000},
+            "dlss:kBuild27634278": {"translate": 0x3000},
+            f"unaudited-plugin:kBuild{build}": {"translate": 0x3000},
+        }
+        self.assertEqual(vpo.check_ui_translate_profiles(build, profiles), [])
 
 
 @unittest.skipUnless(shutil.which("llvm-objdump") or shutil.which("objdump"),

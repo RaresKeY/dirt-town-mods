@@ -910,7 +910,22 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
         )
     elif build_id == "27700264" and 0x1276B47 not in calls:
         parse_errors.append("Expected asset-overlay clone read_entry hook 0x1276B47 on build 27700264")
+    parse_errors.extend(check_ui_translate_profiles(build_id, all_profiles))
     return ops, all_profiles, parse_errors
+
+
+def check_ui_translate_profiles(build_id: str, profiles: dict[str, dict[str, object]]) -> list[str]:
+    """Check that the audited profiles for this build use the same UI translation routine."""
+    users_by_rva: dict[int, list[str]] = {}
+    for mod in audited_mods(build_id):
+        field = "ui_translate" if mod == "qh400-helicopter" else "translate"
+        rva = profiles.get(f"{mod}:kBuild{build_id}", {}).get(field)
+        if isinstance(rva, int):
+            users_by_rva.setdefault(rva, []).append(f"{mod}.{field}")
+    if len(users_by_rva) <= 1:
+        return []
+    targets = ", ".join(f"0x{rva:X} ({', '.join(users)})" for rva, users in sorted(users_by_rva.items()))
+    return [f"Shared UI translate RVA mismatch on build {build_id}: {targets}"]
 
 
 _NON_CODE_OP_KINDS = frozenset({

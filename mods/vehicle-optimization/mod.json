@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "vehicle-optimization",
   "name": "Dirt Town Stock Vehicle Optimization",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "summary": "16-player adaptive vehicle LOD scaling on stock .coarse meshes and cab-mirror Stock-LOD0 safeguard out of the box, plus optional local multi-LOD .mesh/.coarse/.dtuv streaming, BC7/RGBA8 vehicles_baked.dtbak support, and dt.vehicle_opt v2 service.",
   "multiplayer": {
     "scope": "client_only",

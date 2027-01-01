@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.7.9`
+- **Version**: `0.7.10`
 - Import the original native ZIP. The runtime discovers `mod.json` and loads its `plugin.dll` entry. An official `mod.toml` cannot start that DLL. Import checks the supplied checksums before normalizing case variants of root manifests and receipts. Conflicting paths and converted native manifests fail before replacing a stored revision.
 - A new executable can still use pure shader deltas after every selected lane matches a local input digest. Apply verifies reconstructed outputs as well. A hybrid package also needs its native profile. The desktop and CLI distinguish partial selections, excluded dependents, missing native profiles and unverified builds with matching inputs. A matching manifest alone says nothing about provider availability or frame output.
 - Disabled in-game options are staged only if their complete dependency chain can also be installed. Providers and DLL trust still apply. See [the update procedure](../design/release-and-clean-room.md).
